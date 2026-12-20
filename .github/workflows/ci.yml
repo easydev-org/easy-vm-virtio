@@ -11,7 +11,9 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.1"
       - name: Unit tests (host, mock HAL)
         run: cargo test
       - name: Freestanding build (no_std staticlib)
@@ -21,7 +23,9 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.1"
       - name: Install deps
         run: |
           set -eu

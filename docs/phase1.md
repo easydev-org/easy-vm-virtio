@@ -65,6 +65,13 @@ Covers split queue alloc/publish/pop, MMIO probe/init/queue setup with a mock HA
 messages and queue indices, vsock header/credits/state machine, RPC frame roundtrip, and the
 device state machine.
 
+## Toolchain pin
+
+CI pins Rust `1.93.1` (`rust-toolchain.toml`). Rust 1.100.1's precompiled `core` contains
+VEX-encoded (AVX) instructions in `core::fmt::Formatter::pad_integral`, which fault with
+`invalid opcode` on `qemu64`. The CI guard (`objdump -d init | grep -E '\bv(mov|add|sub|pxor|zeroupper)'`)
+fails the build if any AVX instruction ends up in `init`.
+
 ## Notes / gotchas found during bring-up
 
 - virtio-serial queue indices are: 0/1 = port0 rx/tx, 2/3 = control rx/tx, 4/5 = port1 rx/tx.

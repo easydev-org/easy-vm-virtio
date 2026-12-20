@@ -31,6 +31,13 @@ Windows, macOS DriverKit).
 cd shims/linux-initramfs && ./run_qemu.sh
 ```
 
+## Toolchain
+
+The repository pins Rust `1.93.1` via `rust-toolchain.toml`: newer rustc releases ship a
+precompiled `core` whose `Formatter::pad_integral` contains VEX-encoded (AVX) instructions,
+which fault on the baseline `qemu64` vCPU. The shim and core must also be compiled for baseline
+x86-64 (`-march=x86-64 -mno-avx -mno-avx2`) and linked with `--gc-sections`.
+
 ## Building the freestanding static library
 
 ```sh
