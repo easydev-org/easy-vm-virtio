@@ -14,7 +14,7 @@ core:
 	cd ../.. && cargo build --release --no-default-features --features freestanding
 
 init: init.c $(CORE_LIB)
-	musl-gcc -static -O2 -Wall -o init init.c $(CORE_LIB)
+	musl-gcc -static -O2 -Wall -march=x86-64 -mno-avx -mno-avx2 -mno-sse4.2 -o init init.c $(CORE_LIB)
 
 initrd: init
 	echo init | cpio -o -H newc 2>/dev/null | gzip -9 > initrd.cpio.gz

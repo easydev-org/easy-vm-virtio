@@ -42,6 +42,7 @@ jobs:
           set -eu
           cd shims/linux-initramfs
           make core initrd
+          ! objdump -d init | grep -qE '\bv(mov|add|sub|pxor|zeroupper)' || { echo 'AVX instruction in init'; exit 1; }
       - name: QEMU microvm virtio-serial end-to-end
         run: |
           set -eu
