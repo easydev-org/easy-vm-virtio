@@ -42,7 +42,14 @@ jobs:
           set -eu
           cd shims/linux-initramfs
           make core initrd
-          if objdump -d init | grep -E '\bv(mov|add|sub|pxor|zeroupper)'; then echo 'AVX instruction in init'; exit 1; fi
+          if objdump -d init | grep -E '\bv(mov|add|sub|pxor|zeroupper)'; then
+            echo 'AVX instruction in init'
+            rustc --version
+            objdump -d init | grep -E '\bv(mov|add|sub|pxor|zeroupper)' | head -3
+            nm -n init | grep -iE 'flt2dec|fmt' | head -10
+            nm -n init | awk '$1 <= "00000000004056dc"' | tail -3
+            exit 1
+          fi
       - name: QEMU microvm virtio-serial end-to-end
         run: |
           set -eu
