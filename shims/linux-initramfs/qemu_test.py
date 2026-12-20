@@ -35,7 +35,9 @@ def main():
         "-chardev", "socket,id=ser0,path=%s,server=off" % SOCK,
         "-device", "virtserialport,chardev=ser0,name=fileos",
     ]
-    proc = subprocess.Popen(cmd)
+    errlog = pathlib.Path("/tmp/virtio_test/qemu.stderr.log")
+    errf = open(errlog, "wb")
+    proc = subprocess.Popen(cmd, stderr=errf, stdout=errf)
     srv.settimeout(20)
     conn = None
     try:
@@ -84,7 +86,15 @@ def main():
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             proc.kill()
-    console = pathlib.Path(CONSOLE).read_text(errors="replace")
+        errf.close()
+    rc = proc.returncode
+    if rc != 0:
+        print("qemu exit=%s stderr:" % rc, flush=True)
+        try:
+            print(errlog.read_text(errors="replace")[-2000:], flush=True)
+        except Exception:
+            pass
+    console = pathlib.Path(CONSOLE).read_text(errors="replace") if pathlib.Path(CONSOLE).exists() else ""
     print("--- console (shim lines) ---")
     for l in console.splitlines():
         if "SHIM" in l or "virtio-core" in l or "virtio" in l.lower():
