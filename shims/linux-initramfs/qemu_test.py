@@ -88,12 +88,13 @@ def main():
             proc.kill()
         errf.close()
     rc = proc.returncode
-    if rc != 0:
-        print("qemu exit=%s stderr:" % rc, flush=True)
-        try:
-            print(errlog.read_text(errors="replace")[-2000:], flush=True)
-        except Exception:
-            pass
+    print("qemu exit=%s" % rc, flush=True)
+    try:
+        err = errlog.read_text(errors="replace").strip()
+        if err:
+            print("qemu stderr:", err[-2000:], flush=True)
+    except Exception:
+        pass
     console = pathlib.Path(CONSOLE).read_text(errors="replace") if pathlib.Path(CONSOLE).exists() else ""
     print("--- console (shim lines) ---")
     for l in console.splitlines():
