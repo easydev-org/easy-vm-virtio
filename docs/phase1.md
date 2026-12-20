@@ -53,7 +53,8 @@ cd shims/linux-initramfs
 The script downloads `linux-microvm-bzImage` from the `kernels-v1` release (unless cached),
 builds the core + initramfs, starts QEMU microvm with
 `-device virtio-serial-device -chardev socket,... -device virtserialport,chardev=...,name=fileos`,
-and checks 5 ping/pong round trips.
+and checks 5 ping/pong round trips. The vCPU is `Skylake-Client-v4` by default (override with
+`CPU=...`).
 
 ## Host-side unit tests
 
@@ -67,11 +68,6 @@ device state machine.
 
 ## Toolchain pin
 
-CI pins Rust `1.93.1` (`rust-toolchain.toml`). Rust 1.100.1's precompiled `core` contains
-VEX-encoded (AVX) instructions in `core::fmt::Formatter::pad_integral`, which fault with
-`invalid opcode` on `qemu64`. The CI guard (`objdump -d init | grep -E '\bv(mov|add|sub|pxor|zeroupper)'`)
-fails the build if any AVX instruction ends up in `init`.
-
 ## Notes / gotchas found during bring-up
 
 - virtio-serial queue indices are: 0/1 = port0 rx/tx, 2/3 = control rx/tx, 4/5 = port1 rx/tx.
@@ -83,6 +79,6 @@ fails the build if any AVX instruction ends up in `init`.
   the next control message synchronously while handling the previous one.
 - Buffers published before `DRIVER_OK` are not consumed; notify again after setting `DRIVER_OK`.
 - MMIO register accesses must be 32-bit for registers (including `Status` and `QueueNum`).
-- The shim and the Rust core must be built for baseline x86-64 (no AVX/AVX2/SSE4.2) and linked
-  with `--gc-sections`: otherwise rustc can pull in auto-vectorized float-formatting helpers from
-  `core` that use AVX, and a `qemu64` vCPU faults on them with `invalid opcode`.
+- The QEMU test uses `-cpu Skylake-Client-v4` (AVX2 class, like the project's Intel profile), not
+  `qemu64`: rustc's precompiled `core` may contain VEX-encoded (AVX/AVX2) instructions, which fault
+  on the baseline `qemu64` vCPU. Override with `CPU=...`.

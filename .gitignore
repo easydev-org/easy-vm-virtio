@@ -1,0 +1,5 @@
+/target/
+/shims/linux-initramfs/init
+/shims/linux-initramfs/initrd.cpio.gz
+__pycache__/
+*.pyc

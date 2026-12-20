@@ -25,7 +25,7 @@ def main():
     cmd = [
         "qemu-system-x86_64",
         "-machine", "microvm,accel=kvm,acpi=on,pic=on,rtc=on,pcie=off,graphics=off",
-        "-cpu", "qemu64", "-smp", "1", "-m", "512",
+        "-cpu", os.environ.get("CPU", "Skylake-Client-v4"), "-smp", "1", "-m", "512",
         "-display", "none", "-no-reboot",
         "-serial", "file:%s" % CONSOLE,
         "-kernel", KERNEL, "-initrd", INITRD,
