@@ -3,3 +3,8 @@
 /shims/linux-initramfs/initrd.cpio.gz
 __pycache__/
 *.pyc
+/shims/freebsd/virtio_core_kmod.o
+/shims/freebsd/evcore.ko
+/shims/illumos/virtio_core_kmod.o
+/shims/illumos/evcore
+/shims/illumos/evcore.o
