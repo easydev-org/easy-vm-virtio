@@ -76,3 +76,6 @@ device state machine.
   the next control message synchronously while handling the previous one.
 - Buffers published before `DRIVER_OK` are not consumed; notify again after setting `DRIVER_OK`.
 - MMIO register accesses must be 32-bit for registers (including `Status` and `QueueNum`).
+- The shim and the Rust core must be built for baseline x86-64 (no AVX/AVX2/SSE4.2) and linked
+  with `--gc-sections`: otherwise rustc can pull in auto-vectorized float-formatting helpers from
+  `core` that use AVX, and a `qemu64` vCPU faults on them with `invalid opcode`.
