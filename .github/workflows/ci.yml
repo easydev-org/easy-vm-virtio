@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Unit tests (host, mock HAL)
+        run: cargo test
+      - name: Freestanding build (no_std staticlib)
+        run: cargo build --release --no-default-features --features freestanding
+
+  qemu-microvm:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install deps
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 musl-tools cpio gzip
+          test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
+          sudo chmod 666 /dev/kvm
+      - name: Fetch Linux microvm kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p /tmp/virtio_test
+          gh release download kernels-v1 -R easydev-org/easy-vm-filemod \
+            -p 'linux-microvm-bzImage' -D /tmp/virtio_test --clobber
+      - name: Build core + Linux initramfs shim
+        run: |
+          set -eu
+          cd shims/linux-initramfs
+          make core initrd
+      - name: QEMU microvm virtio-serial end-to-end
+        run: |
+          set -eu
+          cd shims/linux-initramfs
+          KERNEL=/tmp/virtio_test/linux-microvm-bzImage \
+            INITRD="$PWD/initrd.cpio.gz" \
+            SOCK=/tmp/virtio_test/serial.sock CONSOLE=/tmp/virtio_test/console.log \
+            python3 -u qemu_test.py

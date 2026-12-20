@@ -1,0 +1,79 @@
+//! Portable `no_std` virtio core.
+//!
+//! This crate contains everything that is independent of the operating system:
+//!
+//! - [`hal`] — the platform abstraction a per-OS shim must implement.
+//! - [`queue`] — the split virtqueue.
+//! - [`mmio`] — the virtio-mmio modern transport (microvm).
+//! - [`pci`] — the virtio-pci modern transport.
+//! - [`device`] — generic device state machine / feature negotiation.
+//! - [`vsock`] — virtio-vsock wire protocol.
+//! - [`serial`] — virtio-serial/console wire protocol.
+//! - [`rpc`] — a private (non-virtio-spec) host↔guest command protocol that can replace a
+//!   userspace agent daemon.
+#![cfg_attr(not(feature = "std"), no_std)]
+#![allow(clippy::missing_safety_doc)]
+
+#[cfg(all(not(test), feature = "freestanding"))]
+#[no_mangle]
+pub extern "C" fn rust_eh_personality() {}
+
+#[cfg(all(not(test), feature = "freestanding"))]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    loop {}
+}
+
+pub mod device;
+pub mod hal;
+pub mod mmio;
+pub mod pci;
+pub mod queue;
+pub mod rpc;
+pub mod transport;
+pub mod serial;
+pub mod serial_dev;
+pub mod vsock;
+
+/// Virtio device type IDs (virtio spec).
+pub mod device_id {
+    pub const NET: u32 = 1;
+    pub const BLOCK: u32 = 2;
+    pub const CONSOLE: u32 = 3;
+    pub const RNG: u32 = 4;
+    pub const BALLOON: u32 = 5;
+    pub const SCSI: u32 = 8;
+    pub const GPU: u32 = 16;
+    pub const INPUT: u32 = 18;
+    pub const SOCKET: u32 = 19;
+    pub const FS: u32 = 26;
+    pub const SERIAL: u32 = 3;
+}
+
+/// Common virtio feature bits.
+pub mod features {
+    pub const NOTIFY_ON_EMPTY: u64 = 1 << 24;
+    pub const ANY_LAYOUT: u64 = 1 << 27;
+    pub const RING_INDIRECT_DESC: u64 = 1 << 28;
+    pub const RING_EVENT_IDX: u64 = 1 << 29;
+    pub const VERSION_1: u64 = 1 << 32;
+    pub const ACCESS_PLATFORM: u64 = 1 << 33;
+    pub const RING_PACKED: u64 = 1 << 34;
+    pub const IN_ORDER: u64 = 1 << 35;
+    pub const ORDER_PLATFORM: u64 = 1 << 36;
+    pub const SR_IOV: u64 = 1 << 37;
+    pub const NOTIFICATION_DATA: u64 = 1 << 38;
+}
+
+/// Virtio device status bits.
+pub mod status {
+    pub const ACKNOWLEDGE: u8 = 1;
+    pub const DRIVER: u8 = 2;
+    pub const DRIVER_OK: u8 = 4;
+    pub const FEATURES_OK: u8 = 8;
+    pub const DEVICE_NEEDS_RESET: u8 = 64;
+    pub const FAILED: u8 = 128;
+}
+
+/// PCI vendor ID of virtio devices.
+pub const PCI_VENDOR_VIRTIO: u16 = 0x1af4;

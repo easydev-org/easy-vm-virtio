@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""QEMU microvm test for the Phase-1 virtio-serial core + Linux shim.
+
+Runs the initramfs `init` in a QEMU microvm with a virtio-serial device whose named port is
+connected to a host-side unix socket. Speaks the tiny line protocol:
+
+    guest -> host: GUEST_READY
+    host  -> guest: ping:<payload>
+    guest -> host:  pong:<payload>
+    host  -> guest: quit
+"""
+import os, pathlib, socket, subprocess, sys, time
+
+KERNEL = os.environ.get("KERNEL", "/tmp/virtio_test/linux-microvm-bzImage")
+INITRD = os.environ.get("INITRD", "/tmp/virtio_test/initrd.cpio.gz")
+SOCK = os.environ.get("SOCK", "/tmp/virtio_test/serial.sock")
+CONSOLE = os.environ.get("CONSOLE", "/tmp/virtio_test/console.log")
+
+def main():
+    for p in (SOCK, CONSOLE):
+        try: os.unlink(p)
+        except FileNotFoundError: pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCK); srv.listen(1)
+    cmd = [
+        "qemu-system-x86_64",
+        "-machine", "microvm,accel=kvm,acpi=on,pic=on,rtc=on,pcie=off,graphics=off",
+        "-cpu", "qemu64", "-smp", "1", "-m", "512",
+        "-display", "none", "-no-reboot",
+        "-serial", "file:%s" % CONSOLE,
+        "-kernel", KERNEL, "-initrd", INITRD,
+        "-append", "console=ttyS0 rdinit=/init panic=-1 initcall_blacklist=virtio_mmio_init",
+        "-global", "virtio-mmio.force-legacy=false",
+        "-device", "virtio-serial-device",
+        "-chardev", "socket,id=ser0,path=%s,server=off" % SOCK,
+        "-device", "virtserialport,chardev=ser0,name=fileos",
+    ]
+    proc = subprocess.Popen(cmd)
+    srv.settimeout(20)
+    conn = None
+    try:
+        conn, _ = srv.accept()
+        conn.settimeout(10)
+        buf = b""
+        # Wait for GUEST_READY
+        deadline = time.time() + 20
+        while b"\n" not in buf and time.time() < deadline:
+            try:
+                d = conn.recv(4096)
+            except socket.timeout:
+                break
+            if not d: break
+            buf += d
+        print("HOST got:", buf.decode(errors="replace").strip(), flush=True)
+        if b"GUEST_READY" not in buf:
+            print("FAIL: no GUEST_READY", flush=True); return 1
+        ok = True
+        for i in range(1, 6):
+            payload = "hello-%d-%s" % (i, "x" * (i * 100))
+            conn.sendall(("ping:%s\n" % payload).encode())
+            line = b""
+            deadline = time.time() + 10
+            while b"\n" not in line and time.time() < deadline:
+                try:
+                    d = conn.recv(4096)
+                except socket.timeout:
+                    break
+                if not d: break
+                line += d
+            got = line.decode(errors="replace").strip()
+            want = "pong:" + payload
+            print("HOST ping %d -> %r" % (i, got[:60]), flush=True)
+            if got != want:
+                print("FAIL: expected %r" % want[:60], flush=True); ok = False; break
+        conn.sendall(b"quit\n")
+        try:
+            conn.recv(4096)
+        except Exception:
+            pass
+    finally:
+        if conn: conn.close()
+        srv.close()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    console = pathlib.Path(CONSOLE).read_text(errors="replace")
+    print("--- console (shim lines) ---")
+    for l in console.splitlines():
+        if "SHIM" in l or "virtio-core" in l or "virtio" in l.lower():
+            print(l[:160])
+    print("--- end ---")
+    return 0 if ok else 1
+
+if __name__ == "__main__":
+    sys.exit(main())

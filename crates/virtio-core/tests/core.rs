@@ -1,0 +1,283 @@
+//! Host-side unit tests for the portable core using a mock HAL (no VM needed).
+
+use virtio_core::hal::{DmaBuf, Hal};
+use virtio_core::mmio::{Mmio, MAGIC};
+use virtio_core::queue::{Layout, SplitQueue, DESC_F_WRITE};
+use virtio_core::rpc::{self, Decoder, Encoder, Frame};
+use virtio_core::serial::{self, CtrlMsg, event};
+use virtio_core::status;
+use virtio_core::vsock::{self, Credits, Header, State, Stream};
+use std::cell::RefCell;
+
+const MMIO_BASE: usize = 0xfeb0_0000;
+const MMIO_SIZE: usize = 0x200;
+
+/// Mock HAL: a simulated virtio-mmio register window plus a simple DMA allocator.
+struct MockHal {
+    regs: RefCell<Vec<u8>>,
+    dma: RefCell<Vec<Box<[u8]>>>,
+    /// Simulated device features.
+    device_features: u64,
+}
+
+impl MockHal {
+    fn new(device_features: u64) -> Self {
+        let mut regs = vec![0u8; MMIO_SIZE];
+        // magic, version=2, device id=3 (console), vendor=0
+        regs[0x000..0x004].copy_from_slice(&MAGIC.to_le_bytes());
+        regs[0x004..0x008].copy_from_slice(&2u32.to_le_bytes());
+        regs[0x008..0x00c].copy_from_slice(&3u32.to_le_bytes());
+        regs[0x00c..0x010].copy_from_slice(&0x554d4551u32.to_le_bytes());
+        // QueueNumMax at 0x034 = 1024
+        regs[0x034..0x038].copy_from_slice(&1024u32.to_le_bytes());
+        Self {
+            regs: RefCell::new(regs),
+            dma: RefCell::new(Vec::new()),
+            device_features,
+        }
+    }
+
+    fn read_reg(&self, addr: usize) -> u32 {
+        let off = addr - MMIO_BASE;
+        let r = self.regs.borrow();
+        if off == 0x010 {
+            let sel = u32::from_le_bytes([r[0x14], r[0x15], r[0x16], r[0x17]]);
+            return if sel == 0 {
+                self.device_features as u32
+            } else {
+                (self.device_features >> 32) as u32
+            };
+        }
+        u32::from_le_bytes([r[off], r[off + 1], r[off + 2], r[off + 3]])
+    }
+
+    fn write_reg(&self, addr: usize, v: u32) {
+        let off = addr - MMIO_BASE;
+        let mut r = self.regs.borrow_mut();
+        // DeviceFeatures: selected by DeviceFeaturesSel (0x014)
+        if off == 0x010 {
+            let sel = u32::from_le_bytes([r[0x14], r[0x15], r[0x16], r[0x17]]);
+            let v = if sel == 0 {
+                self.device_features as u32
+            } else {
+                (self.device_features >> 32) as u32
+            };
+            r[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            return;
+        }
+        // DriverFeatures: accept anything; record FEATURES_OK into status.
+        r[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        if off == 0x070 && (v & status::FEATURES_OK as u32) != 0 {
+            let mut st = r[0x70];
+            st |= status::FEATURES_OK;
+            r[0x70] = st;
+        }
+    }
+}
+
+impl Hal for MockHal {
+    unsafe fn mmio_read8(&self, a: usize) -> u8 {
+        let off = a - MMIO_BASE;
+        self.regs.borrow()[off]
+    }
+    unsafe fn mmio_write8(&self, a: usize, v: u8) {
+        let off = a - MMIO_BASE;
+        self.regs.borrow_mut()[off] = v;
+    }
+    unsafe fn mmio_read16(&self, a: usize) -> u16 {
+        self.read_reg(a & !3) as u16
+    }
+    unsafe fn mmio_write16(&self, a: usize, v: u16) {
+        self.write_reg(a & !3, v as u32)
+    }
+    unsafe fn mmio_read32(&self, a: usize) -> u32 {
+        self.read_reg(a)
+    }
+    unsafe fn mmio_write32(&self, a: usize, v: u32) {
+        self.write_reg(a, v)
+    }
+    unsafe fn pci_read_config(&self, _o: u16, _l: u8) -> u32 { 0 }
+    unsafe fn pci_write_config(&self, _o: u16, _l: u8, _v: u32) {}
+    unsafe fn dma_alloc(&self, len: usize, align: usize) -> Option<DmaBuf> {
+        let size = (len + align - 1) & !(align - 1);
+        let mut b = vec![0u8; size].into_boxed_slice();
+        let ptr = b.as_mut_ptr();
+        let dma = ptr as u64;
+        self.dma.borrow_mut().push(b);
+        Some(DmaBuf { virt: ptr, dma, len })
+    }
+    unsafe fn dma_free(&self, _b: DmaBuf) {}
+    unsafe fn dma_sync_for_device(&self, _b: &DmaBuf) {}
+    unsafe fn dma_sync_for_cpu(&self, _b: &DmaBuf) {}
+    fn now_us(&self) -> u64 { 0 }
+    fn delay_us(&self, _us: u32) {}
+    fn page_size(&self) -> usize { 4096 }
+    fn log(&self, _l: u8, _m: &str) {}
+}
+
+#[test]
+fn layout_is_aligned_and_sized() {
+    let l = Layout::new(16, true).unwrap();
+    assert_eq!(l.desc_off, 0);
+    assert_eq!(l.avail_off % 2, 0);
+    assert_eq!(l.used_off % 4, 0);
+    // desc 16*16=256, avail 4+32+2=38 -> used_off=296 (aligned 4), used 4+128+2=134
+    assert_eq!(l.avail_off, 256);
+    assert_eq!(l.used_off, 296);
+    assert_eq!(l.total_len(), 430);
+    assert!(Layout::new(0, false).is_none());
+    assert!(Layout::new(3, false).is_none());
+}
+
+#[test]
+fn split_queue_alloc_publish_pop() {
+    let hal = MockHal::new(0);
+    let layout = Layout::new(8, false).unwrap();
+    let mem = unsafe { hal.dma_alloc(layout.total_len(), 4096) }.unwrap();
+    let mut q = unsafe { SplitQueue::new(mem, layout) }.unwrap();
+    assert_eq!(q.free_count(), 8);
+    let head = q.alloc_desc().unwrap();
+    assert_eq!(head, 0);
+    assert_eq!(q.free_count(), 7);
+    q.set_desc(head, 0x1000, 64, DESC_F_WRITE, u16::MAX);
+    unsafe { q.publish(&hal, head) };
+    assert_eq!(q.avail_idx(), 1);
+    // Simulate the device writing a used element.
+    let used = unsafe { mem.virt.add(layout.used_off) };
+    unsafe {
+        *(used.add(4) as *mut u32) = 0;
+        *(used.add(8) as *mut u32) = 12;
+        *(used.add(2) as *mut u16) = 1;
+    }
+    let (id, len) = q.pop_used(&hal).unwrap();
+    assert_eq!((id, len), (0, 12));
+    assert!(q.pop_used(&hal).is_none());
+    q.free_chain(id as u16);
+    assert_eq!(q.free_count(), 8);
+}
+
+#[test]
+fn mmio_probe_init_and_queue_setup() {
+    let hal = MockHal::new((1u64 << 32) | (1u64 << 29));
+    let mmio = unsafe { Mmio::probe(&hal, MMIO_BASE) }.unwrap();
+    assert_eq!(mmio.device_id, 3);
+    assert_eq!(mmio.version, 2);
+    let negotiated = mmio.init(virtio_core::mmio::WANTED).unwrap();
+    assert_eq!(negotiated, (1u64 << 32) | (1u64 << 29));
+    assert_eq!(mmio.status(), status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK);
+    let (q, layout) = mmio.setup_queue(2, 16, true, &hal).unwrap();
+    assert_eq!(q.size(), 16);
+    assert_eq!(layout.size, 16);
+    mmio.driver_ok();
+    assert_eq!(mmio.status() & status::DRIVER_OK, status::DRIVER_OK);
+}
+
+#[test]
+fn mmio_probe_rejects_empty_slot() {
+    let hal = MockHal::new(0);
+    hal.regs.borrow_mut()[0x008..0x00c].copy_from_slice(&0u32.to_le_bytes());
+    assert!(unsafe { Mmio::probe(&hal, MMIO_BASE) }.is_none());
+}
+
+#[test]
+fn serial_ctrl_msg_roundtrip() {
+    let m = CtrlMsg { id: 1, event: event::PORT_OPEN, value: 1 };
+    let b = m.encode();
+    assert_eq!(CtrlMsg::decode(&b), Some(m));
+    assert_eq!(b.len(), serial::CTRL_MSG_LEN);
+    assert!(CtrlMsg::decode(&b[..4]).is_none());
+    assert_eq!(serial::CONTROL_RXQ, 2);
+    assert_eq!(serial::CONTROL_TXQ, 3);
+    assert_eq!(serial::port_rxq(0), 0);
+    assert_eq!(serial::port_txq(0), 1);
+    assert_eq!(serial::port_rxq(1), 4);
+    assert_eq!(serial::port_txq(1), 5);
+}
+
+#[test]
+fn vsock_header_roundtrip() {
+    let h = Header {
+        src_cid: 2,
+        dst_cid: 3,
+        src_port: 1024,
+        dst_port: 5000,
+        len: 128,
+        pkt_type: vsock::pkt_type::STREAM,
+        op: vsock::op::RW,
+        flags: 0,
+        buf_alloc: 262144,
+        fwd_cnt: 7,
+    };
+    let b = h.encode();
+    assert_eq!(b.len(), vsock::HDR_LEN);
+    assert_eq!(Header::decode(&b), Some(h));
+    assert!(Header::decode(&b[..40]).is_none());
+}
+
+#[test]
+fn vsock_credits_and_stream_state() {
+    let mut c = Credits::new(4096);
+    assert_eq!(c.available(), 4096);
+    c.consume(100);
+    assert_eq!(c.available(), 3996);
+    assert!(c.needs_update(0) == false);
+    c.consume(3000);
+    assert!(c.needs_update(0));
+
+    let mut s = Stream::new(3, 5000, 4096);
+    let req = s.connect(vsock::HOST_CID, 1024);
+    assert_eq!(s.state, State::Connecting);
+    assert_eq!(req.op, vsock::op::REQUEST);
+    let mut resp = req;
+    resp.op = vsock::op::RESPONSE;
+    resp.buf_alloc = 8192;
+    assert!(s.on_header(&resp));
+    assert_eq!(s.state, State::Connected);
+    assert_eq!(s.credits.available(), 8192);
+    let shut = s.shutdown();
+    assert_eq!(shut.op, vsock::op::SHUTDOWN);
+    assert_eq!(s.state, State::Shutdown);
+}
+
+#[test]
+fn rpc_frame_roundtrip() {
+    let mut payload = [0u8; 64];
+    let mut enc = Encoder::new(&mut payload);
+    enc.string("/etc/hostname").unwrap();
+    enc.u64(0).unwrap();
+    enc.u32(128).unwrap();
+    let plen = enc.len();
+    let frame = Frame { kind: rpc::kind::FS_READ, seq: 7, payload: &payload[..plen] };
+    let mut out = [0u8; 128];
+    let n = frame.encode(&mut out).unwrap();
+    let (dec, consumed) = rpc::decode(&out[..n]).unwrap();
+    assert_eq!(consumed, n);
+    assert_eq!(dec.kind, rpc::kind::FS_READ);
+    assert_eq!(dec.seq, 7);
+    let mut d = Decoder::new(dec.payload);
+    assert_eq!(d.string(), Some("/etc/hostname"));
+    assert_eq!(d.u64(), Some(0));
+    assert_eq!(d.u32(), Some(128));
+    // Truncated input is rejected.
+    assert!(rpc::decode(&out[..n - 1]).is_none());
+    assert!(rpc::decode(&out[..4]).is_none());
+}
+
+#[test]
+fn device_state_machine() {
+    use virtio_core::device::{DeviceState, Transport};
+    struct T(MockHal);
+    impl Transport for T {
+        fn status(&self) -> u8 { self.0.read_reg(MMIO_BASE + 0x70) as u8 }
+        fn set_status(&self, v: u8) { self.0.write_reg(MMIO_BASE + 0x70, v as u32) }
+        fn device_features(&self) -> u64 { self.0.device_features }
+        fn write_driver_features(&self, _f: u64) {}
+        fn reset(&self) { self.set_status(0) }
+    }
+    let t = T(MockHal::new(1u64 << 32));
+    let mut st = DeviceState::init(&t, 1u64 << 32).unwrap();
+    assert_eq!(st.negotiated, 1u64 << 32);
+    assert!(!st.is_ready());
+    st.driver_ok(&t);
+    assert!(st.is_ready());
+}

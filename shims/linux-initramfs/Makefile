@@ -1,0 +1,23 @@
+# Build the Phase-1 Linux initramfs shim (static musl binary linking libvirtio_core.a).
+#
+# Requires: musl-gcc, cpio, gzip, cargo.
+# Output: init (static binary) and initrd.cpio.gz.
+
+CORE_DIR := ../../crates/virtio-core
+CORE_LIB := ../../target/release/libvirtio_core.a
+
+.PHONY: all core init initrd clean
+
+all: initrd
+
+core:
+	cd ../.. && cargo build --release --no-default-features --features freestanding
+
+init: init.c $(CORE_LIB)
+	musl-gcc -static -O2 -Wall -o init init.c $(CORE_LIB)
+
+initrd: init
+	echo init | cpio -o -H newc 2>/dev/null | gzip -9 > initrd.cpio.gz
+
+clean:
+	rm -f init initrd.cpio.gz
