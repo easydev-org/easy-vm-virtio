@@ -11,3 +11,6 @@ __pycache__/
 /shims/netbsd/virtio_core_kmod.o
 /shims/netbsd/evcore.kmod
 /shims/netbsd/evcore.o
+/shims/dragonfly/virtio_core_kmod.o
+/shims/dragonfly/evcore.ko
+/shims/dragonfly/evcore.o
