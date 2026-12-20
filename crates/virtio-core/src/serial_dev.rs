@@ -16,6 +16,8 @@
 use crate::features::*;
 use crate::hal::{DmaBuf, Hal, HalTable};
 use crate::mmio::Mmio;
+use crate::pci::{BarMap, VirtioPci};
+use crate::transport::DevTransport;
 use crate::queue::{SplitQueue, DESC_F_WRITE};
 use crate::serial::{self, CtrlMsg, event};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -92,10 +94,17 @@ impl PortState {
     }
 }
 
+/// Where the virtio-serial device lives.
+#[derive(Clone, Copy)]
+enum TransportCfg {
+    Mmio { base: usize },
+    Pci { bars: BarMap },
+}
+
 /// A virtio-serial device instance.
 pub struct SerialDevice {
     hal: HalPtr,
-    base: usize,
+    cfg: TransportCfg,
     event_idx: bool,
     ctrl_rx: Option<SplitQueue>,
     ctrl_tx: Option<SplitQueue>,
@@ -114,10 +123,10 @@ static IN_USE: AtomicBool = AtomicBool::new(false);
 static mut DEV: Option<SerialDevice> = None;
 
 impl SerialDevice {
-    fn new(hal: HalPtr, base: usize) -> Self {
+    fn new(hal: HalPtr, cfg: TransportCfg) -> Self {
         Self {
             hal,
-            base,
+            cfg,
             event_idx: false,
             ctrl_rx: None,
             ctrl_tx: None,
@@ -133,63 +142,73 @@ impl SerialDevice {
         }
     }
 
-    fn mmio(&self) -> Mmio<'_> {
-        unsafe { Mmio::probe(&self.hal, self.base).unwrap() }
+    fn transport(&self) -> DevTransport<'_> {
+        match self.cfg {
+            TransportCfg::Mmio { base } => {
+                DevTransport::Mmio(unsafe { Mmio::probe(&self.hal, base).unwrap() })
+            }
+            TransportCfg::Pci { bars } => {
+                DevTransport::Pci(unsafe { VirtioPci::probe(&self.hal, bars).unwrap() })
+            }
+        }
     }
 
     fn driver_ok(&self) -> bool {
-        self.mmio().status() & crate::status::DRIVER_OK != 0
+        self.transport().status() & crate::status::DRIVER_OK != 0
     }
 
     fn init(&mut self) -> bool {
-        let mmio = match unsafe { Mmio::probe(&self.hal, self.base) } {
-            Some(m) => m,
-            None => return false,
-        };
-        if mmio.device_id != crate::device_id::CONSOLE {
-            return false;
-        }
         let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX
             | serial::console_features::MULTIPORT;
-        let negotiated = match mmio.init(wanted) {
-            Some(f) => f,
-            None => return false,
+        let negotiated = {
+            let t = self.transport();
+            if t.device_id() != crate::device_id::CONSOLE {
+                return false;
+            }
+            match t.init(wanted) {
+                Some(f) => f,
+                None => return false,
+            }
         };
         self.event_idx = negotiated & RING_EVENT_IDX != 0;
         let event_idx = self.event_idx;
-        let (q0, _) = match mmio.setup_queue(serial::CONTROL_RXQ, 16, event_idx, &self.hal) {
-            Some(v) => v,
-            None => return false,
-        };
-        let (q1, _) = match mmio.setup_queue(serial::CONTROL_TXQ, 16, event_idx, &self.hal) {
-            Some(v) => v,
-            None => return false,
+        let (q0, q1, q2, q3) = {
+            let t = self.transport();
+            let (q0, _) = match t.setup_queue(serial::CONTROL_RXQ, 16, event_idx, &self.hal) {
+                Some(v) => v,
+                None => return false,
+            };
+            let (q1, _) = match t.setup_queue(serial::CONTROL_TXQ, 16, event_idx, &self.hal) {
+                Some(v) => v,
+                None => return false,
+            };
+            // Port 0 (console) queues always exist.
+            let (q2, _) = match t.setup_queue(serial::port_rxq(0), 16, event_idx, &self.hal) {
+                Some(v) => v,
+                None => return false,
+            };
+            let (q3, _) = match t.setup_queue(serial::port_txq(0), 16, event_idx, &self.hal) {
+                Some(v) => v,
+                None => return false,
+            };
+            t.driver_ok();
+            (q0, q1, q2, q3)
         };
         self.ctrl_rx = Some(q0);
         self.ctrl_tx = Some(q1);
-        // Port 0 (console) queues always exist.
-        let (q2, _) = match mmio.setup_queue(serial::port_rxq(0), 16, event_idx, &self.hal) {
-            Some(v) => v,
-            None => return false,
-        };
-        let (q3, _) = match mmio.setup_queue(serial::port_txq(0), 16, event_idx, &self.hal) {
-            Some(v) => v,
-            None => return false,
-        };
         self.port_rx[0] = Some(q2);
         self.port_tx[0] = Some(q3);
         self.ports[0].id = 0;
-        // Post receive buffers before DRIVER_OK (the device only consumes them after DRIVER_OK).
+        // Notify again now that DRIVER_OK is set, then post receive buffers and announce
+        // DEVICE_READY.
+        self.transport().notify(serial::CONTROL_RXQ);
+        self.transport().notify(serial::port_rxq(0));
         for _ in 0..CTRL_RX_SLOTS {
             self.post_ctrl_rx();
         }
         for _ in 0..PORT_RX_POSTS {
             self.post_port_rx(0);
         }
-        unsafe { Mmio::probe(&self.hal, self.base).unwrap().driver_ok() };
-        // Notify again now that DRIVER_OK is set, then announce DEVICE_READY.
-        self.mmio().notify(serial::CONTROL_RXQ);
-        self.mmio().notify(serial::port_rxq(0));
         let ready = CtrlMsg { id: 0, event: event::DEVICE_READY, value: 1 };
         self.send_ctrl(&ready);
         true
@@ -204,7 +223,7 @@ impl SerialDevice {
         unsafe { q.publish(&self.hal, head) };
         self.ctrl_rx_pending = true;
         if self.driver_ok() {
-            self.mmio().notify(serial::CONTROL_RXQ);
+            self.transport().notify(serial::CONTROL_RXQ);
         }
     }
 
@@ -219,7 +238,7 @@ impl SerialDevice {
         unsafe { q.publish(&self.hal, head) };
         self.ports[idx].rx_pending = true;
         if self.driver_ok() {
-            self.mmio().notify(serial::port_rxq(port));
+            self.transport().notify(serial::port_rxq(port));
         }
     }
 
@@ -244,7 +263,7 @@ impl SerialDevice {
         q.set_desc(head, buf.dma, enc.len() as u32, 0, u16::MAX);
         unsafe { q.publish(&self.hal, head) };
         self.ctrl_tx_inflight = true;
-        self.mmio().notify(serial::CONTROL_TXQ);
+        self.transport().notify(serial::CONTROL_TXQ);
     }
 
     fn setup_port(&mut self, pid: u32) -> bool {
@@ -253,13 +272,12 @@ impl SerialDevice {
             return false;
         }
         if self.port_rx[idx].is_none() {
-            let mmio = self.mmio();
             let event_idx = self.event_idx;
-            let (rx, _) = match mmio.setup_queue(serial::port_rxq(pid), 16, event_idx, &self.hal) {
+            let (rx, _) = match self.transport().setup_queue(serial::port_rxq(pid), 16, event_idx, &self.hal) {
                 Some(v) => v,
                 None => return false,
             };
-            let (tx, _) = match mmio.setup_queue(serial::port_txq(pid), 16, event_idx, &self.hal) {
+            let (tx, _) = match self.transport().setup_queue(serial::port_txq(pid), 16, event_idx, &self.hal) {
                 Some(v) => v,
                 None => return false,
             };
@@ -423,7 +441,7 @@ impl SerialDevice {
         q.set_desc(head, buf.dma, data.len() as u32, 0, u16::MAX);
         unsafe { q.publish(&self.hal, head) };
         self.ports[idx].tx_inflight = true;
-        self.mmio().notify(serial::port_txq(port));
+        self.transport().notify(serial::port_txq(port));
         data.len() as i32
     }
 
@@ -452,8 +470,7 @@ impl SerialDevice {
     }
 
     fn ack(&mut self) {
-        let mmio = self.mmio();
-        let _ = mmio.ack_interrupt();
+        let _ = self.transport().ack_interrupt();
     }
 }
 
@@ -465,7 +482,7 @@ pub unsafe extern "C" fn virtio_serial_init(hal: *const HalTable, base: usize) -
     if hal.is_null() || IN_USE.swap(true, Ordering::SeqCst) {
         return -1;
     }
-    let mut dev = SerialDevice::new(HalPtr(hal), base);
+    let mut dev = SerialDevice::new(HalPtr(hal), TransportCfg::Mmio { base });
     if !dev.init() {
         IN_USE.store(false, Ordering::SeqCst);
         return -2;
@@ -552,11 +569,28 @@ pub unsafe extern "C" fn virtio_serial_write(buf: *const u8, len: usize) -> i32 
 #[no_mangle]
 pub unsafe extern "C" fn virtio_serial_shutdown() {
     if let Some(d) = DEV.take() {
-        let mmio = d.mmio();
-        mmio.reset();
+        d.transport().reset();
         drop(d);
     }
     IN_USE.store(false, Ordering::SeqCst);
+}
+
+/// C ABI: create a virtio-serial device on a virtio-pci modern function using `hal` and the
+/// mapped BAR bases in `bars`.
+///
+/// Returns 0 on success, negative on failure.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_serial_init_pci(hal: *const HalTable, bars: *const BarMap) -> i32 {
+    if hal.is_null() || bars.is_null() || IN_USE.swap(true, Ordering::SeqCst) {
+        return -1;
+    }
+    let mut dev = SerialDevice::new(HalPtr(hal), TransportCfg::Pci { bars: *bars });
+    if !dev.init() {
+        IN_USE.store(false, Ordering::SeqCst);
+        return -2;
+    }
+    DEV = Some(dev);
+    0
 }
 
 /// C ABI: query the active port id (or -1 when not ready).

@@ -18,7 +18,7 @@ pub const CAP_DEVICE: u8 = 4;
 pub const CAP_PCI_CFG: u8 = 5;
 
 const PCI_CAP_ID_VNDR: u8 = 0x09;
-const PCI_STATUS_CAP_LIST: u16 = 0x0004;
+const PCI_STATUS_CAP_LIST: u16 = 0x0010;
 const PCI_CAP_PTR: u16 = 0x34;
 
 /// A located virtio PCI capability.
@@ -64,6 +64,7 @@ pub mod common {
 }
 
 /// Map of PCI BAR index -> MMIO base address (as mapped by the shim).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BarMap {
     pub bases: [usize; 6],
@@ -120,11 +121,30 @@ pub unsafe fn parse_caps(hal: &dyn Hal) -> Option<Caps> {
     Some(caps)
 }
 
+/// Map a virtio-pci PCI device ID (transitional legacy or modern non-transitional) to the
+/// virtio device type ID.
+pub fn virtio_device_type(pci_device_id: u32) -> Option<u32> {
+    match pci_device_id {
+        // Modern non-transitional: 0x1040 + virtio device type.
+        0x1040..=0x107f => Some(pci_device_id - 0x1040),
+        // Transitional / legacy IDs.
+        0x1000 => Some(crate::device_id::NET),
+        0x1001 => Some(crate::device_id::BLOCK),
+        0x1002 => Some(crate::device_id::BALLOON),
+        0x1003 => Some(crate::device_id::CONSOLE),
+        0x1004 => Some(crate::device_id::SCSI),
+        0x1005 => Some(crate::device_id::RNG),
+        0x1009 => Some(9),
+        _ => None,
+    }
+}
+
 /// A virtio-pci function driven over a [`Hal`].
 pub struct VirtioPci<'a> {
     hal: &'a dyn Hal,
     pub caps: Caps,
     pub bars: BarMap,
+    /// Raw PCI device ID from configuration space.
     pub device_id: u32,
     pub vendor_id: u16,
 }
@@ -142,6 +162,11 @@ impl<'a> VirtioPci<'a> {
             return None;
         }
         Some(Self { hal, caps, bars, device_id, vendor_id })
+    }
+
+    /// Virtio device type (e.g. 3 for console/serial), independent of transitional/modern ID.
+    pub fn virtio_device_id(&self) -> u32 {
+        virtio_device_type(self.device_id).unwrap_or(0)
     }
 
     fn common_base(&self) -> usize {
@@ -251,6 +276,8 @@ impl<'a> VirtioPci<'a> {
 
     /// Notify the device that queue `queue_index` has new buffers.
     pub fn notify(&self, queue_index: u16) {
+        // QUEUE_NOTIFY_OFF belongs to the selected queue: select it first.
+        self.select_queue(queue_index);
         let off = self.queue_notify_off() as usize;
         let addr = self.notify_base() + off * self.caps.notify.notify_multiplier as usize;
         unsafe { self.hal.mmio_write16(addr, queue_index) };

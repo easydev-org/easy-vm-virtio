@@ -12,6 +12,7 @@ INITRD = os.environ.get("INITRD", "/tmp/virtio_test/initrd.cpio.gz")
 SOCK = os.environ.get("SOCK", "/tmp/virtio_test/serial.sock")
 CONSOLE = os.environ.get("CONSOLE", "/tmp/virtio_test/console.log")
 CPU = os.environ.get("CPU", "Skylake-Client-v4")
+PCI = os.environ.get("PCI", "0") == "1"
 
 MAGIC = b"EVRP"
 PING, INFO, FS_READ, FS_WRITE, FS_STAT, FS_LIST, SHUTDOWN = 1, 2, 3, 4, 5, 6, 7
@@ -88,6 +89,19 @@ def main():
         "-chardev", "socket,id=ser0,path=%s,server=off" % SOCK,
         "-device", "virtserialport,chardev=ser0,name=fileos",
     ]
+    if PCI:
+        cmd = [
+            "qemu-system-x86_64",
+            "-machine", "q35,accel=kvm,vmport=off",
+            "-cpu", CPU, "-smp", "1", "-m", "512",
+            "-display", "none", "-no-reboot",
+            "-serial", "file:%s" % CONSOLE,
+            "-kernel", KERNEL, "-initrd", INITRD,
+            "-append", "console=ttyS0 rdinit=/init panic=-1 rpc=1 pci=1 initcall_blacklist=virtio_pci_driver",
+            "-device", "virtio-serial-pci-non-transitional",
+            "-chardev", "socket,id=ser0,path=%s,server=off" % SOCK,
+            "-device", "virtserialport,chardev=ser0,name=fileos",
+        ]
     errlog = pathlib.Path("/tmp/virtio_test/qemu.stderr.log")
     errf = open(errlog, "wb")
     proc = subprocess.Popen(cmd, stderr=errf, stdout=errf)

@@ -22,19 +22,33 @@ def main():
         except FileNotFoundError: pass
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(SOCK); srv.listen(1)
-    cmd = [
-        "qemu-system-x86_64",
-        "-machine", "microvm,accel=kvm,acpi=on,pic=on,rtc=on,pcie=off,graphics=off",
-        "-cpu", os.environ.get("CPU", "Skylake-Client-v4"), "-smp", "1", "-m", "512",
-        "-display", "none", "-no-reboot",
-        "-serial", "file:%s" % CONSOLE,
-        "-kernel", KERNEL, "-initrd", INITRD,
-        "-append", "console=ttyS0 rdinit=/init panic=-1 initcall_blacklist=virtio_mmio_init",
-        "-global", "virtio-mmio.force-legacy=false",
-        "-device", "virtio-serial-device",
-        "-chardev", "socket,id=ser0,path=%s,server=off" % SOCK,
-        "-device", "virtserialport,chardev=ser0,name=fileos",
-    ]
+    if os.environ.get("PCI", "0") == "1":
+        cmd = [
+            "qemu-system-x86_64",
+            "-machine", "q35,accel=kvm,vmport=off",
+            "-cpu", os.environ.get("CPU", "Skylake-Client-v4"), "-smp", "1", "-m", "512",
+            "-display", "none", "-no-reboot",
+            "-serial", "file:%s" % CONSOLE,
+            "-kernel", KERNEL, "-initrd", INITRD,
+            "-append", "console=ttyS0 rdinit=/init panic=-1 pci=1 initcall_blacklist=virtio_pci_driver",
+            "-device", "virtio-serial-pci-non-transitional",
+            "-chardev", "socket,id=ser0,path=%s,server=off" % SOCK,
+            "-device", "virtserialport,chardev=ser0,name=fileos",
+        ]
+    else:
+        cmd = [
+            "qemu-system-x86_64",
+            "-machine", "microvm,accel=kvm,acpi=on,pic=on,rtc=on,pcie=off,graphics=off",
+            "-cpu", os.environ.get("CPU", "Skylake-Client-v4"), "-smp", "1", "-m", "512",
+            "-display", "none", "-no-reboot",
+            "-serial", "file:%s" % CONSOLE,
+            "-kernel", KERNEL, "-initrd", INITRD,
+            "-append", "console=ttyS0 rdinit=/init panic=-1 initcall_blacklist=virtio_mmio_init",
+            "-global", "virtio-mmio.force-legacy=false",
+            "-device", "virtio-serial-device",
+            "-chardev", "socket,id=ser0,path=%s,server=off" % SOCK,
+            "-device", "virtserialport,chardev=ser0,name=fileos",
+        ]
     errlog = pathlib.Path("/tmp/virtio_test/qemu.stderr.log")
     errf = open(errlog, "wb")
     proc = subprocess.Popen(cmd, stderr=errf, stdout=errf)

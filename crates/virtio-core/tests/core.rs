@@ -440,3 +440,14 @@ fn rpc_server_dispatch() {
     let (f, _) = rpc::decode(&out[..n]).unwrap();
     assert_eq!(f.seq, 99);
 }
+
+#[test]
+fn pci_device_type_mapping() {
+    use virtio_core::pci::virtio_device_type;
+    assert_eq!(virtio_device_type(0x1043), Some(3)); // modern virtio-serial
+    assert_eq!(virtio_device_type(0x1042), Some(2)); // modern virtio-blk
+    assert_eq!(virtio_device_type(0x1003), Some(3)); // transitional console
+    assert_eq!(virtio_device_type(0x1001), Some(2)); // transitional block
+    assert_eq!(virtio_device_type(0x1040), Some(0));
+    assert_eq!(virtio_device_type(0x1234), None);
+}

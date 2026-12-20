@@ -70,6 +70,23 @@ It exercises PING, INFO, FS_STAT, FS_READ, FS_WRITE, read-back, FS_LIST, error s
 SHUTDOWN over the virtio-serial port. This is the "driver replaces the userspace agent" path:
 file operations are served without any agent daemon.
 
+## virtio-pci modern transport test
+
+The same shim also supports a virtio-pci modern function (`pci=1` on the kernel command line,
+`virtio_serial_init_pci` in the core). The QEMU test runs with `-machine q35` +
+`virtio-serial-pci-non-transitional`:
+
+```sh
+cd shims/linux-initramfs
+PCI=1 python3 -u qemu_test.py
+PCI=1 python3 -u rpc_test.py
+```
+
+The shim reads the PCI vendor/device IDs and BAR addresses from `/sys/bus/pci/devices/*/config`
+and implements the PCI config-space HAL callbacks via `pread`/`pwrite` on that file. The core
+parses the virtio vendor capabilities (common / notify / ISR / device) and drives the common
+configuration structure over the mapped BAR.
+
 ## Host-side unit tests
 
 ```sh

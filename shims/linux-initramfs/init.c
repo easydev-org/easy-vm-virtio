@@ -54,7 +54,11 @@ struct HalTable {
     void (*log)(void *, uint8_t, const uint8_t *, size_t);
 };
 
+struct BarMap {
+    size_t bases[6];
+};
 extern int32_t virtio_serial_init(const struct HalTable *hal, size_t base);
+extern int32_t virtio_serial_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern int32_t virtio_serial_poll_control(void);
 extern void virtio_serial_poll(void);
 extern int32_t virtio_serial_avail(void);
@@ -141,6 +145,77 @@ static struct FileOpsTable RPC_OPS = { 0, ops_read_file, ops_write_file, ops_sta
 
 /* ---- Hal implementation ---- */
 static int mem_fd = -1;
+/* PCI config access (q35 test): selected device path and config fd. */
+static char pci_dir[256];
+static int pci_cfg_fd = -1;
+static size_t pci_bar_base[6];
+static int pci_mode = 0;
+
+static int find_virtio_pci(void) {
+    DIR *d = opendir("/sys/bus/pci/devices");
+    if (!d) return -1;
+    struct dirent *e;
+    int found = -1;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char p[320];
+        /* vendor */
+        int n = 0;
+        const char *pre = "/sys/bus/pci/devices/";
+        for (const char *q = pre; *q; q++) p[n++] = *q;
+        for (const char *q = e->d_name; *q && n < 240; q++) p[n++] = *q;
+        const char *suf = "/vendor";
+        for (const char *q = suf; *q; q++) p[n++] = *q;
+        p[n] = 0;
+        int f = open(p, O_RDONLY);
+        if (f < 0) continue;
+        char b[32] = {0};
+        ssize_t r = read(f, b, sizeof(b) - 1);
+        close(f);
+        if (r > 0 && strstr(b, "0x1af4")) {
+            n = 0;
+            for (const char *q = pre; *q; q++) p[n++] = *q;
+            for (const char *q = e->d_name; *q && n < 240; q++) p[n++] = *q;
+            p[n] = 0;
+            strncpy(pci_dir, p, sizeof(pci_dir) - 1);
+            pci_dir[sizeof(pci_dir) - 1] = 0;
+            found = 0;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static uint32_t h_pci_read_config(void *c, uint16_t o, uint8_t l);
+static int pci_open(void) {
+    if (find_virtio_pci() < 0) return -1;
+    char p[320];
+    int n = 0;
+    for (const char *q = pci_dir; *q; q++) p[n++] = *q;
+    for (const char *q = "/config"; *q; q++) p[n++] = *q;
+    p[n] = 0;
+    pci_cfg_fd = open(p, O_RDWR);
+    if (pci_cfg_fd < 0) return -1;
+    /* Read BAR addresses straight from PCI config space (works without a bound driver). */
+    for (int i = 0; i < 6; i++) pci_bar_base[i] = 0;
+    for (int i = 0; i < 6; i++) {
+        uint32_t bar = h_pci_read_config(0, (uint16_t)(0x10 + i * 4), 4);
+        if (bar & 1) continue; /* I/O BAR */
+        uint32_t type = (bar >> 1) & 3;
+        size_t addr = (size_t)(bar & ~0xfu);
+        if (type == 2 && i < 5) {
+            uint32_t hi = h_pci_read_config(0, (uint16_t)(0x10 + (i + 1) * 4), 4);
+            addr |= (size_t)hi << 32;
+            pci_bar_base[i + 1] = addr;
+            pci_bar_base[i] = addr;
+            i++;
+            continue;
+        }
+        pci_bar_base[i] = addr;
+    }
+    return 0;
+}
 static void console_write(const char *s);
 
 /* Map the page containing `addr` and return the virtual pointer; MMIO accesses are within one
@@ -171,8 +246,21 @@ static uint16_t h_mmio_read16(void *c, size_t a) { (void)c; uint8_t *p = slot_pt
 static void h_mmio_write16(void *c, size_t a, uint16_t v) { (void)c; uint8_t *p = slot_ptr(a); if (p) *(volatile uint16_t *)p = v; }
 static uint32_t h_mmio_read32(void *c, size_t a) { (void)c; uint8_t *p = slot_ptr(a); return p ? *(volatile uint32_t *)p : 0; }
 static void h_mmio_write32(void *c, size_t a, uint32_t v) { (void)c; uint8_t *p = slot_ptr(a); if (p) *(volatile uint32_t *)p = v; }
-static uint32_t h_pci_read_config(void *c, uint16_t o, uint8_t l) { (void)c; (void)o; (void)l; return 0; }
-static void h_pci_write_config(void *c, uint16_t o, uint8_t l, uint32_t v) { (void)c; (void)o; (void)l; (void)v; }
+static uint32_t h_pci_read_config(void *c, uint16_t o, uint8_t l) {
+    (void)c;
+    uint8_t b[4] = {0};
+    if (pci_cfg_fd < 0) return 0;
+    if (pread(pci_cfg_fd, b, l, o) != l) return 0;
+    uint32_t v = 0;
+    for (int i = 0; i < l; i++) v |= (uint32_t)b[i] << (8 * i);
+    return v;
+}
+static void h_pci_write_config(void *c, uint16_t o, uint8_t l, uint32_t v) {
+    (void)c;
+    uint8_t b[4];
+    for (int i = 0; i < l; i++) b[i] = (uint8_t)(v >> (8 * i));
+    if (pci_cfg_fd >= 0) (void)pwrite(pci_cfg_fd, b, l, o);
+}
 
 static int h_dma_alloc(void *c, size_t len, size_t align, struct DmaBuf *out) {
     (void)c;
@@ -290,7 +378,31 @@ int main(void) {
     HAL.dma_sync_for_device = h_dma_sync_for_device; HAL.dma_sync_for_cpu = h_dma_sync_for_cpu;
     HAL.now_us = h_now_us; HAL.delay_us = h_delay_us; HAL.page_size = h_page_size; HAL.log = h_log;
 
-    size_t base = find_mmio(3); /* virtio-console/serial */
+    {
+        int cfd = open("/proc/cmdline", O_RDONLY);
+        if (cfd >= 0) {
+            char cb[512]; ssize_t cn = read(cfd, cb, sizeof(cb) - 1); close(cfd);
+            if (cn > 0) { cb[cn] = 0; if (strstr(cb, "pci=1")) pci_mode = 1; }
+        }
+    }
+    size_t base = 0;
+    int rc = -1;
+    if (pci_mode) {
+        if (pci_open() < 0) { console_write("SHIM: no virtio pci device\n"); goto done; }
+        struct BarMap bars;
+        for (int i = 0; i < 6; i++) bars.bases[i] = pci_bar_base[i];
+        rc = virtio_serial_init_pci(&HAL, &bars);
+        console_write("SHIM: pci init\n");
+        char line[128];
+        char *lp = line;
+        lp = app(lp, "SHIM: init rc=");
+        lp = fmt_u64(lp, (unsigned long long)(rc < 0 ? 0 : rc));
+        lp = app(lp, rc < 0 ? " (error)\n" : "\n");
+        *lp = 0;
+        console_write(line);
+        goto after_init;
+    }
+    base = find_mmio(3); /* virtio-console/serial */
     if (!base) { console_write("SHIM: no virtio-serial mmio slot\n"); goto done; }
     char line[128];
     {
@@ -302,7 +414,7 @@ int main(void) {
         console_write(line);
     }
 
-    int rc = virtio_serial_init(&HAL, base);
+    rc = virtio_serial_init(&HAL, base);
     {
         char *p = line;
         p = app(p, "SHIM: init rc=");
@@ -311,6 +423,7 @@ int main(void) {
         *p = 0;
         console_write(line);
     }
+after_init:
     if (rc != 0) goto done;
 
     /* Wait for the named port to be opened by the core. */

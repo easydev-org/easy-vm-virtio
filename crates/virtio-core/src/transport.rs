@@ -42,6 +42,95 @@ impl<'a> QueueTransport for crate::pci::VirtioPci<'a> {
     }
 }
 
+/// Transport-agnostic view used by device drivers (virtio-serial, ...).
+///
+/// Holds either a virtio-mmio slot or a virtio-pci modern function. Both transports expose the
+/// same operations the device drivers need.
+pub enum DevTransport<'a> {
+    Mmio(crate::mmio::Mmio<'a>),
+    Pci(crate::pci::VirtioPci<'a>),
+}
+
+impl<'a> DevTransport<'a> {
+    pub fn device_id(&self) -> u32 {
+        match self {
+            DevTransport::Mmio(m) => m.device_id,
+            DevTransport::Pci(p) => p.virtio_device_id(),
+        }
+    }
+
+    pub fn status(&self) -> u8 {
+        match self {
+            DevTransport::Mmio(m) => m.status(),
+            DevTransport::Pci(p) => p.status(),
+        }
+    }
+
+    pub fn set_status(&self, v: u8) {
+        match self {
+            DevTransport::Mmio(m) => m.set_status(v),
+            DevTransport::Pci(p) => p.set_status(v),
+        }
+    }
+
+    pub fn reset(&self) {
+        match self {
+            DevTransport::Mmio(m) => m.reset(),
+            DevTransport::Pci(p) => p.reset(),
+        }
+    }
+
+    pub fn device_features(&self) -> u64 {
+        match self {
+            DevTransport::Mmio(m) => m.device_features(),
+            DevTransport::Pci(p) => p.device_features(),
+        }
+    }
+
+    /// Standard init: reset, ACKNOWLEDGE, DRIVER, negotiate features, FEATURES_OK.
+    pub fn init(&self, wanted: u64) -> Option<u64> {
+        match self {
+            DevTransport::Mmio(m) => m.init(wanted),
+            DevTransport::Pci(p) => p.init(wanted),
+        }
+    }
+
+    pub fn driver_ok(&self) {
+        match self {
+            DevTransport::Mmio(m) => m.driver_ok(),
+            DevTransport::Pci(p) => p.driver_ok(),
+        }
+    }
+
+    pub fn setup_queue(
+        &self,
+        index: u16,
+        size: u16,
+        event_idx: bool,
+        hal: &dyn Hal,
+    ) -> Option<(SplitQueue, Layout)> {
+        match self {
+            DevTransport::Mmio(m) => m.setup_queue(index, size, event_idx, hal),
+            DevTransport::Pci(p) => p.setup_queue(index, size, event_idx, hal),
+        }
+    }
+
+    pub fn notify(&self, queue_index: u16) {
+        match self {
+            DevTransport::Mmio(m) => m.notify(queue_index),
+            DevTransport::Pci(p) => p.notify(queue_index),
+        }
+    }
+
+    /// Read and acknowledge the interrupt status.
+    pub fn ack_interrupt(&self) -> u32 {
+        match self {
+            DevTransport::Mmio(m) => m.ack_interrupt(),
+            DevTransport::Pci(p) => p.read_isr() as u32,
+        }
+    }
+}
+
 /// Mark the device ready (DRIVER_OK).
 pub fn driver_ok(t: &dyn QueueTransport) {
     t.set_status(t.status() | status::DRIVER_OK);
