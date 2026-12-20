@@ -18,7 +18,8 @@ Windows, macOS DriverKit).
   - `serial.rs` / `serial_dev.rs` — virtio-serial/console protocol + MMIO device driver with C ABI
   - `vsock.rs` — virtio-vsock wire protocol (header, credits, stream state machine)
   - `rpc.rs` — private "extra" host↔guest frame protocol (agent replacement candidate)
-- `shims/linux-initramfs/` — Phase-1 Linux shim: static musl `init` + QEMU microvm test.
+- `shims/linux-initramfs/` — Phase-1 Linux shim: static musl `init` + QEMU microvm tests
+  (`qemu_test.py` for the raw port, `rpc_test.py` for the private RPC protocol).
 - `docs/phase1.md` — Phase-1 scope, test instructions, bring-up notes.
 
 ## Phase 1 result
@@ -26,6 +27,8 @@ Windows, macOS DriverKit).
 - Shared core unit tests: `cargo test` (mock HAL, no VM).
 - End-to-end: QEMU `microvm` (`-cpu Skylake-Client-v4`) + `virtio-serial-device` + Linux initramfs
   shim built against the Rust core — control handshake and 5 ping/pong round trips pass.
+- Private RPC (`rpc.rs` / `rpc_server.rs` / `serial_rpc.rs`): PING, INFO, FS_READ, FS_WRITE,
+  FS_STAT, FS_LIST, SHUTDOWN over the virtio-serial port, no userspace agent daemon.
 
 ```sh
 cd shims/linux-initramfs && ./run_qemu.sh

@@ -281,3 +281,162 @@ fn device_state_machine() {
     st.driver_ok(&t);
     assert!(st.is_ready());
 }
+
+// ---- RPC server over an in-memory file table ----
+
+struct MemFs {
+    files: std::cell::RefCell<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+}
+
+impl MemFs {
+    fn new() -> Self {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(b"/hello.txt".to_vec(), b"hello world\n".to_vec());
+        Self { files: std::cell::RefCell::new(m) }
+    }
+}
+
+impl virtio_core::rpc_server::FileOps for MemFs {
+    fn read_file(&self, path: &[u8], offset: u64, buf: &mut [u8]) -> i32 {
+        let files = self.files.borrow();
+        let Some(data) = files.get(path) else { return -2 };
+        let start = offset as usize;
+        if start >= data.len() { return 0; }
+        let n = std::cmp::min(buf.len(), data.len() - start);
+        buf[..n].copy_from_slice(&data[start..start + n]);
+        n as i32
+    }
+    fn write_file(&self, path: &[u8], offset: u64, data: &[u8]) -> i32 {
+        let mut files = self.files.borrow_mut();
+        let entry = files.entry(path.to_vec()).or_default();
+        let start = offset as usize;
+        if entry.len() < start + data.len() {
+            entry.resize(start + data.len(), 0);
+        }
+        entry[start..start + data.len()].copy_from_slice(data);
+        data.len() as i32
+    }
+    fn stat_file(&self, path: &[u8]) -> Result<virtio_core::rpc_server::Stat, i32> {
+        let files = self.files.borrow();
+        match files.get(path) {
+            Some(d) => Ok(virtio_core::rpc_server::Stat { size: d.len() as u64, mode: 0o100644 }),
+            None => Err(-2),
+        }
+    }
+    fn list_dir(&self, _path: &[u8], out: &mut [u8]) -> i32 {
+        let files = self.files.borrow();
+        let mut pos = 4usize;
+        let mut count = 0u32;
+        for k in files.keys() {
+            if pos + 4 + k.len() > out.len() { break; }
+            out[pos..pos + 4].copy_from_slice(&(k.len() as u32).to_le_bytes());
+            pos += 4;
+            out[pos..pos + k.len()].copy_from_slice(k);
+            pos += k.len();
+            count += 1;
+        }
+        out[0..4].copy_from_slice(&count.to_le_bytes());
+        pos as i32
+    }
+}
+
+fn build<F: FnOnce(&mut Encoder) -> Option<()>>(f: F) -> Vec<u8> {
+    let mut buf = [0u8; 512];
+    let n = {
+        let mut enc = Encoder::new(&mut buf);
+        f(&mut enc).unwrap();
+        enc.len()
+    };
+    buf[..n].to_vec()
+}
+
+fn rpc_call(server: &mut virtio_core::rpc_server::RpcServer, kind: u8, seq: u32, payload: &[u8]) -> (u8, u32, Vec<u8>) {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&virtio_core::rpc::MAGIC);
+    frame.push(virtio_core::rpc::VERSION);
+    frame.push(kind);
+    frame.extend_from_slice(&seq.to_le_bytes());
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    assert_eq!(server.feed(&frame), frame.len());
+    let mut out = vec![0u8; 65536];
+    let n = server.next_response(&mut out);
+    assert!(n > 0, "no response");
+    let (f, consumed) = virtio_core::rpc::decode(&out[..n]).unwrap();
+    assert_eq!(consumed, n);
+    (f.kind, f.seq, f.payload.to_vec())
+}
+
+#[test]
+fn rpc_server_dispatch() {
+    use virtio_core::rpc;
+    use virtio_core::rpc_server::RpcServer;
+    let fs = MemFs::new();
+    let mut s = RpcServer::new(&fs, "testos", "1.0");
+
+    // PING
+    let (k, seq, p) = rpc_call(&mut s, rpc::kind::PING, 1, &[]);
+    assert_eq!((k, seq), (rpc::kind::PING, 1));
+    assert!(p.is_empty());
+
+    // INFO
+    let (k, _, p) = rpc_call(&mut s, rpc::kind::INFO, 2, &[]);
+    assert_eq!(k, rpc::kind::INFO);
+    let mut d = Decoder::new(&p);
+    assert_eq!(d.string(), Some("testos"));
+    assert_eq!(d.string(), Some("1.0"));
+
+    // STAT existing and missing
+    let req = build(|enc| { enc.string("/hello.txt").unwrap(); Some(()) });
+    let (_, _, p) = rpc_call(&mut s, rpc::kind::FS_STAT, 3, &req);
+    let mut d = Decoder::new(&p);
+    assert_eq!(d.i32(), Some(0));
+    assert_eq!(d.u64(), Some(12));
+    assert_eq!(d.u32(), Some(0o100644));
+    let req2 = build(|enc| { enc.string("/missing").unwrap(); Some(()) });
+    let (_, _, p) = rpc_call(&mut s, rpc::kind::FS_STAT, 4, &req2);
+    assert_eq!(Decoder::new(&p).i32(), Some(-2));
+
+    // READ
+    let req = build(|enc| { enc.string("/hello.txt").unwrap(); enc.u64(0).unwrap(); enc.u32(64).unwrap(); Some(()) });
+    let (_, _, p) = rpc_call(&mut s, rpc::kind::FS_READ, 5, &req);
+    let mut d = Decoder::new(&p);
+    assert_eq!(d.i32(), Some(0));
+    assert_eq!(d.blob(), Some(&b"hello world\n"[..]));
+
+    // WRITE then READ back
+    let req = build(|enc| { enc.string("/new.txt").unwrap(); enc.u64(0).unwrap(); enc.blob(b"abc").unwrap(); Some(()) });
+    let (_, _, p) = rpc_call(&mut s, rpc::kind::FS_WRITE, 6, &req);
+    let mut d = Decoder::new(&p);
+    assert_eq!(d.i32(), Some(0));
+    assert_eq!(d.u32(), Some(3));
+    let req = build(|enc| { enc.string("/new.txt").unwrap(); enc.u64(0).unwrap(); enc.u32(16).unwrap(); Some(()) });
+    let (_, _, p) = rpc_call(&mut s, rpc::kind::FS_READ, 7, &req);
+    let mut d = Decoder::new(&p);
+    assert_eq!(d.i32(), Some(0));
+    assert_eq!(d.blob(), Some(&b"abc"[..]));
+
+    // LIST
+    let req = build(|enc| { enc.string("/").unwrap(); Some(()) });
+    let (_, _, p) = rpc_call(&mut s, rpc::kind::FS_LIST, 8, &req);
+    let mut d = Decoder::new(&p);
+    assert_eq!(d.i32(), Some(0));
+    let blob = d.blob().unwrap();
+    let count = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+    assert_eq!(count, 2);
+
+    // fragmented input: feed one frame byte by byte
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&rpc::MAGIC);
+    frame.push(rpc::VERSION);
+    frame.push(rpc::kind::PING);
+    frame.extend_from_slice(&99u32.to_le_bytes());
+    frame.extend_from_slice(&0u32.to_le_bytes());
+    for b in &frame {
+        assert_eq!(s.feed(&[*b]), 1);
+    }
+    let mut out = vec![0u8; 1024];
+    let n = s.next_response(&mut out);
+    let (f, _) = rpc::decode(&out[..n]).unwrap();
+    assert_eq!(f.seq, 99);
+}

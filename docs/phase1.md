@@ -56,6 +56,20 @@ builds the core + initramfs, starts QEMU microvm with
 and checks 5 ping/pong round trips. The vCPU is `Skylake-Client-v4` by default (override with
 `CPU=...`).
 
+## Private RPC over virtio-serial
+
+`shims/linux-initramfs/init.c` also runs the private RPC server (`rpc=1` on the kernel command
+line): the Rust core dispatches EVRP frames to the shim's file operations (`read_file`,
+`write_file`, `stat_file`, `list_dir`). The host-side test is `shims/linux-initramfs/rpc_test.py`:
+
+```sh
+cd shims/linux-initramfs && make rpc-test
+```
+
+It exercises PING, INFO, FS_STAT, FS_READ, FS_WRITE, read-back, FS_LIST, error status and
+SHUTDOWN over the virtio-serial port. This is the "driver replaces the userspace agent" path:
+file operations are served without any agent daemon.
+
 ## Host-side unit tests
 
 ```sh

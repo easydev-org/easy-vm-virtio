@@ -50,3 +50,11 @@ jobs:
             INITRD="$PWD/initrd.cpio.gz" \
             SOCK=/tmp/virtio_test/serial.sock CONSOLE=/tmp/virtio_test/console.log \
             python3 -u qemu_test.py
+      - name: QEMU microvm private RPC over virtio-serial
+        run: |
+          set -eu
+          cd shims/linux-initramfs
+          KERNEL=/tmp/virtio_test/linux-microvm-bzImage \
+            INITRD="$PWD/initrd.cpio.gz" \
+            SOCK=/tmp/virtio_test/serial.sock CONSOLE=/tmp/virtio_test/console.log \
+            python3 -u rpc_test.py

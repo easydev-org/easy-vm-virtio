@@ -63,6 +63,82 @@ extern int32_t virtio_serial_write(const uint8_t *buf, size_t len);
 extern int32_t virtio_serial_port(void);
 extern void virtio_serial_shutdown(void);
 
+/* ---- private RPC server C ABI (from virtio-core) ---- */
+struct FileOpsTable {
+    void *ctx;
+    int32_t (*read_file)(void *, const uint8_t *, size_t, uint64_t, uint8_t *, size_t);
+    int32_t (*write_file)(void *, const uint8_t *, size_t, uint64_t, const uint8_t *, size_t);
+    int32_t (*stat_file)(void *, const uint8_t *, size_t, uint64_t *, uint32_t *);
+    int32_t (*list_dir)(void *, const uint8_t *, size_t, uint8_t *, size_t);
+};
+extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os_name, const uint8_t *version);
+extern int32_t virtio_rpc_poll(void);
+
+#include <dirent.h>
+#include <sys/stat.h>
+
+static int path_from(const uint8_t *p, size_t n, char *out, size_t cap) {
+    if (n == 0 || n + 1 > cap) return -1;
+    memcpy(out, p, n);
+    out[n] = 0;
+    return 0;
+}
+static int32_t ops_read_file(void *c, const uint8_t *path, size_t plen, uint64_t off, uint8_t *buf, size_t len) {
+    (void)c;
+    char p[512];
+    if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return -2;
+    ssize_t n = pread(fd, buf, len, (off_t)off);
+    close(fd);
+    return n < 0 ? -5 : (int32_t)n;
+}
+static int32_t ops_write_file(void *c, const uint8_t *path, size_t plen, uint64_t off, const uint8_t *data, size_t len) {
+    (void)c;
+    char p[512];
+    if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
+    int fd = open(p, O_WRONLY | O_CREAT, 0644);
+    if (fd < 0) return -2;
+    ssize_t n = pwrite(fd, data, len, (off_t)off);
+    close(fd);
+    return n < 0 ? -5 : (int32_t)n;
+}
+static int32_t ops_stat_file(void *c, const uint8_t *path, size_t plen, uint64_t *size, uint32_t *mode) {
+    (void)c;
+    char p[512];
+    if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
+    struct stat st;
+    if (stat(p, &st) < 0) return -2;
+    *size = (uint64_t)st.st_size;
+    *mode = (uint32_t)st.st_mode;
+    return 0;
+}
+static int32_t ops_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *out, size_t cap) {
+    (void)c;
+    char p[512];
+    if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
+    DIR *d = opendir(p);
+    if (!d) return -2;
+    size_t pos = 4;
+    uint32_t count = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        size_t nl = strlen(e->d_name);
+        if (pos + 4 + nl > cap) break;
+        uint32_t l = (uint32_t)nl;
+        memcpy(out + pos, &l, 4);
+        pos += 4;
+        memcpy(out + pos, e->d_name, nl);
+        pos += nl;
+        count++;
+    }
+    closedir(d);
+    memcpy(out, &count, 4);
+    return (int32_t)pos;
+}
+static struct FileOpsTable RPC_OPS = { 0, ops_read_file, ops_write_file, ops_stat_file, ops_list_dir };
+
 /* ---- Hal implementation ---- */
 static int mem_fd = -1;
 static void console_write(const char *s);
@@ -254,6 +330,34 @@ int main(void) {
         console_write(line);
     }
     if (port <= 0) goto done;
+
+    /* RPC mode: create a fixture file, start the RPC server and loop. */
+    {
+        int rfd = open("/rpc_test.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (rfd >= 0) { const char *fixture = "hello rpc from guest\n"; write(rfd, fixture, strlen(fixture)); close(rfd); }
+    }
+    int rpc_mode = 0;
+    {
+        int cfd = open("/proc/cmdline", O_RDONLY);
+        if (cfd >= 0) {
+            char cb[512]; ssize_t cn = read(cfd, cb, sizeof(cb) - 1); close(cfd);
+            if (cn > 0) { cb[cn] = 0; if (strstr(cb, "rpc=1")) rpc_mode = 1; }
+        }
+    }
+    if (rpc_mode) {
+        virtio_rpc_init(&RPC_OPS, (const uint8_t *)"linux", (const uint8_t *)"fileos-initramfs-1");
+        console_write("SHIM: RPC mode\n");
+        int loops = 0;
+        while (loops++ < 200000) {
+            virtio_serial_poll();
+            int sent = virtio_rpc_poll();
+            (void)sent;
+            usleep(1000);
+            /* Exit when the host closes the port (host sends "quit" is not part of RPC; use timeout). */
+        }
+        console_write("SHIM: RPC done\n");
+        goto done;
+    }
 
     const char *ready = "GUEST_READY\n";
     virtio_serial_write((const uint8_t *)ready, strlen(ready));

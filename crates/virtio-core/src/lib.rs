@@ -30,6 +30,8 @@ pub mod mmio;
 pub mod pci;
 pub mod queue;
 pub mod rpc;
+pub mod rpc_server;
+pub mod serial_rpc;
 pub mod transport;
 pub mod serial;
 pub mod serial_dev;
