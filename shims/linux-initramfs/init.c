@@ -18,7 +18,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -129,7 +128,9 @@ static void h_delay_us(void *c, uint32_t us) { (void)c; struct timespec ts = { u
 static size_t h_page_size(void *c) { (void)c; return 4096; }
 static void h_log(void *c, uint8_t level, const uint8_t *msg, size_t len) {
     (void)c;
-    printf("[virtio-core:%u] %.*s\n", level, (int)len, (const char *)msg);
+    (void)level;
+    (void)msg;
+    (void)len;
 }
 
 static struct HalTable HAL;
@@ -153,6 +154,24 @@ static size_t find_mmio(uint32_t want_id) {
     }
     return 0;
 }
+
+static char *fmt_u64(char *p, unsigned long long v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) { *p++ = '0'; return p; }
+    while (v > 0) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n > 0) *p++ = tmp[--n];
+    return p;
+}
+static char *fmt_hex(char *p, unsigned long long v) {
+    char tmp[20];
+    int n = 0;
+    if (v == 0) { *p++ = '0'; return p; }
+    while (v > 0) { int d = (int)(v & 0xf); tmp[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v >>= 4; }
+    while (n > 0) *p++ = tmp[--n];
+    return p;
+}
+static char *app(char *p, const char *s) { while (*s) *p++ = *s++; return p; }
 
 static char rx_buf[8192];
 static size_t rx_len = 0;
@@ -198,12 +217,24 @@ int main(void) {
     size_t base = find_mmio(3); /* virtio-console/serial */
     if (!base) { console_write("SHIM: no virtio-serial mmio slot\n"); goto done; }
     char line[128];
-    snprintf(line, sizeof(line), "SHIM: virtio-serial at %#zx\n", base);
-    console_write(line);
+    {
+        char *p = line;
+        p = app(p, "SHIM: virtio-serial at 0x");
+        p = fmt_hex(p, (unsigned long long)base);
+        p = app(p, "\n");
+        *p = 0;
+        console_write(line);
+    }
 
     int rc = virtio_serial_init(&HAL, base);
-    snprintf(line, sizeof(line), "SHIM: init rc=%d\n", rc);
-    console_write(line);
+    {
+        char *p = line;
+        p = app(p, "SHIM: init rc=");
+        p = fmt_u64(p, (unsigned long long)(rc < 0 ? 0 : rc));
+        p = app(p, rc < 0 ? " (error)\n" : "\n");
+        *p = 0;
+        console_write(line);
+    }
     if (rc != 0) goto done;
 
     /* Wait for the named port to be opened by the core. */
@@ -214,8 +245,14 @@ int main(void) {
         if (port > 0) break;
         usleep(5000);
     }
-    snprintf(line, sizeof(line), "SHIM: port=%d\n", port);
-    console_write(line);
+    {
+        char *p = line;
+        p = app(p, "SHIM: port=");
+        p = fmt_u64(p, (unsigned long long)(port < 0 ? 0 : port));
+        p = app(p, port < 0 ? " (none)\n" : "\n");
+        *p = 0;
+        console_write(line);
+    }
     if (port <= 0) goto done;
 
     const char *ready = "GUEST_READY\n";
@@ -234,10 +271,24 @@ int main(void) {
         if (strcmp(cmd, "quit") == 0) { console_write("SHIM: quit\n"); break; }
         if (strncmp(cmd, "ping:", 5) == 0) {
             char reply[8300];
-            int n = snprintf(reply, sizeof(reply), "pong:%s\n", cmd + 5);
+            memset(reply, 0, sizeof(reply));
+            char *rp = reply;
+            rp = app(rp, "pong:");
+            rp = app(rp, cmd + 5);
+            rp = app(rp, "\n");
+            *rp = 0;
+            int n = (int)(rp - reply);
             int w = virtio_serial_write((const uint8_t *)reply, (size_t)n);
-            snprintf(line, sizeof(line), "SHIM: pong len=%d w=%d\n", (int)strlen(cmd + 5), w);
-            console_write(line);
+            {
+                char *p = line;
+                p = app(p, "SHIM: pong len=");
+                p = fmt_u64(p, (unsigned long long)strlen(cmd + 5));
+                p = app(p, " w=");
+                p = fmt_u64(p, (unsigned long long)(w < 0 ? 0 : w));
+                p = app(p, w < 0 ? " (error)\n" : "\n");
+                *p = 0;
+                console_write(line);
+            }
         }
     }
 done:
