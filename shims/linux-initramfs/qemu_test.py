@@ -99,10 +99,11 @@ def main():
         pass
     console = pathlib.Path(CONSOLE).read_text(errors="replace") if pathlib.Path(CONSOLE).exists() else ""
     print("--- console (shim lines) ---")
-    for l in console.splitlines():
-        if "SHIM" in l or "virtio-core" in l or "virtio" in l.lower():
-            print(l[:160])
-    print("--- end ---")
+    lines = console.splitlines()
+    shown = [l for l in lines if "SHIM" in l or "virtio-core" in l or "virtio" in l.lower()]
+    for l in (shown if ok else lines[-40:]):
+        print(l[:200])
+    print("--- end (console lines=%d) ---" % len(lines))
     return 0 if ok else 1
 
 if __name__ == "__main__":
