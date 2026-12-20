@@ -4,6 +4,9 @@
 //! the per-operation request/response encoding; the per-OS shim only supplies a small
 //! [`FileOps`] table (read/write/stat/list). The server never allocates: all buffers are provided
 //! by the caller.
+//!
+//! All large buffers live inside [`RpcServer`] (never on the caller's stack): the core is used
+//! from kernel threads whose stacks are small (FreeBSD kernel stacks are 16 KiB by default).
 
 use crate::rpc::{self, Decoder, Encoder, Frame};
 
@@ -31,6 +34,8 @@ pub trait FileOps {
 pub const MAX_FRAME: usize = 64 * 1024;
 /// Maximum response size produced by the server (including the frame header).
 pub const MAX_RESPONSE: usize = 64 * 1024;
+/// Maximum data payload carried in one FS_READ / FS_LIST response.
+pub const MAX_DATA: usize = 32768;
 
 /// Stateful RPC server over a byte stream.
 pub struct RpcServer<'a> {
@@ -45,6 +50,10 @@ pub struct RpcServer<'a> {
     resp_lens: [usize; RESP_SLOTS],
     resp_head: usize,
     resp_len: usize,
+    /// Scratch buffers (in the struct so kernel-thread stacks stay small).
+    scratch_out: [u8; MAX_RESPONSE],
+    scratch_payload: [u8; MAX_RESPONSE],
+    scratch_data: [u8; MAX_DATA],
 }
 
 impl<'a> RpcServer<'a> {
@@ -59,7 +68,41 @@ impl<'a> RpcServer<'a> {
             resp_lens: [0; RESP_SLOTS],
             resp_head: 0,
             resp_len: 0,
+            scratch_out: [0u8; MAX_RESPONSE],
+            scratch_payload: [0u8; MAX_RESPONSE],
+            scratch_data: [0u8; MAX_DATA],
         }
+    }
+
+    /// Initialise a server in place at `dst` without constructing it on the stack.
+    ///
+    /// `RpcServer` is large (hundreds of KiB of buffers), which does not fit on a kernel-thread
+    /// stack (FreeBSD default kernel stacks are 16 KiB). Kernel shims store the server in static
+    /// or DMA memory and call this from their init path.
+    ///
+    /// # Safety
+    /// `dst` must point to writable, suitably aligned memory for one `RpcServer<'static>` and must
+    /// not be used as a server until this returns. `ops`, `os_name` and `version` must outlive it.
+    pub unsafe fn init_in_place(
+        dst: *mut RpcServer<'static>,
+        ops: &'static dyn FileOps,
+        os_name: &'static str,
+        version: &'static str,
+    ) {
+        core::ptr::addr_of_mut!((*dst).ops).write(ops);
+        core::ptr::addr_of_mut!((*dst).os_name).write(os_name);
+        core::ptr::addr_of_mut!((*dst).version).write(version);
+        core::ptr::addr_of_mut!((*dst).rx_len).write(0);
+        core::ptr::addr_of_mut!((*dst).resp_head).write(0);
+        core::ptr::addr_of_mut!((*dst).resp_len).write(0);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).rx) as *mut u8, 0, MAX_FRAME);
+        let resp = core::ptr::addr_of_mut!((*dst).resp) as *mut u8;
+        core::ptr::write_bytes(resp, 0, core::mem::size_of::<[[u8; MAX_RESPONSE]; RESP_SLOTS]>());
+        let lens = core::ptr::addr_of_mut!((*dst).resp_lens) as *mut usize;
+        core::ptr::write_bytes(lens, 0, RESP_SLOTS);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).scratch_out) as *mut u8, 0, MAX_RESPONSE);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).scratch_payload) as *mut u8, 0, MAX_RESPONSE);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).scratch_data) as *mut u8, 0, MAX_DATA);
     }
 
     /// Feed bytes received from the host. Returns the number of bytes consumed from `data`.
@@ -94,113 +137,31 @@ impl<'a> RpcServer<'a> {
     }
 
     fn dispatch_and_queue(&mut self) {
-        // Decode the frame at the front of `rx`; dispatch writes the response into `pending`.
-        if let Some((frame, _n)) = rpc::decode(&self.rx[..self.rx_len]) {
-            let mut out = [0u8; MAX_RESPONSE];
-            let len = self.handle(frame, &mut out);
-            if len > 0 {
-                self.queue_response(&out[..len]);
-            }
-        }
-    }
-
-    fn handle(&self, frame: Frame<'_>, out: &mut [u8]) -> usize {
-        let mut payload = [0u8; MAX_RESPONSE];
-        let plen = self.dispatch_payload(frame, &mut payload);
-        let plen = match plen {
-            Some(n) => n,
-            None => return 0,
+        let frame = match rpc::decode(&self.rx[..self.rx_len]) {
+            Some((frame, _n)) => frame,
+            None => return,
         };
-        let resp = Frame { kind: frame.kind, seq: frame.seq, payload: &payload[..plen] };
-        resp.encode(out).unwrap_or(0)
-    }
-
-    /// Returns `Some(payload_len)` or `None` to drop the frame.
-    fn dispatch_payload(&self, frame: Frame<'_>, payload: &mut [u8]) -> Option<usize> {
-        let mut d = Decoder::new(frame.payload);
-        let mut e = Encoder::new(payload);
-        match frame.kind {
-            rpc::kind::PING => Some(0),
-            rpc::kind::INFO => {
-                e.string(self.os_name)?;
-                e.string(self.version)?;
-                Some(e.len())
-            }
-            rpc::kind::FS_READ => {
-                let path = d.blob()?;
-                let offset = d.u64()?;
-                let len = d.u32()? as usize;
-                let mut data = [0u8; 32768];
-                let n = core::cmp::min(len, data.len());
-                let rc = self.ops.read_file(path, offset, &mut data[..n]);
-                if rc < 0 {
-                    e.i32(rc)?;
-                    e.blob(&[])?;
-                } else {
-                    e.i32(0)?;
-                    e.blob(&data[..rc as usize])?;
-                }
-                Some(e.len())
-            }
-            rpc::kind::FS_WRITE => {
-                let path = d.blob()?;
-                let offset = d.u64()?;
-                let data = d.blob()?;
-                let rc = self.ops.write_file(path, offset, data);
-                if rc < 0 {
-                    e.i32(rc)?;
-                    e.u32(0)?;
-                } else {
-                    e.i32(0)?;
-                    e.u32(rc as u32)?;
-                }
-                Some(e.len())
-            }
-            rpc::kind::FS_STAT => {
-                let path = d.blob()?;
-                match self.ops.stat_file(path) {
-                    Ok(st) => {
-                        e.i32(0)?;
-                        e.u64(st.size)?;
-                        e.u32(st.mode)?;
-                    }
-                    Err(rc) => {
-                        e.i32(rc)?;
-                        e.u64(0)?;
-                        e.u32(0)?;
-                    }
-                }
-                Some(e.len())
-            }
-            rpc::kind::FS_LIST => {
-                let path = d.blob()?;
-                let mut buf = [0u8; 32768];
-                let rc = self.ops.list_dir(path, &mut buf);
-                if rc < 0 {
-                    e.i32(rc)?;
-                    e.blob(&[])?;
-                } else {
-                    e.i32(0)?;
-                    e.blob(&buf[..rc as usize])?;
-                }
-                Some(e.len())
-            }
-            rpc::kind::SHUTDOWN => {
-                let _mode = d.u8();
-                e.i32(0)?;
-                Some(e.len())
-            }
-            _ => None,
+        let len = dispatch_payload(
+            self.ops,
+            self.os_name,
+            self.version,
+            frame,
+            &mut self.scratch_payload,
+            &mut self.scratch_data,
+        )
+        .and_then(|plen| {
+            let resp = Frame { kind: frame.kind, seq: frame.seq, payload: &self.scratch_payload[..plen] };
+            resp.encode(&mut self.scratch_out)
+        })
+        .unwrap_or(0);
+        if len == 0 {
+            return;
         }
-    }
-
-    // Responses are stored in a small ring so `feed` can return without allocating.
-    fn queue_response(&mut self, data: &[u8]) {
-        let slot = self.resp_head + self.resp_len;
         if self.resp_len < RESP_SLOTS {
-            let n = core::cmp::min(data.len(), MAX_RESPONSE);
-            self.resp[slot % RESP_SLOTS][..n].copy_from_slice(&data[..n]);
-            self.resp_lens[slot % RESP_SLOTS] = n;
+            let slot = (self.resp_head + self.resp_len) % RESP_SLOTS;
+            let n = core::cmp::min(len, MAX_RESPONSE);
+            self.resp[slot][..n].copy_from_slice(&self.scratch_out[..n]);
+            self.resp_lens[slot] = n;
             self.resp_len += 1;
         }
     }
@@ -217,6 +178,91 @@ impl<'a> RpcServer<'a> {
         self.resp_head += 1;
         self.resp_len -= 1;
         n
+    }
+}
+
+fn dispatch_payload(
+    ops: &dyn FileOps,
+    os_name: &str,
+    version: &str,
+    frame: Frame<'_>,
+    payload: &mut [u8; MAX_RESPONSE],
+    data: &mut [u8; MAX_DATA],
+) -> Option<usize> {
+    let mut d = Decoder::new(frame.payload);
+    let mut e = Encoder::new(payload);
+    match frame.kind {
+        rpc::kind::PING => Some(0),
+        rpc::kind::INFO => {
+            e.string(os_name)?;
+            e.string(version)?;
+            Some(e.len())
+        }
+        rpc::kind::FS_READ => {
+            let path = d.blob()?;
+            let offset = d.u64()?;
+            let len = d.u32()? as usize;
+            let n = core::cmp::min(len, data.len());
+            let rc = ops.read_file(path, offset, &mut data[..n]);
+            if rc < 0 {
+                e.i32(rc)?;
+                e.blob(&[])?;
+            } else {
+                let got = core::cmp::min(rc as usize, data.len());
+                e.i32(0)?;
+                e.blob(&data[..got])?;
+            }
+            Some(e.len())
+        }
+        rpc::kind::FS_WRITE => {
+            let path = d.blob()?;
+            let offset = d.u64()?;
+            let body = d.blob()?;
+            let rc = ops.write_file(path, offset, body);
+            if rc < 0 {
+                e.i32(rc)?;
+                e.u32(0)?;
+            } else {
+                e.i32(0)?;
+                e.u32(rc as u32)?;
+            }
+            Some(e.len())
+        }
+        rpc::kind::FS_STAT => {
+            let path = d.blob()?;
+            match ops.stat_file(path) {
+                Ok(st) => {
+                    e.i32(0)?;
+                    e.u64(st.size)?;
+                    e.u32(st.mode)?;
+                }
+                Err(rc) => {
+                    e.i32(rc)?;
+                    e.u64(0)?;
+                    e.u32(0)?;
+                }
+            }
+            Some(e.len())
+        }
+        rpc::kind::FS_LIST => {
+            let path = d.blob()?;
+            let rc = ops.list_dir(path, data);
+            if rc < 0 {
+                e.i32(rc)?;
+                e.blob(&[])?;
+            } else {
+                let got = core::cmp::min(rc as usize, data.len());
+                e.i32(0)?;
+                e.blob(&data[..got])?;
+            }
+            Some(e.len())
+        }
+        rpc::kind::SHUTDOWN => {
+            let _mode = d.u8();
+            e.i32(0)?;
+            Some(e.len())
+        }
+        _ => None,
     }
 }
 

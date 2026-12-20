@@ -1,9 +1,13 @@
 //! C ABI bridge: run the private [`crate::rpc_server::RpcServer`] over the active virtio-serial
 //! port. Shims call `virtio_rpc_poll()` in their event loop and provide a [`FileOps`] table via
 //! C function pointers.
+//!
+//! The server is ~740 KiB of static buffers. It lives in `.bss` here and is initialised in place
+//! (`RpcServer::init_in_place`) so shims on small kernel stacks never construct it on the stack.
 
-use crate::rpc_server::{FileOps, RpcServer, Stat};
+use crate::rpc_server::{FileOps, RpcServer, Stat, MAX_RESPONSE};
 use crate::serial_dev;
+use core::mem::MaybeUninit;
 
 /// C ABI file operations table.
 #[repr(C)]
@@ -53,9 +57,10 @@ impl FileOps for TableOps {
 
 static mut OPS: Option<FileOpsTable> = None;
 static mut OPS_STATIC: Option<TableOps> = None;
-static mut SERVER: Option<RpcServer<'static>> = None;
-static mut RX: [u8; 8192] = [0; 8192];
-static mut TX: [u8; 8192] = [0; 8192];
+static mut SERVER_MEM: MaybeUninit<RpcServer<'static>> = MaybeUninit::uninit();
+static mut SERVER_READY: bool = false;
+static mut RX: [u8; MAX_RESPONSE] = [0; MAX_RESPONSE];
+static mut TX: [u8; MAX_RESPONSE] = [0; MAX_RESPONSE];
 
 /// C ABI: initialise the RPC server. `os_name` and `version` are NUL-terminated strings.
 #[no_mangle]
@@ -69,7 +74,9 @@ pub unsafe extern "C" fn virtio_rpc_init(ops: *const FileOpsTable, os_name: *con
     let adapter: &'static TableOps = (*core::ptr::addr_of!(OPS_STATIC)).as_ref().unwrap();
     let os = cstr(os_name);
     let ver = cstr(version);
-    SERVER = Some(RpcServer::new(adapter, os, ver));
+    let dst = core::ptr::addr_of_mut!(SERVER_MEM) as *mut RpcServer<'static>;
+    RpcServer::init_in_place(dst, adapter, os, ver);
+    SERVER_READY = true;
     0
 }
 
@@ -86,7 +93,12 @@ unsafe fn cstr(p: *const u8) -> &'static str {
 /// Returns the number of response frames sent.
 #[no_mangle]
 pub unsafe extern "C" fn virtio_rpc_poll() -> i32 {
-    let Some(server) = SERVER.as_mut() else { return -1 };
+    // This path is entered from the per-OS shim's event loop. On small kernel stacks the caller
+    // must provide enough stack (the Rust core keeps its large buffers in .bss, not on the stack).
+    if !SERVER_READY {
+        return -1;
+    }
+    let server = &mut *((core::ptr::addr_of_mut!(SERVER_MEM)) as *mut RpcServer<'static>);
     let rx = &mut *core::ptr::addr_of_mut!(RX);
     let tx = &mut *core::ptr::addr_of_mut!(TX);
     let mut sent = 0;
