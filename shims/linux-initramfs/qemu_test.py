@@ -40,6 +40,7 @@ def main():
     proc = subprocess.Popen(cmd, stderr=errf, stdout=errf)
     srv.settimeout(20)
     conn = None
+    ok = False
     try:
         conn, _ = srv.accept()
         conn.settimeout(10)
@@ -54,10 +55,9 @@ def main():
             if not d: break
             buf += d
         print("HOST got:", buf.decode(errors="replace").strip(), flush=True)
-        if b"GUEST_READY" not in buf:
-            print("FAIL: no GUEST_READY", flush=True); return 1
-        ok = True
-        for i in range(1, 6):
+        if b"GUEST_READY" in buf:
+          ok = True
+          for i in range(1, 6):
             payload = "hello-%d-%s" % (i, "x" * (i * 100))
             conn.sendall(("ping:%s\n" % payload).encode())
             line = b""
@@ -74,11 +74,13 @@ def main():
             print("HOST ping %d -> %r" % (i, got[:60]), flush=True)
             if got != want:
                 print("FAIL: expected %r" % want[:60], flush=True); ok = False; break
-        conn.sendall(b"quit\n")
-        try:
+          conn.sendall(b"quit\n")
+          try:
             conn.recv(4096)
-        except Exception:
+          except Exception:
             pass
+        else:
+          print("FAIL: no GUEST_READY", flush=True)
     finally:
         if conn: conn.close()
         srv.close()
