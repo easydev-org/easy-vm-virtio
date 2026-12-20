@@ -8,3 +8,6 @@ __pycache__/
 /shims/illumos/virtio_core_kmod.o
 /shims/illumos/evcore
 /shims/illumos/evcore.o
+/shims/netbsd/virtio_core_kmod.o
+/shims/netbsd/evcore.kmod
+/shims/netbsd/evcore.o
