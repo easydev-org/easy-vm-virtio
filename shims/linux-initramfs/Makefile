@@ -11,7 +11,7 @@ CORE_LIB := ../../target/release/libvirtio_core.a
 all: initrd
 
 core:
-	cd ../.. && cargo build --release --no-default-features --features freestanding
+	cd ../.. && RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-sse4.2" cargo build --release --no-default-features --features freestanding
 
 init: init.c $(CORE_LIB)
 	musl-gcc -static -O2 -Wall -march=x86-64 -mno-avx -mno-avx2 -mno-sse4.2 -o init init.c $(CORE_LIB)
