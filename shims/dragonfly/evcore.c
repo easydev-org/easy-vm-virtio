@@ -87,6 +87,7 @@ struct evcore_softc {
 	int blk_mode;
 	int rng_mode;
 	int balloon_mode;
+	int net_mode;
 	int port;
 	thread_t td;
 	/* simple serialisation of the single poll thread vs detach */
@@ -987,7 +988,8 @@ evcore_probe(device_t dev)
 	if (pci_get_vendor(dev) != 0x1af4)
 		return (ENXIO);
 	if (pci_get_device(dev) != 0x1043 && pci_get_device(dev) != 0x1042 &&
-	    pci_get_device(dev) != 0x1044 && pci_get_device(dev) != 0x1045)
+	    pci_get_device(dev) != 0x1044 && pci_get_device(dev) != 0x1045 &&
+	    pci_get_device(dev) != 0x1041)
 		return (ENXIO);
 	if (pci_get_device(dev) == 0x1042)
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-blk");
@@ -995,6 +997,8 @@ evcore_probe(device_t dev)
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-rng");
 	else if (pci_get_device(dev) == 0x1045)
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-balloon");
+	else if (pci_get_device(dev) == 0x1041)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-net");
 	else
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-serial");
 	return (BUS_PROBE_DEFAULT);
@@ -1164,6 +1168,22 @@ evcore_attach(device_t dev)
 		sc->balloon_mode = 1;
 		return (0);
 	}
+	if (pci_get_device(dev) == 0x1041) {
+		struct EvNetTest t;
+
+		ev_net_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_net_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "net feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d\n",
+		    (unsigned long long)t.feats, t.mac[0], t.mac[1], t.mac[2], t.mac[3], t.mac[4], t.mac[5],
+		    t.link_up, t.tx_rc, t.rx_rc);
+		device_printf(dev, t.pass ? "NET_TEST PASS\n" : "NET_TEST FAIL\n");
+		sc->attached = 1;
+		sc->net_mode = 1;
+		return (0);
+	}
 
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
 	if (rc != 0) {
@@ -1218,11 +1238,12 @@ evcore_detach(device_t dev)
 	wakeup(sc);
 	sc->attached = 0;
 	sc->port = 0;
-	if (!sc->blk_mode && !sc->rng_mode && !sc->balloon_mode)
+	if (!sc->blk_mode && !sc->rng_mode && !sc->balloon_mode && !sc->net_mode)
 		virtio_serial_shutdown();
 	sc->blk_mode = 0;
 	sc->rng_mode = 0;
 	sc->balloon_mode = 0;
+	sc->net_mode = 0;
 	evcore_unmap_bars(sc);
 	if (sc->dma_va != NULL) {
 		bus_dmamem_free(sc->dmat, sc->dma_va, sc->dmap);

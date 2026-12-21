@@ -74,6 +74,7 @@ struct evcore_state {
 	int stopped;
 	int rng_mode;
 	int balloon_mode;
+	int net_mode;
 	int port;
 	ddi_taskq_t *tq;
 	kmutex_t lock;
@@ -625,7 +626,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	vid = pci_config_get16(st->pci_h, PCI_CONF_VENID);
 	did = pci_config_get16(st->pci_h, PCI_CONF_DEVID);
 	cmn_err(CE_NOTE, "evcore: vendor=%x device=%x", vid, did);
-	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1044 && did != 0x1045)) {
+	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1044 && did != 0x1045 && did != 0x1041)) {
 		pci_config_teardown(&st->pci_h);
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_FAILURE);
@@ -733,6 +734,31 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		return (DDI_SUCCESS);
 	}
 
+	if (did == 0x1041) {
+		struct EvNetTest t;
+
+		ev_net_selftest(&st->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			cmn_err(CE_WARN, "evcore: net virtio_net_init_pci failed rc=%d", t.init_rc);
+			goto fail;
+		}
+		cmn_err(CE_NOTE, "evcore: net feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d",
+		    (unsigned long long)t.feats, t.mac[0], t.mac[1], t.mac[2], t.mac[3], t.mac[4], t.mac[5],
+		    t.link_up, t.tx_rc, t.rx_rc);
+		cmn_err(CE_NOTE, t.pass ? "evcore: NET_TEST PASS" : "evcore: NET_TEST FAIL");
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->net_mode = 1;
+		st->attached = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
+
 	rc = virtio_serial_init_pci(&st->hal, &bars);
 	if (rc != 0) {
 		cmn_err(CE_WARN, "evcore: virtio_serial_init_pci failed rc=%d", rc);
@@ -799,9 +825,10 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		return (DDI_FAILURE);
 	st = &evcore_states[inst];
 	mutex_enter(&evcore_attach_lock);
-	if (st->rng_mode || st->balloon_mode) {
+	if (st->rng_mode || st->balloon_mode || st->net_mode) {
 		st->rng_mode = 0;
 		st->balloon_mode = 0;
+		st->net_mode = 0;
 		st->attached = 0;
 		evcore_ndev--;
 		mutex_exit(&evcore_attach_lock);

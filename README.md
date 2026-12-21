@@ -19,6 +19,7 @@ Windows, macOS DriverKit).
   - `blk.rs` / `blk_dev.rs` — virtio-blk protocol + PCI/MMIO device driver with C ABI
   - `rng.rs` / `rng_dev.rs` — virtio-rng protocol + PCI/MMIO device driver with C ABI
   - `balloon.rs` / `balloon_dev.rs` — virtio-balloon protocol + PCI/MMIO device driver with C ABI
+  - `net.rs` / `net_dev.rs` — virtio-net protocol + PCI/MMIO device driver with C ABI
   - `serial_rpc.rs` / `rpc_server.rs` — in-kernel EVRP RPC server (files + jobs)
   - `vsock.rs` — virtio-vsock wire protocol (header, credits, stream state machine)
   - `rpc.rs` — private "extra" host↔guest frame protocol (EVRP, replaces the userspace agent)

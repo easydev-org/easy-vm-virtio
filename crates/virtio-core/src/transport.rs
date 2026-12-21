@@ -122,6 +122,44 @@ impl<'a> DevTransport<'a> {
         }
     }
 
+    /// Read a byte from the device-specific configuration space.
+    pub fn config_read8(&self, off: usize) -> Option<u8> {
+        match self {
+            DevTransport::Mmio(m) => Some(m.config_read8(off)),
+            DevTransport::Pci(p) => p.device_config_read8(off),
+        }
+    }
+
+    /// Write a byte to the device-specific configuration space.
+    pub fn config_write8(&self, off: usize, v: u8) -> bool {
+        match self {
+            DevTransport::Mmio(m) => {
+                m.config_write8(off, v);
+                true
+            }
+            DevTransport::Pci(p) => p.device_config_write8(off, v),
+        }
+    }
+
+    /// Read a 16-bit word from the device-specific configuration space.
+    pub fn config_read16(&self, off: usize) -> Option<u16> {
+        match self {
+            DevTransport::Mmio(m) => Some(m.config_read16(off)),
+            DevTransport::Pci(p) => p.device_config_read16(off),
+        }
+    }
+
+    /// Write a 16-bit word to the device-specific configuration space.
+    pub fn config_write16(&self, off: usize, v: u16) -> bool {
+        match self {
+            DevTransport::Mmio(m) => {
+                m.config_write16(off, v);
+                true
+            }
+            DevTransport::Pci(p) => p.device_config_write16(off, v),
+        }
+    }
+
     /// Read a 32-bit word from the device-specific configuration space.
     pub fn config_read32(&self, off: usize) -> Option<u32> {
         match self {

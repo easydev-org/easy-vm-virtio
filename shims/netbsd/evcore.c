@@ -100,6 +100,7 @@ struct evcore_softc {
 	int blk_mode;
 	int rng_mode;
 	int balloon_mode;
+	int net_mode;
 	lwp_t *lwp;
 	kmutex_t lock;
 	kcondvar_t cv;
@@ -1110,7 +1111,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 
 	vid = pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_ID_REG) & 0xffff;
 	did = (pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_ID_REG) >> 16) & 0xffff;
-	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042 && did != 0x1044 && did != 0x1045))
+	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042 && did != 0x1044 && did != 0x1045 && did != 0x1041))
 		return;
 
 	if (ev_map_bars(sc) != 0)
@@ -1205,6 +1206,27 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		sc->balloon_mode = 1;
 		return;
 	}
+	if (did == 0x1041) {
+		struct EvNetTest t;
+
+		ev_net_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_net_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: net feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d\n",
+		    (unsigned long long)t.feats, t.mac[0], t.mac[1], t.mac[2], t.mac[3], t.mac[4], t.mac[5],
+		    t.link_up, t.tx_rc, t.rx_rc);
+		printf(t.pass ? "evcore: NET_TEST PASS\n" : "evcore: NET_TEST FAIL\n");
+		ev_unmap_bars(sc);
+		if (sc->dmamap != NULL)
+			bus_dmamap_destroy(sc->dmat, sc->dmamap);
+		cv_destroy(&sc->cv);
+		mutex_destroy(&sc->lock);
+		sc->attached = 1;
+		sc->net_mode = 1;
+		return;
+	}
 
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
 	if (rc != 0) {
@@ -1274,8 +1296,11 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 					if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
 						fa.product = PCI_PRODUCT_QUMRANET_VIRTIO_1040 + 5;
 						if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
-							printf("evcore: no virtio-blk/serial/rng/balloon PCI device\n");
-							return (ENXIO);
+							fa.product = PCI_PRODUCT_QUMRANET_VIRTIO_1040 + 1;
+							if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
+								printf("evcore: no virtio-blk/serial/rng/balloon/net PCI device\n");
+								return (ENXIO);
+							}
 						}
 					}
 				}
@@ -1303,7 +1328,7 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 		if (!found)
 			return (ENOENT);
 		if (evcore_sc.attached) {
-			if (!evcore_sc.blk_mode && !evcore_sc.rng_mode && !evcore_sc.balloon_mode) {
+			if (!evcore_sc.blk_mode && !evcore_sc.rng_mode && !evcore_sc.balloon_mode && !evcore_sc.net_mode) {
 				mutex_enter(&evcore_sc.lock);
 				evcore_sc.stopped = 1;
 				cv_broadcast(&evcore_sc.cv);
@@ -1318,6 +1343,7 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			evcore_sc.blk_mode = 0;
 			evcore_sc.rng_mode = 0;
 			evcore_sc.balloon_mode = 0;
+			evcore_sc.net_mode = 0;
 		}
 		mutex_destroy(&evcore_dma_lock);
 		found = 0;

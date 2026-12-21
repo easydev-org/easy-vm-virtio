@@ -67,6 +67,7 @@ struct evcore_softc {
 	int blk_mode;
 	int rng_mode;
 	int balloon_mode;
+	int net_mode;
 	struct proc *kproc;
 };
 
@@ -775,7 +776,7 @@ evcore_probe(device_t dev)
 	if (vid != 0x1af4)
 		return (ENXIO);
 	/* Modern non-transitional: 0x1040+2=blk, +3=serial, +4=rng, +5=balloon. */
-	if (did != 0x1043 && did != 0x1042 && did != 0x1044 && did != 0x1045)
+	if (did != 0x1043 && did != 0x1042 && did != 0x1044 && did != 0x1045 && did != 0x1041)
 		return (ENXIO);
 	if (did == 0x1042) {
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-blk");
@@ -787,6 +788,10 @@ evcore_probe(device_t dev)
 	}
 	if (did == 0x1045) {
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-balloon");
+		return (BUS_PROBE_SPECIFIC);
+	}
+	if (did == 0x1041) {
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-net");
 		return (BUS_PROBE_SPECIFIC);
 	}
 	device_set_desc(dev, "easy-vm-virtio Rust core virtio-serial");
@@ -963,6 +968,25 @@ evcore_attach(device_t dev)
 		return (0);
 	}
 
+	if (pci_get_device(dev) == 0x1041) {
+		struct EvNetTest t;
+		unsigned char *mp = t.mac;
+
+		ev_net_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_net_init_pci failed rc=%d\n", t.init_rc);
+			evcore_unmap_bars(sc);
+			return (ENXIO);
+		}
+		device_printf(dev, "net feats=0x%jx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d\n",
+		    (uintmax_t)t.feats, mp[0], mp[1], mp[2], mp[3], mp[4], mp[5],
+		    t.link_up, t.tx_rc, t.rx_rc);
+		device_printf(dev, t.pass ? "NET_TEST PASS\n" : "NET_TEST FAIL\n");
+		evcore_unmap_bars(sc);
+		sc->net_mode = 1;
+		return (0);
+	}
+
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
 	if (rc != 0) {
 		device_printf(dev, "virtio_serial_init_pci failed rc=%d\n", rc);
@@ -1009,10 +1033,11 @@ evcore_detach(device_t dev)
 	struct evcore_softc *sc = device_get_softc(dev);
 
 	sc->attached = 0;
-	if (sc->blk_mode || sc->rng_mode || sc->balloon_mode) {
+	if (sc->blk_mode || sc->rng_mode || sc->balloon_mode || sc->net_mode) {
 		sc->blk_mode = 0;
 		sc->rng_mode = 0;
 		sc->balloon_mode = 0;
+		sc->net_mode = 0;
 		evcore_sc = NULL;
 		evcore_unmap_bars(sc);
 		return (0);
@@ -1078,6 +1103,13 @@ evcore_modevent(module_t mod, int what, void *arg)
 			error = device_detach(dev);
 			if (error != 0)
 				printf("evcore: cannot detach in-tree virtio_pci(balloon): %d\n",
+				    error);
+		}
+		dev = pci_find_device(0x1af4, 0x1041);
+		if (dev != NULL && device_is_attached(dev)) {
+			error = device_detach(dev);
+			if (error != 0)
+				printf("evcore: cannot detach in-tree virtio_pci(net): %d\n",
 				    error);
 		}
 		return (0);

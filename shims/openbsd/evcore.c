@@ -83,6 +83,7 @@ struct evcore_softc {
 	int blk_mode;
 	int rng_mode;
 	int balloon_mode;
+	int net_mode;
 	int port;
 	struct proc *kproc;
 
@@ -1215,7 +1216,8 @@ evcore_match(struct device *parent, void *match, void *aux)
 	if (PCI_PRODUCT(pa->pa_id) != 0x1043 &&
 	    PCI_PRODUCT(pa->pa_id) != 0x1042 &&
 	    PCI_PRODUCT(pa->pa_id) != 0x1044 &&
-	    PCI_PRODUCT(pa->pa_id) != 0x1045)
+	    PCI_PRODUCT(pa->pa_id) != 0x1045 &&
+	    PCI_PRODUCT(pa->pa_id) != 0x1041)
 		return (0);
 	/* Beat the generic virtio_pci / vioblk drivers (return 1) for our functions. */
 	return (2);
@@ -1306,6 +1308,21 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		    t.def_rc, t.actual_after_def);
 		printf(t.pass ? "evcore: BALLOON_TEST PASS\n" : "evcore: BALLOON_TEST FAIL\n");
 		sc->balloon_mode = 1;
+		return;
+	}
+	if (PCI_PRODUCT(pa->pa_id) == 0x1041) {
+		struct EvNetTest t;
+
+		ev_net_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_net_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: net feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d\n",
+		    (unsigned long long)t.feats, t.mac[0], t.mac[1], t.mac[2], t.mac[3], t.mac[4], t.mac[5],
+		    t.link_up, t.tx_rc, t.rx_rc);
+		printf(t.pass ? "evcore: NET_TEST PASS\n" : "evcore: NET_TEST FAIL\n");
+		sc->net_mode = 1;
 		return;
 	}
 

@@ -129,6 +129,14 @@ impl<'a> Mmio<'a> {
         self.w32(R_CONFIG + off, v)
     }
 
+    pub fn config_read16(&self, off: usize) -> u16 {
+        unsafe { self.hal.mmio_read16(self.base + R_CONFIG + off) }
+    }
+
+    pub fn config_write16(&self, off: usize, v: u16) {
+        unsafe { self.hal.mmio_write16(self.base + R_CONFIG + off, v) }
+    }
+
     pub fn config_generation(&self) -> u32 {
         self.r32(R_CONFIG_GENERATION)
     }

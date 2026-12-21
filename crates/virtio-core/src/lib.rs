@@ -28,6 +28,8 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 pub mod device;
 pub mod hal;
 pub mod mmio;
+pub mod net;
+pub mod net_dev;
 pub mod pci;
 pub mod queue;
 pub mod rpc;

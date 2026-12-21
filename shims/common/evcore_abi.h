@@ -94,6 +94,15 @@ extern int32_t virtio_balloon_inflate(const uint32_t *pfns, size_t count);
 extern int32_t virtio_balloon_deflate(const uint32_t *pfns, size_t count);
 extern void virtio_balloon_shutdown(void);
 
+extern int32_t virtio_net_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_net_init(const struct HalTable *hal, size_t base);
+extern uint64_t virtio_net_features(void);
+extern int32_t virtio_net_mac(uint8_t *out);
+extern int32_t virtio_net_link_up(void);
+extern int32_t virtio_net_tx(const uint8_t *frame, size_t len);
+extern int32_t virtio_net_rx(uint8_t *buf, size_t len);
+extern void virtio_net_shutdown(void);
+
 extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern uint64_t virtio_blk_capacity(void);
 extern uint32_t virtio_blk_block_size(void);
@@ -230,6 +239,67 @@ static inline void ev_balloon_selftest(const struct HalTable *hal, const struct 
 	r->pass = (r->inf_rc == 1 && r->def_rc == 1 &&
 	    r->actual_after_inf == 1 && r->actual_after_def == 0 && r->config_ok);
 	virtio_balloon_shutdown();
+}
+
+/* ---- shared virtio-net self-test ---- */
+
+struct EvNetTest {
+	int32_t init_rc;
+	uint64_t feats;
+	uint8_t mac[6];
+	int32_t link_up;
+	int32_t tx_rc;
+	int32_t rx_rc;
+	int mac_valid;
+	int pass;
+};
+
+static inline void ev_net_selftest(const struct HalTable *hal, const struct BarMap *bars,
+    struct EvNetTest *r)
+{
+	uint8_t frame[60];
+	uint8_t rxbuf[64];
+
+	for (size_t i = 0; i < sizeof (*r); i++)
+		((uint8_t *)r)[i] = 0;
+	r->init_rc = virtio_net_init_pci(hal, bars);
+	if (r->init_rc != 0) {
+		r->pass = 0;
+		return;
+	}
+	r->feats = virtio_net_features();
+	virtio_net_mac(r->mac);
+	r->link_up = virtio_net_link_up();
+	r->mac_valid = 0;
+	for (int i = 0; i < 6; i++)
+		if (r->mac[i] != 0)
+			r->mac_valid = 1;
+	/* A 60-byte broadcast ARP request: valid Ethernet frame for the device to accept. */
+	for (int i = 0; i < 60; i++)
+		frame[i] = 0;
+	for (int i = 0; i < 6; i++) {
+		frame[i] = 0xff;
+		frame[6 + i] = r->mac[i];
+	}
+	frame[12] = 0x08;
+	frame[13] = 0x06;
+	frame[14] = 0x00;
+	frame[15] = 0x01;
+	frame[16] = 0x08;
+	frame[17] = 0x00;
+	frame[18] = 0x06;
+	frame[19] = 0x04;
+	frame[20] = 0x00;
+	frame[21] = 0x01;
+	for (int i = 0; i < 6; i++)
+		frame[22 + i] = r->mac[i];
+	/* Sender IP 10.0.2.15, target 10.0.2.2 */
+	frame[28] = 10; frame[29] = 0; frame[30] = 2; frame[31] = 15;
+	frame[38] = 10; frame[39] = 0; frame[40] = 2; frame[41] = 2;
+	r->tx_rc = virtio_net_tx(frame, sizeof (frame));
+	r->rx_rc = virtio_net_rx(rxbuf, sizeof (rxbuf));
+	r->pass = (r->tx_rc == (int32_t)sizeof (frame) && r->rx_rc >= 0 && r->mac_valid);
+	virtio_net_shutdown();
 }
 
 /* ---- shared virtio-blk self-test ---- */

@@ -28,13 +28,14 @@ guest 文件系统，无需任何用户态 agent。
 - `ev_path()` 路径拷贝；
 - `ev_blk_selftest()` 统一 virtio-blk 自测（cap/blksize/read0/write/flush/readback）；
 - `ev_rng_selftest()` 统一 virtio-rng 自测（两次 32 字节读取，非零且互不相同）；
-- `ev_balloon_selftest()` 统一 virtio-balloon 自测（DMA 页 PFN 的真实 inflate+deflate 往返并核对 `actual` 配置字段）。
+- `ev_balloon_selftest()` 统一 virtio-balloon 自测（DMA 页 PFN 的真实 inflate+deflate 往返并核对 `actual` 配置字段）；
+- `ev_net_selftest()` 统一 virtio-net 自测（读 MAC / link 状态并在 transmitq1 上真实发送一帧 60 字节 ARP 请求）。
 
 各 shim 的 Makefile/构建脚本需要加 `-I../common`（Linux initramfs 已加 `-I../common`）。
 
 ## 设备驱动
 
-core 目前实现四个 virtio 设备驱动，均通过 C ABI 暴露给各 OS shim：
+core 目前实现五个 virtio 设备驱动，均通过 C ABI 暴露给各 OS shim：
 
 | 设备 | 文件 | C ABI | 说明 |
 |---|---|---|---|
@@ -42,6 +43,7 @@ core 目前实现四个 virtio 设备驱动，均通过 C ABI 暴露给各 OS sh
 | virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown` | 3 描述符链 `[req][data][status]`，同步轮询完成；已接入全部 7 OS shim 并 QEMU 验证 |
 | virtio-rng (id 4) | `rng.rs` / `rng_dev.rs` | `virtio_rng_init[_pci]` / `read` / `features` / `shutdown` | 单队列（8 项）、单 device-writable 描述符（最多 64 字节/次），同步轮询完成；已接入全部 7 OS shim 并 QEMU 验证 |
 | virtio-balloon (id 5) | `balloon.rs` / `balloon_dev.rs` | `virtio_balloon_init[_pci]` / `features` / `num_pages` / `actual` / `config_actual` / `inflate` / `deflate` / `shutdown` | inflateq(0) + deflateq(1) 各 8 项，PFN 数组 device-readable 提交，同步轮询完成并维护配置空间 `actual`（偏移 4）；已接入全部 7 OS shim 并 QEMU 验证 |
+| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；已接入全部 7 OS shim 并 QEMU 验证 |
 
 virtio-blk 测试：
 - Linux：`shims/linux-initramfs/blk_test.py`（QEMU q35 + `virtio-blk-pci-non-transitional`，guest 自测容量/读/写/flush/回读）→ `LINUX_BLK_TEST PASS`
@@ -69,6 +71,15 @@ virtio-balloon 测试（`virtio-balloon-pci-non-transitional`，1af4:1045；gues
 - DragonFly：`shims/dragonfly/balloon_test.py` → `DRAGONFLY_BALLOON_TEST PASS`
 - illumos：`shims/illumos/balloon_test.py` → `ILLUMOS_BALLOON_TEST PASS`
 - Solaris：`shims/solaris/balloon_test.py` → `SOLARIS_BALLOON_TEST PASS`
+
+virtio-net 测试（`virtio-net-pci-non-transitional`，1af4:1041；guest 读取 MAC/link 并在 transmitq1 发送一帧 60 字节广播 ARP）：
+- Linux：`shims/linux-initramfs/net_test.py`（`net=1`，先 `pci_unbind`）→ `LINUX_NET_TEST PASS`
+- FreeBSD：`shims/freebsd/net_test.py` → `FREEBSD_NET_TEST PASS`
+- NetBSD：`shims/netbsd/net_test.py` → `NETBSD_NET_TEST PASS`
+- OpenBSD：`shims/openbsd/net_test.py` → `OPENBSD_NET_TEST PASS`
+- DragonFly：`shims/dragonfly/net_test.py` → `DRAGONFLY_NET_TEST PASS`
+- illumos：`shims/illumos/net_test.py` → `ILLUMOS_NET_TEST PASS`
+- Solaris：`shims/solaris/net_test.py` → `SOLARIS_NET_TEST PASS`
 
 ## 构建
 
@@ -195,8 +206,9 @@ python3 shims/solaris/load_and_test.py      # -> SOLARIS_RPC_TEST PASS
   （`0x0006`），同时屏蔽 legacy INTx（bit 10）和 MSI/MSI-X（polled core 不装中断处理）。
 - 设备 id：`virtio-serial-pci-non-transitional` 是 `0x1043`（`0x1040 + 3`），
   `virtio-rng-pci-non-transitional` 是 `0x1044`（`0x1040 + 4`），
-  `virtio-balloon-pci-non-transitional` 是 `0x1045`（`0x1040 + 5`）；
-  `add_drv -i '"pci1af4,1043"'` / `add_drv -i '"pci1af4,1044.1af4.1100.1"'` /
-  `add_drv -i '"pci1af4,1045.1af4.1100.1"'`。
+  `virtio-balloon-pci-non-transitional` 是 `0x1045`（`0x1040 + 5`），
+  `virtio-net-pci-non-transitional` 是 `0x1041`（`0x1040 + 1`）；
+  `add_drv -i '"pci1af4,1043"'` / `-i '"pci1af4,1041.1af4.1100.1"'` /
+  `-i '"pci1af4,1044.1af4.1100.1"'` / `-i '"pci1af4,1045.1af4.1100.1"'`。
 - Linux initramfs：内核 `virtio-pci` 驱动会先绑定现代 virtio 设备，Rust core 直接访问 common
   config 前必须写 `/sys/bus/pci/drivers/virtio-pci/unbind` 解绑，否则读到的 feature 全为 0。
