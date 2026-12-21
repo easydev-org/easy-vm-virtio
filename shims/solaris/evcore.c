@@ -95,6 +95,16 @@ extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os
     const uint8_t *version);
 extern int32_t virtio_rpc_poll(void);
 
+extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern uint64_t virtio_blk_capacity(void);
+extern uint32_t virtio_blk_block_size(void);
+extern uint64_t virtio_blk_features(void);
+extern int32_t virtio_blk_read(uint64_t sector, uint8_t *buf, size_t len);
+extern int32_t virtio_blk_write(uint64_t sector, const uint8_t *buf, size_t len);
+extern int32_t virtio_blk_flush(void);
+extern uint8_t virtio_blk_last_status(void);
+extern void virtio_blk_shutdown(void);
+
 /* ---- per-instance state (normally one device; use an array) ---- */
 
 #define EVCORE_MAX 4
@@ -863,6 +873,118 @@ evcore_getinfo(dev_info_t *dip, ddi_info_cmd_t infocmd, void *arg, void **result
 	return (DDI_FAILURE);
 }
 
+
+/* ---- direct virtio-blk probe (bypassing driver binding) ---- */
+
+struct evcore_blk_walk {
+	dev_info_t *dip;
+};
+
+static int
+evcore_blk_walk_cb(dev_info_t *dip, void *arg)
+{
+	struct evcore_blk_walk *w = arg;
+	int vid, did;
+
+	vid = ddi_prop_get_int(DDI_DEV_T_ANY, dip, DDI_PROP_DONTPASS,
+	    "vendor-id", -1);
+	if (vid != 0x1af4)
+		return (DDI_WALK_CONTINUE);
+	did = ddi_prop_get_int(DDI_DEV_T_ANY, dip, DDI_PROP_DONTPASS,
+	    "device-id", -1);
+	if (did == 0x1042) {
+		w->dip = dip;
+		return (DDI_WALK_TERMINATE);
+	}
+	return (DDI_WALK_CONTINUE);
+}
+
+static void
+evcore_blk_probe(dev_info_t *dip)
+{
+	static struct evcore_state bst;
+	struct BarMap bars;
+	uint64_t cap, feats;
+	uint32_t bs;
+	uint8_t buf[512], cmp[512];
+	int32_t rn, wn, fl, rn2;
+	size_t mi;
+	int i, match = 1;
+	static const char msg[] = "BLK-WRITE-TEST-SOLARIS";
+
+	bzero(&bst, sizeof (bst));
+	bst.dip = dip;
+	if (pci_config_setup(dip, &bst.pci_h) != DDI_SUCCESS) {
+		cmn_err(CE_WARN, "evcore: blk pci_config_setup failed");
+		return;
+	}
+	if (ev_map_bars(&bst) != DDI_SUCCESS) {
+		pci_config_teardown(&bst.pci_h);
+		return;
+	}
+	if (ev_alloc_dma(&bst) != DDI_SUCCESS) {
+		ev_unmap_bars(&bst);
+		pci_config_teardown(&bst.pci_h);
+		return;
+	}
+	bst.hal.ctx = &bst;
+	bst.hal.mmio_read8 = h_mmio_read8;
+	bst.hal.mmio_write8 = h_mmio_write8;
+	bst.hal.mmio_read16 = h_mmio_read16;
+	bst.hal.mmio_write16 = h_mmio_write16;
+	bst.hal.mmio_read32 = h_mmio_read32;
+	bst.hal.mmio_write32 = h_mmio_write32;
+	bst.hal.pci_read_config = h_pci_read_config;
+	bst.hal.pci_write_config = h_pci_write_config;
+	bst.hal.dma_alloc = h_dma_alloc;
+	bst.hal.dma_free = h_dma_free;
+	bst.hal.dma_sync_for_device = h_dma_sync_for_device;
+	bst.hal.dma_sync_for_cpu = h_dma_sync_for_cpu;
+	bst.hal.now_us = h_now_us;
+	bst.hal.delay_us = h_delay_us;
+	bst.hal.page_size = h_page_size;
+	bst.hal.log = h_log;
+	bzero(&bars, sizeof (bars));
+	for (i = 0; i < EVCORE_BARS; i++)
+		bars.bases[i] = (size_t)bst.bars[i].va;
+
+	if (virtio_blk_init_pci(&bst.hal, &bars) != 0) {
+		cmn_err(CE_WARN, "evcore: blk virtio_blk_init_pci failed");
+		goto out;
+	}
+	cap = virtio_blk_capacity();
+	bs = virtio_blk_block_size();
+	feats = virtio_blk_features();
+	cmn_err(CE_NOTE, "evcore: blk cap=%llu blksize=%u feats=0x%llx",
+	    (unsigned long long)cap, bs, (unsigned long long)feats);
+	bzero(buf, sizeof (buf));
+	rn = virtio_blk_read(0, buf, 512);
+	bzero(buf, sizeof (buf));
+	bcopy(msg, buf, sizeof (msg));
+	wn = virtio_blk_write(8, buf, 512);
+	fl = virtio_blk_flush();
+	bzero(cmp, sizeof (cmp));
+	rn2 = virtio_blk_read(8, cmp, 512);
+	cmn_err(CE_NOTE, "evcore: blk read0=%d write=%d flush=%d readback=%d data=%.24s",
+	    rn, wn, fl, rn2, cmp);
+	for (mi = 0; mi < sizeof (msg); mi++) {
+		if (cmp[mi] != (uint8_t)msg[mi]) {
+			match = 0;
+			break;
+		}
+	}
+	if (rn == 512 && wn == 512 && fl == 0 && rn2 == 512 && match)
+		cmn_err(CE_NOTE, "evcore: BLK_TEST PASS");
+	else
+		cmn_err(CE_NOTE, "evcore: BLK_TEST FAIL");
+	virtio_blk_shutdown();
+out:
+	ev_unmap_bars(&bst);
+	if (bst.dma_h != NULL)
+		ddi_dma_free_handle(&bst.dma_h);
+	pci_config_teardown(&bst.pci_h);
+}
+
 static struct dev_ops evcore_ops_dev = {
 	.devo_rev = DEVO_REV,
 	.devo_refcnt = 0,
@@ -880,7 +1002,7 @@ static struct dev_ops evcore_ops_dev = {
 
 static struct modldrv evcore_modldrv = {
 	.drv_modops = &mod_driverops,
-	.drv_linkinfo = "easy-vm-virtio Rust core virtio-serial",
+	.drv_linkinfo = "easy-vm-virtio Rust core virtio-serial/blk",
 	.drv_dev_ops = &evcore_ops_dev
 };
 
@@ -900,8 +1022,17 @@ _init(void)
 	if (err != 0) {
 		mutex_destroy(&evcore_dma_lock);
 		mutex_destroy(&evcore_attach_lock);
+		return (err);
 	}
-	return (err);
+	{
+		struct evcore_blk_walk w;
+
+		w.dip = NULL;
+		ddi_walk_devs(ddi_root_node(), evcore_blk_walk_cb, &w);
+		if (w.dip != NULL)
+			evcore_blk_probe(w.dip);
+	}
+	return (0);
 }
 
 int
