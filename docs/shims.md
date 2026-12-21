@@ -24,11 +24,16 @@ core 目前实现两个 virtio 设备驱动，均通过 C ABI 暴露给各 OS sh
 | 设备 | 文件 | C ABI | 说明 |
 |---|---|---|---|
 | virtio-serial/console (id 3) | `serial.rs` / `serial_dev.rs` / `serial_rpc.rs` | `virtio_serial_init[_pci]` / `poll` / `read` / `write` / `port` / `shutdown`，`virtio_rpc_init` / `virtio_rpc_poll` | 多 port、EVRP 文件 RPC；已接入全部 7 OS shim |
-| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown` | 3 描述符链 `[req][data][status]`，同步轮询完成；已接入 Linux 与 FreeBSD shim 并 QEMU 验证 |
+| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown` | 3 描述符链 `[req][data][status]`，同步轮询完成；已接入全部 7 OS shim 并 QEMU 验证 |
 
 virtio-blk 测试：
 - Linux：`shims/linux-initramfs/blk_test.py`（QEMU q35 + `virtio-blk-pci-non-transitional`，guest 自测容量/读/写/flush/回读）→ `LINUX_BLK_TEST PASS`
 - FreeBSD：`shims/freebsd/blk_test.py`（FileOS FreeBSD 盘 + 额外 virtio-blk 盘，`kldload evcore.ko` 后 dmesg 出现 `BLK_TEST PASS`）→ `FREEBSD_BLK_TEST PASS`
+- NetBSD：`shims/netbsd/blk_test.py`（FileOS NetBSD 盘 + 额外 virtio-blk 盘，`modload evcore.kmod` 后 dmesg 出现 `BLK_TEST PASS`）→ `NETBSD_BLK_TEST PASS`
+- OpenBSD：`shims/openbsd/blk_test.py`（内建 evcore 的 EASYFSMOD_MP 内核 + 额外 virtio-blk 盘，dmesg 出现 `BLK_TEST PASS`）→ `OPENBSD_BLK_TEST PASS`
+- DragonFly：`shims/dragonfly/blk_test.py`（FileOS DragonFly 盘 + 额外 virtio-blk 盘，`kldload evcore.ko` 后 dmesg 出现 `BLK_TEST PASS`）→ `DRAGONFLY_BLK_TEST PASS`
+- illumos：`shims/illumos/blk_test.py`（OmniOS builder 盘 + 额外 virtio-blk 盘，`add_drv -i '"pci1af4,1042.1af4.1100.1"' evcore` 后重启，dmesg 出现 `BLK_TEST PASS`）→ `ILLUMOS_BLK_TEST PASS`
+- Solaris：`shims/solaris/blk_test.py`（FileOS Solaris 盘 + 额外 virtio-blk 盘，`add_drv` 加载后模块 `_init` 在 devinfo 树中定位 1af4:1042 节点直接自测，console 出现 `BLK_TEST PASS`）→ `SOLARIS_BLK_TEST PASS`
 
 ## 构建
 
@@ -109,6 +114,10 @@ make CC=/opt/gcc-14/bin/gcc LD=/usr/bin/ld evcore
   type`），`patch-reloc.py` 把 PLT32（type 4）改写为等价的 PC32（type 2，x86-64 上两者计算相同）。
 - Solaris 不导出 `dev_err()`，改用 `cmn_err()`。
 - Solaris 的 `vn_openat` 签名与 illumos 不同（多 `umask`/`startvp`/`fd` 参数），改用 `vn_open()`。
+- Solaris 的启动盘是 transitional virtio-blk（`1af4:1001`），`1af4:1042` 属于第二块 virtio-blk 盘；
+  `vtioblk` 已占用 `pci1af4,1042` 别名且运行期无法卸载，所以 evcore 在 `_init` 中用
+  `ddi_walk_devs()` 按 `vendor-id`/`device-id` 属性找到该节点，绕过驱动绑定直接映射 BAR/DMA 调用
+  Rust core 的 blk C ABI 做自测（模块仅以 `pci1af4,1042.1af4.1100.1` 注册，不影响启动盘）。
 
 ```sh
 make CC=/opt/gcc-14/bin/gcc LD=/usr/bin/ld evcore   # 自动运行 patch-reloc.py
