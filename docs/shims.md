@@ -1,34 +1,34 @@
-# 非 Linux 内核 shim（FreeBSD / illumos）
+# 内核 shim（Linux / FreeBSD / NetBSD / OpenBSD / DragonFly / illumos / Solaris）
 
 `crates/virtio-core` 只用 `no_std` Rust 实现协议与队列逻辑；每个 OS 只需要提供一个薄薄的
 `HalTable` 适配层（C 代码），把平台原语映射进去：
 
-| HAL 原语 | FreeBSD (`shims/freebsd/evcore.c`) | illumos (`shims/illumos/evcore.c`) |
-|---|---|---|
-| PCI config | `pci_read_config` / `pci_write_config` | `pci_config_setup` + `pci_config_get*/put*` |
-| BAR 映射 | `bus_alloc_resource_any` + `pmap_mapdev` | `ddi_regs_map_setup`（解析设备的 `reg` 属性） |
-| DMA | `contigmalloc` + `pmap_kextract` | `ddi_dma_alloc_handle` + `ddi_dma_mem_alloc` + `ddi_dma_addr_bind_handle` |
-| 时间 | `nanouptime` + `DELAY` | `gethrtime` + `drv_usecwait`/`delay` |
-| 轮询线程 | `kproc_create`（16 页内核栈） | `ddi_taskq_create`（单 worker） |
-| RPC 文件操作 | `kern_openat` / `kern_preadv` / `kern_pwritev` / `kern_statat` / `kern_getdirentries` | `vn_openat` / `vn_rdwr` / `fop_getattr` / `fop_readdir` / `VN_RELE` |
+| HAL 原语 | Linux (`shims/linux-initramfs`) | FreeBSD (`shims/freebsd`) | NetBSD (`shims/netbsd`) | OpenBSD (`shims/openbsd`) | DragonFly (`shims/dragonfly`) | illumos (`shims/illumos`) | Solaris (`shims/solaris`) |
+|---|---|---|---|---|---|---|---|
+| PCI config | `/sys`/`/proc` 或 port I/O | `pci_read_config`/`pci_write_config` | `pci_conf_read`/`pci_conf_write` | `pci_conf_read`/`pci_conf_write` | `pci_read_config`/`pci_write_config` | `pci_config_setup` + get/put | `pci_config_setup` + get/put |
+| BAR 映射 | `mmap`/port I/O | `bus_alloc_resource_any` + `pmap_mapdev` | `x86_mem_add_mapping` | `_bus_space_map` | `bus_alloc_resource_any(RF_ACTIVE)` + `rman_get_virtual` | `ddi_regs_map_setup` | `ddi_regs_map_setup` |
+| DMA | `mmap`/virtio-mmio | `contigmalloc` + `pmap_kextract` | `bus_dmamem_alloc/map/load` | `bus_dmamem_alloc/map/load` | `bus_dmamem_coherent_any` | `ddi_dma_alloc_handle` + `ddi_dma_mem_alloc` + `ddi_dma_addr_bind_handle` | 同 illumos |
+| 时间 | `clock_gettime` | `nanouptime` + `DELAY` | `getbinuptime` + `delay` | `getmicrouptime` + `DELAY` | `getmicrouptime` + `DELAY` | `gethrtime` + `drv_usecwait`/`delay` | 同 illumos |
+| 轮询线程 | 用户态循环 | `kproc_create`（16 页栈） | `kthread_create` | `kthread_create_deferred` + `kthread_create` | `kthread_create` | `ddi_taskq_create`（单 worker） | 同 illumos |
+| RPC 文件操作 | POSIX | `kern_openat/preadv/pwritev/statat/getdirentries` | `vn_open/vn_rdwr/VOP_GETATTR/VOP_READDIR/vn_close` | `NDINIT+vn_open/vn_rdwr/vn_stat/VOP_READDIR/vn_close` | `fp_open/fp_pread/fp_pwrite/fp_stat/VOP_READDIR/fp_close` | `vn_openat/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | `vn_open/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` |
+| 加载方式 | 内建 initramfs | `kldload evcore.ko` | `modload evcore.kmod`（MISC 模块） | 内建进 `EASYFSMOD_MP` 内核（`evcore* at pci?`） | `kldload evcore.ko` | `add_drv -i '"pci1af4,1043"' evcore` | `add_drv -i '"pci1af4,1043"' evcore` |
 
-两者都用 `virtio_serial_init_pci()` 驱动 QEMU `virtio-serial-pci-non-transitional`（1af4:1043），
+所有 shim 都用 `virtio_serial_init_pci()` 驱动 QEMU `virtio-serial-pci-non-transitional`（1af4:1043），
 通过 `virtio_rpc_init()` 挂上 EVRP 文件操作，并跑内核轮询循环；host 端直接用 EVRP 帧访问
 guest 文件系统，无需任何用户态 agent。
 
 ## 构建
 
-### Rust core（两端共用）
+### Rust core（各平台共用）
 
-内核模块加载器（FreeBSD `link_elf_obj`、illumos `krtld`）都只支持有限的 x86-64 relocation
-且没有 GOT/PLT，所以 core 用 `-C relocation-model=static -C code-model=kernel` 编到一个裸机
-target，再用 `ld.lld -r` 和 nightly `build-std` 的 `core`/`compiler_builtins` 链接成单个
-可重定位对象（只剩 `memcpy/memmove/memset` 未定义，由内核导出）：
+内核模块加载器（FreeBSD `link_elf_obj`、NetBSD `kobj`、DragonFly `link_elf_obj`、illumos/Solaris
+`krtld`）都只支持有限的 x86-64 relocation 且没有 GOT/PLT，所以 core 用
+`-C relocation-model=static -C code-model=kernel` 编到一个裸机 target，再用 `ld.lld -r` 和
+nightly `build-std` 的 `core`/`compiler_builtins` 链接成单个可重定位对象（只剩
+`memcpy/memmove/memset` 未定义，由内核导出）：
 
 ```sh
-cd shims/freebsd && ./build-rust.sh      # -> virtio_core_kmod.o
-# 或
-cd shims/illumos && ./build-rust.sh
+cd shims/<os> && ./build-rust.sh      # -> virtio_core_kmod.o
 ```
 
 需要 nightly 工具链 + `rust-src` 组件和 `ld.lld`。
@@ -43,6 +43,41 @@ bmake -m $SRC/share/mk SRCTOP=$SRC SYSDIR=$SRC/sys KERNBUILDDIR=$OBJ \
       MACHINE=amd64 MACHINE_ARCH=amd64 BLOB_OBJS=$PWD/virtio_core_kmod.o all
 ```
 
+### NetBSD kmod（MISC 模块）
+
+NetBSD 11.1 EASYFSMOD 内核已内置 `virtio_pci`（匹配 0x1040..0x107f）和 `viocon`，无法通过
+`config_detach()` 驱逐（返回 EOPNOTSUPP/EBUSY），所以 shim 是 `MODULE_CLASS_MISC` 模块：加载时
+用 `pci_find_device1()` 查找 1af4:1043，禁用其 MSI-X 后直接接管设备。64-bit BAR4 超过 4GiB，
+`pci_mapreg_map`/`bus_space_map` 的 extent 拒绝映射，改用 `x86_mem_add_mapping()`（内部
+`uvm_km_alloc` + `pmap_kenter_ma`）。
+
+```sh
+make -f shims/netbsd/Makefile N=/disks/easyfsmod/kbuild/netbsd   # -> evcore.kmod
+```
+
+### OpenBSD（内建内核驱动）
+
+OpenBSD 8.0 没有可加载模块机制，所以 shim 以普通 `evcore* at pci?` 驱动编入 EASYFSMOD_MP
+内核。`evcore_match()` 返回 2 以优先于通用 `virtio_pci`（返回 1，匹配 0x1040..0x107f）。
+`kthread_create` 在 autoconf 阶段不安全，改用 `kthread_create_deferred()`。VFS 调用需
+`KERNEL_LOCK()`，且 `vn_rdwr` 必须由调用者持 vnode 锁（`IO_NODELOCKED` 会 panic）。
+
+```sh
+# 在 OpenBSD 8.0 builder VM 中（/usr/src/sys 已解包）：
+sh shims/openbsd/build-in-openbsd.sh /tmp/virtio_core_kmod.o /tmp/evcore.c
+# -> /usr/obj/sys/arch/amd64/compile/EASYFSMOD_MP/bsd（替换 FileOS 盘的 /bsd）
+```
+
+### DragonFly kmod
+
+DragonFly 6.4 的内置 `virtio_pci` 只匹配 0x1000..0x103F，不匹配 0x1043，所以 shim 用标准
+`DRIVER_MODULE(evcore, pci, ...)` 注册即可。在 DragonFly builder VM 中（`/usr/src` 与
+`/usr/obj/usr/src/sys/EASYFSMOD64` 已存在）：
+
+```sh
+make KERNBUILDDIR=/usr/obj/usr/src/sys/EASYFSMOD64 WERROR=   # -> evcore.ko
+```
+
 ### illumos 驱动
 
 在 illumos/OmniOS 环境用 GCC 编译链接。**必须**带内核 ABI 选项
@@ -54,26 +89,32 @@ make CC=/opt/gcc-14/bin/gcc LD=/usr/bin/ld evcore
 # -> evcore（ELF64 REL，OSABI Solaris）
 ```
 
+### Solaris 11.4 驱动
+
+与 illumos 同源（DDI API 相同），但有三处差异：
+- Solaris 11.4 的 krtld **不接受 `R_AMD64_PLT32`** 重定位（报 `invalid kernel module relocation
+  type`），`patch-reloc.py` 把 PLT32（type 4）改写为等价的 PC32（type 2，x86-64 上两者计算相同）。
+- Solaris 不导出 `dev_err()`，改用 `cmn_err()`。
+- Solaris 的 `vn_openat` 签名与 illumos 不同（多 `umask`/`startvp`/`fd` 参数），改用 `vn_open()`。
+
+```sh
+make CC=/opt/gcc-14/bin/gcc LD=/usr/bin/ld evcore   # 自动运行 patch-reloc.py
+```
+
 ## 运行测试
 
-FreeBSD（QEMU q35 + FileOS FreeBSD 15.2 盘 + `virtio-serial-pci-non-transitional`）：
+每个 shim 目录下都有 `load_and_test.py`（QEMU q35 + FileOS 对应 OS 盘 +
+`virtio-serial-pci-non-transitional`），验证 PING、INFO、FS_STAT、FS_READ、FS_WRITE + 回读、
+FS_LIST、缺失文件错误码、SHUTDOWN：
 
 ```sh
-cd shims/freebsd
-./build-rust.sh && (bmake ... all)
-python3 load_and_test.py      # -> FREEBSD_RPC_TEST PASS
+python3 shims/freebsd/load_and_test.py      # -> FREEBSD_RPC_TEST PASS
+python3 shims/netbsd/load_and_test.py       # -> NETBSD_RPC_TEST PASS
+python3 shims/openbsd/load_and_test.py      # -> OPENBSD_RPC_TEST PASS
+python3 shims/dragonfly/load_and_test.py    # -> DRAGONFLY_RPC_TEST PASS
+python3 shims/illumos/load_and_test.py      # -> ILLUMOS_RPC_TEST PASS
+python3 shims/solaris/load_and_test.py      # -> SOLARIS_RPC_TEST PASS
 ```
-
-illumos（QEMU q35 + OmniOS r151060 builder 盘 + `virtio-serial-pci-non-transitional`；
-通过 SSH 把 `evcore` 拷进 `/kernel/drv/amd64/` 并 `add_drv -i '"pci1af4,1043"' evcore`）：
-
-```sh
-cd shims/illumos
-python3 load_and_test.py      # -> ILLUMOS_RPC_TEST PASS
-```
-
-两端测试都验证：PING、INFO、FS_STAT、FS_READ、FS_WRITE + 回读、FS_LIST、缺失文件错误码、
-SHUTDOWN。
 
 ## bring-up 注意事项
 
@@ -81,9 +122,19 @@ SHUTDOWN。
   调 `bus_alloc_resource_any`（会把高位地址当成独立 BAR 覆盖）。BAR 映射用 `pmap_mapdev`。
 - FreeBSD：`kern_pread`/`kern_pwrite` 固定用 `UIO_USERSPACE`，内核模块必须自己组 `struct uio`
   （`UIO_SYSSPACE`）调用 `kern_preadv`/`kern_pwritev`。
-- FreeBSD：Rust core 的 `RpcServer` 约 740 KiB 缓冲区不能放内核栈；core 已把全部大缓冲区
-  放在结构体 / `.bss`（`RpcServer::init_in_place`），内核线程仍建议给 16 页栈。
+- Rust core 的 `RpcServer` 约 740 KiB 缓冲区不能放内核栈；core 已把全部大缓冲区放在结构体 /
+  `.bss`（`RpcServer::init_in_place`），内核线程仍建议给 16 页栈。
+- NetBSD：MISC 模块用 `pci_find_device1()` 自行查找设备；64-bit BAR4 用 `x86_mem_add_mapping()`；
+  加载前需禁用设备 MSI-X（`PCI_MSIX_CTL` bit 15）。
+- OpenBSD：shim 必须编入内核（无 kmod）；`evcore_match()` 返回 2 抢在 `virtio_pci` 前；
+  `kthread_create_deferred()` 延后建线程；`vn_rdwr` 不能传 `IO_NODELOCKED`（调用者需持锁，
+  `ev_open()` 中已 `VOP_UNLOCK`，所以传 0 让 `vn_rdwr` 自己加锁）；VFS 调用需 `KERNEL_LOCK()`。
+- DragonFly：`virtio_pci` 只匹配 0x1000..0x103F，0x1043 空闲；`bus_dmamem_coherent_any` 分配
+  连续 DMA；`VOP_READDIR_FP` 需要 `struct file *`（由 `fp_open` 得到）。
 - illumos：`devfsadm` 与 `add_drv` 可能并发调用 `attach()`，需要互斥锁并在已 attach 时直接
   返回成功；poll 线程停止用 `condvar` + `stopped` 标志，不能用会被 `bzero` 清零的字段。
+- Solaris：krtld 拒绝 PLT32（用 `patch-reloc.py` 改写为 PC32）；无 `dev_err`（用 `cmn_err`）；
+  `vn_openat` 参数不同（用 `vn_open`）；PCI command 需使能 Bus Master + Memory Space
+  （`0x0006`），同时屏蔽 legacy INTx（bit 10）和 MSI/MSI-X（polled core 不装中断处理）。
 - 设备 id：`virtio-serial-pci-non-transitional` 的 PCI device id 是 `0x1043`
   （`0x1040 + 3`），`add_drv -i '"pci1af4,1043"'`。
