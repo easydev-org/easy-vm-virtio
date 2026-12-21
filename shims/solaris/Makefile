@@ -13,7 +13,7 @@
 KMOD := evcore
 CC ?= /opt/gcc-14/bin/gcc
 LD ?= /usr/bin/ld
-CFLAGS := -mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float \
+CFLAGS := -I../common -mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float \
           -fno-asynchronous-unwind-tables -fno-pic -fno-stack-protector -fno-builtin \
           -D_KERNEL -O2 -Wall
 

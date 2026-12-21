@@ -43,6 +43,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/dirent.h>
 #include <sys/kauth.h>
 #include <sys/time.h>
+#include <sys/reboot.h>
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcidevs.h>
@@ -55,79 +56,9 @@ __KERNEL_RCSID(0, "$NetBSD$");
 
 extern int x86_mem_add_mapping(bus_addr_t, bus_size_t, int, bus_space_handle_t *);
 
-/* ---- C ABI exported by libvirtio_core.a (Rust core) ---- */
-struct DmaBuf {
-	uint8_t *virt;
-	uint64_t dma;
-	size_t len;
-};
+#include "evcore_abi.h"
 
-struct HalTable {
-	void *ctx;
-	uint8_t (*mmio_read8)(void *, size_t);
-	void (*mmio_write8)(void *, size_t, uint8_t);
-	uint16_t (*mmio_read16)(void *, size_t);
-	void (*mmio_write16)(void *, size_t, uint16_t);
-	uint32_t (*mmio_read32)(void *, size_t);
-	void (*mmio_write32)(void *, size_t, uint32_t);
-	uint32_t (*pci_read_config)(void *, uint16_t, uint8_t);
-	void (*pci_write_config)(void *, uint16_t, uint8_t, uint32_t);
-	int (*dma_alloc)(void *, size_t, size_t, struct DmaBuf *);
-	void (*dma_free)(void *, const struct DmaBuf *);
-	void (*dma_sync_for_device)(void *, const struct DmaBuf *);
-	void (*dma_sync_for_cpu)(void *, const struct DmaBuf *);
-	uint64_t (*now_us)(void *);
-	void (*delay_us)(void *, uint32_t);
-	size_t (*page_size)(void *);
-	void (*log)(void *, uint8_t, const uint8_t *, size_t);
-};
-
-struct BarMap {
-	size_t bases[6];
-};
-
-struct EvrpStr {
-	const uint8_t *p;
-	size_t len;
-};
-
-struct FileOpsTable {
-	void *ctx;
-	int32_t (*read_file)(void *, const uint8_t *, size_t, uint64_t, uint8_t *, size_t);
-	int32_t (*write_file)(void *, const uint8_t *, size_t, uint64_t, const uint8_t *, size_t);
-	int32_t (*stat_file)(void *, const uint8_t *, size_t, uint64_t *, uint32_t *, uint64_t *, uint8_t *, uint8_t *);
-	int32_t (*list_dir)(void *, const uint8_t *, size_t, uint8_t *, size_t);
-	int32_t (*delete_file)(void *, const uint8_t *, size_t, uint8_t);
-	int32_t (*proc_spawn)(void *, const uint8_t *, size_t, const struct EvrpStr *, size_t,
-	    const uint8_t *, size_t, const struct EvrpStr *, size_t, uint32_t, uint64_t *);
-	int32_t (*proc_poll)(void *, uint64_t, uint8_t *, size_t, size_t *, uint8_t *, size_t, size_t *,
-	    uint8_t *, int32_t *, int32_t *);
-	int32_t (*proc_kill)(void *, uint64_t);
-	int32_t (*shutdown)(void *, uint8_t);
-};
-
-extern int32_t virtio_serial_init_pci(const struct HalTable *hal, const struct BarMap *bars);
-extern int32_t virtio_serial_poll_control(void);
-extern void virtio_serial_poll(void);
-extern int32_t virtio_serial_avail(void);
-extern int32_t virtio_serial_read(uint8_t *buf, size_t len);
-extern int32_t virtio_serial_write(const uint8_t *buf, size_t len);
-extern int32_t virtio_serial_port(void);
-extern void virtio_serial_shutdown(void);
-extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os_name,
-    const uint8_t *version);
-extern int32_t virtio_rpc_poll(void);
-extern void virtio_rpc_set_token(const uint8_t *token);
-
-extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
-extern uint64_t virtio_blk_capacity(void);
-extern uint32_t virtio_blk_block_size(void);
-extern uint64_t virtio_blk_features(void);
-extern int32_t virtio_blk_read(uint64_t sector, uint8_t *buf, size_t len);
-extern int32_t virtio_blk_write(uint64_t sector, const uint8_t *buf, size_t len);
-extern int32_t virtio_blk_flush(void);
-extern uint8_t virtio_blk_last_status(void);
-extern void virtio_blk_shutdown(void);
+/* ABI structs and externs come from evcore_abi.h. */
 
 /* ---- per-instance state ---- */
 
@@ -154,6 +85,7 @@ struct evcore_softc {
 	void *dma_va;
 	bus_addr_t dma_pa;
 	size_t dma_len;
+	size_t dma_off;
 
 	int attached;
 	int port;
@@ -178,41 +110,7 @@ ev_rdtsc_ns(void)
 
 /* ---- HAL implementation ---- */
 
-static uint8_t
-h_mmio_read8(void *ctx, size_t addr)
-{
-	return (*(volatile uint8_t *)addr);
-}
-
-static void
-h_mmio_write8(void *ctx, size_t addr, uint8_t v)
-{
-	*(volatile uint8_t *)addr = v;
-}
-
-static uint16_t
-h_mmio_read16(void *ctx, size_t addr)
-{
-	return (*(volatile uint16_t *)addr);
-}
-
-static void
-h_mmio_write16(void *ctx, size_t addr, uint16_t v)
-{
-	*(volatile uint16_t *)addr = v;
-}
-
-static uint32_t
-h_mmio_read32(void *ctx, size_t addr)
-{
-	return (*(volatile uint32_t *)addr);
-}
-
-static void
-h_mmio_write32(void *ctx, size_t addr, uint32_t v)
-{
-	*(volatile uint32_t *)addr = v;
-}
+/* MMIO accessors come from evcore_abi.h. */
 
 static uint32_t
 h_pci_read_config(void *ctx, uint16_t off, uint8_t len)
@@ -251,27 +149,16 @@ static int
 h_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
 {
 	struct evcore_softc *sc = ctx;
-	static size_t off;
-	size_t at, a;
+	struct EvDmaBump b;
+	int ok;
 
-	if (align < 64)
-		align = 64;
-	if (len == 0)
-		return (0);
-	mutex_enter(&evcore_dma_lock);
-	a = (align + 63) & ~(size_t)63;
-	at = (off + a - 1) & ~(a - 1);
-	if (sc->dma_va == NULL || at + len > sc->dma_len) {
-		mutex_exit(&evcore_dma_lock);
-		return (0);
-	}
-	off = at + len;
-	memset((char *)sc->dma_va + at, 0, len);
-	mutex_exit(&evcore_dma_lock);
-	out->virt = (uint8_t *)sc->dma_va + at;
-	out->dma = (uint64_t)sc->dma_pa + at;
-	out->len = len;
-	return (1);
+	b.base = sc->dma_va;
+	b.pa = (uint64_t)sc->dma_pa;
+	b.off = sc->dma_off;
+	b.limit = sc->dma_len;
+	ok = ev_dma_bump_alloc(&b, len, align, out);
+	sc->dma_off = b.off;
+	return (ok);
 }
 
 static void
@@ -342,16 +229,6 @@ h_log(void *ctx, uint8_t level, const uint8_t *msg, size_t len)
 }
 
 /* ---- FileOpsTable over NetBSD VFS ---- */
-
-static int
-ev_path(const uint8_t *p, size_t n, char *out, size_t cap)
-{
-	if (n == 0 || n >= cap)
-		return (EINVAL);
-	memcpy(out, p, n);
-	out[n] = 0;
-	return (0);
-}
 
 static int32_t
 ops_read_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off,
@@ -526,12 +403,24 @@ ops_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out,
 }
 
 
+static volatile int evcore_shutdown_mode = -1;
+
+static int32_t
+ops_shutdown(void *ctx, uint8_t mode)
+{
+	(void)ctx;
+	/* Deferred to the poll thread so the RPC reply is transmitted first. */
+	evcore_shutdown_mode = (int)mode;
+	return (0);
+}
+
 static struct FileOpsTable evcore_ops = {
 	.ctx = NULL,
 	.read_file = ops_read_file,
 	.write_file = ops_write_file,
 	.stat_file = ops_stat_file,
 	.list_dir = ops_list_dir,
+	.shutdown = ops_shutdown,
 };
 
 /* ---- polling kthread ---- */
@@ -551,6 +440,11 @@ evcore_poll_thread(void *arg)
 		mutex_exit(&sc->lock);
 		virtio_serial_poll();
 		(void)virtio_rpc_poll();
+		if (evcore_shutdown_mode >= 0) {
+			delay(200000);
+			kern_reboot(evcore_shutdown_mode == 2 ? RB_AUTOBOOT :
+			    (evcore_shutdown_mode == 1 ? RB_HALT : RB_POWERDOWN), NULL);
+		}
 		kpause("evcore", false, MAX(1, mstohz(1)), NULL);
 	}
 	kthread_exit(0);
@@ -723,12 +617,12 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 
 	memset(&sc->hal, 0, sizeof(sc->hal));
 	sc->hal.ctx = sc;
-	sc->hal.mmio_read8 = h_mmio_read8;
-	sc->hal.mmio_write8 = h_mmio_write8;
-	sc->hal.mmio_read16 = h_mmio_read16;
-	sc->hal.mmio_write16 = h_mmio_write16;
-	sc->hal.mmio_read32 = h_mmio_read32;
-	sc->hal.mmio_write32 = h_mmio_write32;
+	sc->hal.mmio_read8 = ev_mmio_read8;
+	sc->hal.mmio_write8 = ev_mmio_write8;
+	sc->hal.mmio_read16 = ev_mmio_read16;
+	sc->hal.mmio_write16 = ev_mmio_write16;
+	sc->hal.mmio_read32 = ev_mmio_read32;
+	sc->hal.mmio_write32 = ev_mmio_write32;
 	sc->hal.pci_read_config = h_pci_read_config;
 	sc->hal.pci_write_config = h_pci_write_config;
 	sc->hal.dma_alloc = h_dma_alloc;
@@ -745,45 +639,18 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		bars.bases[i] = (size_t)sc->bars[i].va;
 
 	if (did == 0x1042) {
-		uint64_t cap, feats;
-		uint32_t bs;
-		uint8_t buf[512], cmp[512];
-		int32_t rn, wn, fl, rn2;
-		size_t mi;
-		int match = 1;
-		static const char msg[] = "BLK-WRITE-TEST-NETBSD";
+		struct EvBlkTest t;
 
-		rc = virtio_blk_init_pci(&sc->hal, &bars);
-		if (rc != 0) {
-			printf("evcore: virtio_blk_init_pci failed rc=%d\n", rc);
+		ev_blk_selftest(&sc->hal, &bars, "BLK-WRITE-TEST-NETBSD", &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_blk_init_pci failed rc=%d\n", t.init_rc);
 			goto fail;
 		}
-		cap = virtio_blk_capacity();
-		bs = virtio_blk_block_size();
-		feats = virtio_blk_features();
 		printf("evcore: blk cap=%llu blksize=%u feats=0x%llx\n",
-		    (unsigned long long)cap, bs, (unsigned long long)feats);
-		memset(buf, 0, sizeof(buf));
-		rn = virtio_blk_read(0, buf, 512);
-		memset(buf, 0, sizeof(buf));
-		memcpy(buf, msg, sizeof(msg));
-		wn = virtio_blk_write(8, buf, 512);
-		fl = virtio_blk_flush();
-		memset(cmp, 0, sizeof(cmp));
-		rn2 = virtio_blk_read(8, cmp, 512);
+		    (unsigned long long)t.cap, t.blksize, (unsigned long long)t.feats);
 		printf("evcore: blk read0=%d write=%d flush=%d readback=%d data=%.24s\n",
-		    rn, wn, fl, rn2, cmp);
-		for (mi = 0; mi < sizeof(msg); mi++) {
-			if (cmp[mi] != (uint8_t)msg[mi]) {
-				match = 0;
-				break;
-			}
-		}
-		if (rn == 512 && wn == 512 && fl == 0 && rn2 == 512 && match)
-			printf("evcore: BLK_TEST PASS\n");
-		else
-			printf("evcore: BLK_TEST FAIL\n");
-		virtio_blk_shutdown();
+		    t.rn, t.wn, t.fl, t.rn2, t.data);
+		printf(t.pass ? "evcore: BLK_TEST PASS\n" : "evcore: BLK_TEST FAIL\n");
 		ev_unmap_bars(sc);
 		if (sc->dmamap != NULL)
 			bus_dmamap_destroy(sc->dmat, sc->dmamap);

@@ -26,96 +26,19 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "evcore_abi.h"
 
 static void console_write(const char *s);
 
-/* ---- C ABI exported by virtio-core ---- */
-struct DmaBuf {
-    uint8_t *virt;
-    uint64_t dma;
-    size_t len;
-};
-
-struct HalTable {
-    void *ctx;
-    uint8_t (*mmio_read8)(void *, size_t);
-    void (*mmio_write8)(void *, size_t, uint8_t);
-    uint16_t (*mmio_read16)(void *, size_t);
-    void (*mmio_write16)(void *, size_t, uint16_t);
-    uint32_t (*mmio_read32)(void *, size_t);
-    void (*mmio_write32)(void *, size_t, uint32_t);
-    uint32_t (*pci_read_config)(void *, uint16_t, uint8_t);
-    void (*pci_write_config)(void *, uint16_t, uint8_t, uint32_t);
-    int (*dma_alloc)(void *, size_t, size_t, struct DmaBuf *);
-    void (*dma_free)(void *, const struct DmaBuf *);
-    void (*dma_sync_for_device)(void *, const struct DmaBuf *);
-    void (*dma_sync_for_cpu)(void *, const struct DmaBuf *);
-    uint64_t (*now_us)(void *);
-    void (*delay_us)(void *, uint32_t);
-    size_t (*page_size)(void *);
-    void (*log)(void *, uint8_t, const uint8_t *, size_t);
-};
-
-struct BarMap {
-    size_t bases[6];
-};
-extern int32_t virtio_serial_init(const struct HalTable *hal, size_t base);
-extern int32_t virtio_serial_init_pci(const struct HalTable *hal, const struct BarMap *bars);
-extern int32_t virtio_serial_poll_control(void);
-extern void virtio_serial_poll(void);
-extern int32_t virtio_serial_avail(void);
-extern int32_t virtio_serial_read(uint8_t *buf, size_t len);
-extern int32_t virtio_serial_write(const uint8_t *buf, size_t len);
-extern int32_t virtio_serial_port(void);
-extern void virtio_serial_shutdown(void);
-
-extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
-extern uint64_t virtio_blk_capacity(void);
-extern uint32_t virtio_blk_block_size(void);
-extern uint64_t virtio_blk_features(void);
-extern int32_t virtio_blk_read(uint64_t sector, uint8_t *buf, size_t len);
-extern int32_t virtio_blk_write(uint64_t sector, const uint8_t *buf, size_t len);
-extern int32_t virtio_blk_flush(void);
-extern uint8_t virtio_blk_last_status(void);
-extern void virtio_blk_shutdown(void);
-
-/* ---- private RPC server C ABI (from virtio-core) ---- */
-struct EvrpStr {
-    const uint8_t *p;
-    size_t len;
-};
-
-struct FileOpsTable {
-    void *ctx;
-    int32_t (*read_file)(void *, const uint8_t *, size_t, uint64_t, uint8_t *, size_t);
-    int32_t (*write_file)(void *, const uint8_t *, size_t, uint64_t, const uint8_t *, size_t);
-    int32_t (*stat_file)(void *, const uint8_t *, size_t, uint64_t *, uint32_t *, uint64_t *, uint8_t *, uint8_t *);
-    int32_t (*list_dir)(void *, const uint8_t *, size_t, uint8_t *, size_t);
-    int32_t (*delete_file)(void *, const uint8_t *, size_t, uint8_t);
-    int32_t (*proc_spawn)(void *, const uint8_t *, size_t, const struct EvrpStr *, size_t,
-                          const uint8_t *, size_t, const struct EvrpStr *, size_t, uint32_t, uint64_t *);
-    int32_t (*proc_poll)(void *, uint64_t, uint8_t *, size_t, size_t *, uint8_t *, size_t, size_t *,
-                         uint8_t *, int32_t *, int32_t *);
-    int32_t (*proc_kill)(void *, uint64_t);
-    int32_t (*shutdown)(void *, uint8_t);
-};
-extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os_name, const uint8_t *version);
-extern int32_t virtio_rpc_poll(void);
-extern void virtio_rpc_set_token(const uint8_t *token);
+/* ABI structs and externs come from evcore_abi.h. */
 
 #include <dirent.h>
 #include <sys/stat.h>
 
-static int path_from(const uint8_t *p, size_t n, char *out, size_t cap) {
-    if (n == 0 || n + 1 > cap) return -1;
-    memcpy(out, p, n);
-    out[n] = 0;
-    return 0;
-}
 static int32_t ops_read_file(void *c, const uint8_t *path, size_t plen, uint64_t off, uint8_t *buf, size_t len) {
     (void)c;
     char p[512];
-    if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
+    if (ev_path(path, plen, p, sizeof(p)) < 0) return -22;
     int fd = open(p, O_RDONLY);
     if (fd < 0) return -2;
     ssize_t n = pread(fd, buf, len, (off_t)off);
@@ -125,7 +48,7 @@ static int32_t ops_read_file(void *c, const uint8_t *path, size_t plen, uint64_t
 static int32_t ops_write_file(void *c, const uint8_t *path, size_t plen, uint64_t off, const uint8_t *data, size_t len) {
     (void)c;
     char p[512];
-    if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
+    if (ev_path(path, plen, p, sizeof(p)) < 0) return -22;
     int fd = open(p, O_WRONLY | O_CREAT, 0644);
     if (fd < 0) return -2;
     ssize_t n = pwrite(fd, data, len, (off_t)off);
@@ -136,7 +59,7 @@ static int32_t ops_stat_file(void *c, const uint8_t *path, size_t plen, uint64_t
                              uint64_t *mtime, uint8_t *is_dir, uint8_t *symlink) {
     (void)c;
     char p[512];
-    if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
+    if (ev_path(path, plen, p, sizeof(p)) < 0) return -22;
     struct stat st;
     if (lstat(p, &st) < 0) return -2;
     *size = (uint64_t)st.st_size;
@@ -149,7 +72,7 @@ static int32_t ops_stat_file(void *c, const uint8_t *path, size_t plen, uint64_t
 static int32_t ops_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *out, size_t cap) {
     (void)c;
     char p[512];
-    if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
+    if (ev_path(path, plen, p, sizeof(p)) < 0) return -22;
     DIR *d = opendir(p);
     if (!d) return -2;
     size_t pos = 4;
@@ -178,7 +101,7 @@ static int32_t ops_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *
 static int32_t ops_delete_file(void *c, const uint8_t *path, size_t plen, uint8_t recursive) {
     (void)c;
     char p[512];
-    if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
+    if (ev_path(path, plen, p, sizeof(p)) < 0) return -22;
     if (recursive) {
         /* simple recursive delete using opendir/readdir/unlink/rmdir */
         DIR *d = opendir(p);
@@ -458,12 +381,14 @@ static uint8_t *slot_ptr(size_t a) {
     }
     return slot_map + (a - base);
 }
+/* Linux user-space: MMIO must go through mmap (/dev/mem), not direct dereference. */
 static uint8_t h_mmio_read8(void *c, size_t a) { (void)c; uint8_t *p = slot_ptr(a); return p ? *p : 0; }
 static void h_mmio_write8(void *c, size_t a, uint8_t v) { (void)c; uint8_t *p = slot_ptr(a); if (p) *p = v; }
 static uint16_t h_mmio_read16(void *c, size_t a) { (void)c; uint8_t *p = slot_ptr(a); return p ? *(volatile uint16_t *)p : 0; }
 static void h_mmio_write16(void *c, size_t a, uint16_t v) { (void)c; uint8_t *p = slot_ptr(a); if (p) *(volatile uint16_t *)p = v; }
 static uint32_t h_mmio_read32(void *c, size_t a) { (void)c; uint8_t *p = slot_ptr(a); return p ? *(volatile uint32_t *)p : 0; }
 static void h_mmio_write32(void *c, size_t a, uint32_t v) { (void)c; uint8_t *p = slot_ptr(a); if (p) *(volatile uint32_t *)p = v; }
+
 static uint32_t h_pci_read_config(void *c, uint16_t o, uint8_t l) {
     (void)c;
     uint8_t b[4] = {0};

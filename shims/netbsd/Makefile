@@ -18,7 +18,7 @@ LD     := $(TD)/x86_64--netbsd-ld
 CFLAGS := -O2 -std=gnu11 -fno-common -fno-strict-aliasing -ffreestanding \
           -fno-zero-initialized-in-bss -fno-delete-null-pointer-checks \
           -Wno-pointer-sign -Wno-attributes -Wno-type-limits -Wno-sign-compare \
-          -Wno-unused-parameter -nostdinc -I. -I$(OBJ) -I$(S) -I$(S)/arch \
+          -Wno-unused-parameter -nostdinc -I. -I../common -I$(OBJ) -I$(S) -I$(S)/arch \
           -I$(S)/../common/include -I$(S)/external/mit/xen-include-public/dist \
           -D_KERNEL -D_MODULE -D_KERNEL_OPT -DAMD64 -DX86_64 \
           -mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-avx -msoft-float \
