@@ -122,6 +122,25 @@ impl<'a> DevTransport<'a> {
         }
     }
 
+    /// Read a 32-bit word from the device-specific configuration space.
+    pub fn config_read32(&self, off: usize) -> Option<u32> {
+        match self {
+            DevTransport::Mmio(m) => Some(m.config_read32(off)),
+            DevTransport::Pci(p) => p.device_config_read32(off),
+        }
+    }
+
+    /// Write a 32-bit word to the device-specific configuration space.
+    pub fn config_write32(&self, off: usize, v: u32) -> bool {
+        match self {
+            DevTransport::Mmio(m) => {
+                m.config_write32(off, v);
+                true
+            }
+            DevTransport::Pci(p) => p.device_config_write32(off, v),
+        }
+    }
+
     /// Read and acknowledge the interrupt status.
     pub fn ack_interrupt(&self) -> u32 {
         match self {

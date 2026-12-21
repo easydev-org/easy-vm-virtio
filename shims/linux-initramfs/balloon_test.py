@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""QEMU q35 test for the virtio-balloon driver in the Linux initramfs shim.
+
+Boots the Linux microvm kernel with a virtio-balloon-pci-non-transitional device (1af4:1045) and
+checks the guest's SHIM console lines for a real inflate+deflate round-trip on a DMA page
+(SHIM: BALLOON_TEST PASS).
+"""
+import os, pathlib, subprocess, sys
+
+KERNEL = os.environ.get("KERNEL", "/tmp/virtio_test/linux-microvm-bzImage")
+INITRD = os.environ.get("INITRD", os.path.join(os.path.dirname(os.path.abspath(__file__)), "initrd.cpio.gz"))
+CONSOLE = os.environ.get("CONSOLE", "/tmp/virtio_test/balloon_console.log")
+CPU = os.environ.get("CPU", "Skylake-Client-v4")
+
+
+def main():
+    pathlib.Path(CONSOLE).unlink(missing_ok=True)
+    cmd = [
+        "qemu-system-x86_64",
+        "-machine", "q35,accel=kvm,vmport=off",
+        "-cpu", CPU, "-smp", "1", "-m", "512",
+        "-display", "none", "-no-reboot",
+        "-serial", "file:%s" % CONSOLE,
+        "-kernel", KERNEL, "-initrd", INITRD,
+        "-append", "console=ttyS0 rdinit=/init panic=-1 pci=1 balloon=1 initcall_blacklist=virtio_pci_driver",
+        "-device", "virtio-balloon-pci-non-transitional",
+    ]
+    subprocess.run(cmd, timeout=60)
+    text = pathlib.Path(CONSOLE).read_text(errors="replace") if pathlib.Path(CONSOLE).exists() else ""
+    lines = [l for l in text.splitlines() if "SHIM" in l]
+    for l in lines[-20:]:
+        print(l[:200], flush=True)
+    ok = any("BALLOON_TEST PASS" in l for l in lines)
+    if not ok:
+        print("--- console tail ---")
+        for l in text.splitlines()[-30:]:
+            print(l[:200])
+    print("LINUX_BALLOON_TEST", "PASS" if ok else "FAIL", flush=True)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

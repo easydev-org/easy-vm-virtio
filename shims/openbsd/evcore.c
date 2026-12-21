@@ -82,6 +82,7 @@ struct evcore_softc {
 	int stopped;
 	int blk_mode;
 	int rng_mode;
+	int balloon_mode;
 	int port;
 	struct proc *kproc;
 
@@ -1213,7 +1214,8 @@ evcore_match(struct device *parent, void *match, void *aux)
 		return (0);
 	if (PCI_PRODUCT(pa->pa_id) != 0x1043 &&
 	    PCI_PRODUCT(pa->pa_id) != 0x1042 &&
-	    PCI_PRODUCT(pa->pa_id) != 0x1044)
+	    PCI_PRODUCT(pa->pa_id) != 0x1044 &&
+	    PCI_PRODUCT(pa->pa_id) != 0x1045)
 		return (0);
 	/* Beat the generic virtio_pci / vioblk drivers (return 1) for our functions. */
 	return (2);
@@ -1289,6 +1291,21 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		    t.data[0], t.data[1], t.data[2], t.data[3]);
 		printf(t.pass ? "evcore: RNG_TEST PASS\n" : "evcore: RNG_TEST FAIL\n");
 		sc->rng_mode = 1;
+		return;
+	}
+	if (PCI_PRODUCT(pa->pa_id) == 0x1045) {
+		struct EvBalloonTest t;
+
+		ev_balloon_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_balloon_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: balloon feats=0x%llx num=%u inf=%d actual_inf=%u def=%d actual_def=%u\n",
+		    (unsigned long long)t.feats, t.num_pages, t.inf_rc, t.actual_after_inf,
+		    t.def_rc, t.actual_after_def);
+		printf(t.pass ? "evcore: BALLOON_TEST PASS\n" : "evcore: BALLOON_TEST FAIL\n");
+		sc->balloon_mode = 1;
 		return;
 	}
 

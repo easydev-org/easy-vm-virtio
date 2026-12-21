@@ -99,6 +99,7 @@ struct evcore_softc {
 	int port;
 	int blk_mode;
 	int rng_mode;
+	int balloon_mode;
 	lwp_t *lwp;
 	kmutex_t lock;
 	kcondvar_t cv;
@@ -1109,7 +1110,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 
 	vid = pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_ID_REG) & 0xffff;
 	did = (pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_ID_REG) >> 16) & 0xffff;
-	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042 && did != 0x1044))
+	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042 && did != 0x1044 && did != 0x1045))
 		return;
 
 	if (ev_map_bars(sc) != 0)
@@ -1183,6 +1184,27 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		sc->rng_mode = 1;
 		return;
 	}
+	if (did == 0x1045) {
+		struct EvBalloonTest t;
+
+		ev_balloon_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_balloon_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: balloon feats=0x%llx num=%u inf=%d actual_inf=%u def=%d actual_def=%u\n",
+		    (unsigned long long)t.feats, t.num_pages, t.inf_rc, t.actual_after_inf,
+		    t.def_rc, t.actual_after_def);
+		printf(t.pass ? "evcore: BALLOON_TEST PASS\n" : "evcore: BALLOON_TEST FAIL\n");
+		ev_unmap_bars(sc);
+		if (sc->dmamap != NULL)
+			bus_dmamap_destroy(sc->dmat, sc->dmamap);
+		cv_destroy(&sc->cv);
+		mutex_destroy(&sc->lock);
+		sc->attached = 1;
+		sc->balloon_mode = 1;
+		return;
+	}
 
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
 	if (rc != 0) {
@@ -1250,8 +1272,11 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 				if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
 					fa.product = PCI_PRODUCT_QUMRANET_VIRTIO_1040 + 4;
 					if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
-						printf("evcore: no virtio-blk/serial/rng PCI device\n");
-						return (ENXIO);
+						fa.product = PCI_PRODUCT_QUMRANET_VIRTIO_1040 + 5;
+						if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
+							printf("evcore: no virtio-blk/serial/rng/balloon PCI device\n");
+							return (ENXIO);
+						}
 					}
 				}
 			}
@@ -1278,7 +1303,7 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 		if (!found)
 			return (ENOENT);
 		if (evcore_sc.attached) {
-			if (!evcore_sc.blk_mode && !evcore_sc.rng_mode) {
+			if (!evcore_sc.blk_mode && !evcore_sc.rng_mode && !evcore_sc.balloon_mode) {
 				mutex_enter(&evcore_sc.lock);
 				evcore_sc.stopped = 1;
 				cv_broadcast(&evcore_sc.cv);
@@ -1292,6 +1317,7 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			evcore_sc.attached = 0;
 			evcore_sc.blk_mode = 0;
 			evcore_sc.rng_mode = 0;
+			evcore_sc.balloon_mode = 0;
 		}
 		mutex_destroy(&evcore_dma_lock);
 		found = 0;

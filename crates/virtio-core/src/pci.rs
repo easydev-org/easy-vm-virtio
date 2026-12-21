@@ -293,6 +293,25 @@ impl<'a> VirtioPci<'a> {
         Some(unsafe { self.hal.mmio_read8(base + c.offset as usize + off) })
     }
 
+    pub fn device_config_read32(&self, off: usize) -> Option<u32> {
+        let c = self.caps.device?;
+        if (off as u32) + 4 > c.length {
+            return None;
+        }
+        let base = self.bars.base(c.bar)?;
+        Some(unsafe { self.hal.mmio_read32(base + c.offset as usize + off) })
+    }
+
+    pub fn device_config_write32(&self, off: usize, v: u32) -> bool {
+        let Some(c) = self.caps.device else { return false };
+        if (off as u32) + 4 > c.length {
+            return false;
+        }
+        let Some(base) = self.bars.base(c.bar) else { return false };
+        unsafe { self.hal.mmio_write32(base + c.offset as usize + off, v) };
+        true
+    }
+
     pub fn device_config_write8(&self, off: usize, v: u8) -> bool {
         let Some(c) = self.caps.device else { return false };
         if (off as u32) >= c.length {

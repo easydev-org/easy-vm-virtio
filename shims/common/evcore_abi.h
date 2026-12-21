@@ -84,6 +84,16 @@ extern int32_t virtio_rng_read(uint8_t *buf, size_t len);
 extern uint64_t virtio_rng_features(void);
 extern void virtio_rng_shutdown(void);
 
+extern int32_t virtio_balloon_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_balloon_init(const struct HalTable *hal, size_t base);
+extern uint64_t virtio_balloon_features(void);
+extern uint32_t virtio_balloon_num_pages(void);
+extern uint32_t virtio_balloon_actual(void);
+extern uint32_t virtio_balloon_config_actual(void);
+extern int32_t virtio_balloon_inflate(const uint32_t *pfns, size_t count);
+extern int32_t virtio_balloon_deflate(const uint32_t *pfns, size_t count);
+extern void virtio_balloon_shutdown(void);
+
 extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern uint64_t virtio_blk_capacity(void);
 extern uint32_t virtio_blk_block_size(void);
@@ -174,6 +184,54 @@ static inline int ev_path(const uint8_t *p, size_t n, char *out, size_t cap)
 	return (0);
 }
 
+/* ---- shared virtio-balloon self-test ---- */
+
+struct EvBalloonTest {
+	int32_t init_rc;
+	uint64_t feats;
+	uint32_t num_pages;
+	uint32_t pfn;
+	int32_t inf_rc;
+	uint32_t actual_after_inf;
+	int32_t def_rc;
+	uint32_t actual_after_def;
+	int config_ok;
+	int pass;
+};
+
+static inline void ev_balloon_selftest(const struct HalTable *hal, const struct BarMap *bars,
+    struct EvBalloonTest *r)
+{
+	struct DmaBuf page;
+	uint32_t pfn;
+
+	for (size_t i = 0; i < sizeof (*r); i++)
+		((uint8_t *)r)[i] = 0;
+	r->init_rc = virtio_balloon_init_pci(hal, bars);
+	if (r->init_rc != 0) {
+		r->pass = 0;
+		return;
+	}
+	r->feats = virtio_balloon_features();
+	r->num_pages = virtio_balloon_num_pages();
+	if (!hal->dma_alloc(hal->ctx, 4096, 4096, &page)) {
+		virtio_balloon_shutdown();
+		r->pass = 0;
+		return;
+	}
+	pfn = (uint32_t)(page.dma >> 12);
+	r->pfn = pfn;
+	r->inf_rc = virtio_balloon_inflate(&pfn, 1);
+	r->actual_after_inf = virtio_balloon_actual();
+	r->def_rc = virtio_balloon_deflate(&pfn, 1);
+	r->actual_after_def = virtio_balloon_actual();
+	r->config_ok = (virtio_balloon_config_actual() == r->actual_after_def);
+	hal->dma_free(hal->ctx, &page);
+	r->pass = (r->inf_rc == 1 && r->def_rc == 1 &&
+	    r->actual_after_inf == 1 && r->actual_after_def == 0 && r->config_ok);
+	virtio_balloon_shutdown();
+}
+
 /* ---- shared virtio-blk self-test ---- */
 
 struct EvBlkTest {
@@ -247,6 +305,8 @@ static inline void ev_rng_selftest(const struct HalTable *hal, const struct BarM
 {
 	uint8_t a[32], b[32];
 
+	for (size_t i = 0; i < sizeof (*r); i++)
+		((uint8_t *)r)[i] = 0;
 	r->init_rc = virtio_rng_init_pci(hal, bars);
 	if (r->init_rc != 0) {
 		r->pass = 0;

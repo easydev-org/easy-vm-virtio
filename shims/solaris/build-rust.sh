@@ -26,6 +26,7 @@ SYMS=(
     virtio_blk_features virtio_blk_read virtio_blk_write virtio_blk_flush
     virtio_blk_last_status virtio_blk_shutdown
     virtio_rng_init_pci virtio_rng_init virtio_rng_read virtio_rng_features virtio_rng_shutdown
+    virtio_balloon_init_pci virtio_balloon_init virtio_balloon_features virtio_balloon_num_pages virtio_balloon_actual virtio_balloon_config_actual virtio_balloon_inflate virtio_balloon_deflate virtio_balloon_shutdown
 )
 ARGS=()
 for s in "${SYMS[@]}"; do ARGS+=(-u "$s"); done

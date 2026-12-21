@@ -85,6 +85,7 @@ struct evcore_state {
 	int stopped;
 	int blk_mode;
 	int rng_mode;
+	int balloon_mode;
 	int port;
 	ddi_taskq_t *tq;
 	kmutex_t lock;
@@ -1411,7 +1412,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	vid = pci_config_get16(st->pci_h, PCI_CONF_VENID);
 	did = pci_config_get16(st->pci_h, PCI_CONF_DEVID);
 	dev_err(dip, CE_NOTE, "vendor=%x device=%x", vid, did);
-	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042 && did != 0x1044)) {
+	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042 && did != 0x1044 && did != 0x1045)) {
 		pci_config_teardown(&st->pci_h);
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_FAILURE);
@@ -1494,6 +1495,31 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		return (DDI_SUCCESS);
 	}
 
+	if (did == 0x1045) {
+		struct EvBalloonTest t;
+
+		ev_balloon_selftest(&st->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			dev_err(dip, CE_WARN, "virtio_balloon_init_pci failed rc=%d", t.init_rc);
+			goto fail;
+		}
+		dev_err(dip, CE_NOTE, "balloon feats=0x%llx num=%u inf=%d actual_inf=%u def=%d actual_def=%u",
+		    (unsigned long long)t.feats, t.num_pages, t.inf_rc, t.actual_after_inf,
+		    t.def_rc, t.actual_after_def);
+		dev_err(dip, CE_NOTE, t.pass ? "BALLOON_TEST PASS" : "BALLOON_TEST FAIL");
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->balloon_mode = 1;
+		st->attached = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
+
 	rc = virtio_serial_init_pci(&st->hal, &bars);
 	if (rc != 0) {
 		dev_err(dip, CE_WARN, "virtio_serial_init_pci failed rc=%d", rc);
@@ -1558,9 +1584,10 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		return (DDI_FAILURE);
 	st = &evcore_states[inst];
 	mutex_enter(&evcore_attach_lock);
-	if (st->blk_mode || st->rng_mode) {
+	if (st->blk_mode || st->rng_mode || st->balloon_mode) {
 		st->blk_mode = 0;
 		st->rng_mode = 0;
+		st->balloon_mode = 0;
 		evcore_ndev--;
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);

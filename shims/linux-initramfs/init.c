@@ -583,6 +583,48 @@ int main(void) {
         }
     }
     {
+        int blfd = open("/proc/cmdline", O_RDONLY);
+        if (blfd >= 0) {
+            char cb[512]; ssize_t cn = read(blfd, cb, sizeof(cb) - 1); close(blfd);
+            if (cn > 0) {
+                cb[cn] = 0;
+                if (strstr(cb, "balloon=1")) {
+                    if (pci_open(0x1045) < 0) { console_write("SHIM: no virtio-balloon pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap bbal;
+                    for (int i = 0; i < 6; i++) bbal.bases[i] = pci_bar_base[i];
+                    struct EvBalloonTest t;
+                    ev_balloon_selftest(&HAL, &bbal, &t);
+                    if (t.init_rc != 0) {
+                        char *p = line; p = app(p, "SHIM: balloon init rc="); p = fmt_u64(p, (unsigned long long)(-t.init_rc)); p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                        goto done;
+                    }
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: balloon feats=0x"); p = fmt_hex(p, (unsigned long long)t.feats);
+                        p = app(p, " num="); p = fmt_u64(p, (unsigned long long)t.num_pages);
+                        p = app(p, " inf="); p = fmt_u64(p, (unsigned long long)(t.inf_rc < 0 ? (unsigned long long)(-t.inf_rc) | 0x80000000ULL : (unsigned long long)t.inf_rc));
+                        p = app(p, " actual_inf="); p = fmt_u64(p, (unsigned long long)t.actual_after_inf);
+                        p = app(p, " def="); p = fmt_u64(p, (unsigned long long)(t.def_rc < 0 ? (unsigned long long)(-t.def_rc) | 0x80000000ULL : (unsigned long long)t.def_rc));
+                        p = app(p, " actual_def="); p = fmt_u64(p, (unsigned long long)t.actual_after_def);
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                    }
+                    console_write(t.pass ? "SHIM: BALLOON_TEST PASS\n" : "SHIM: BALLOON_TEST FAIL\n");
+                    goto done;
+                }
+            }
+        }
+    }
+    {
         int bcfd = open("/proc/cmdline", O_RDONLY);
         if (bcfd >= 0) {
             char cb[512]; ssize_t cn = read(bcfd, cb, sizeof(cb) - 1); close(bcfd);

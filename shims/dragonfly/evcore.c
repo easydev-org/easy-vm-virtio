@@ -86,6 +86,7 @@ struct evcore_softc {
 	int stopped;
 	int blk_mode;
 	int rng_mode;
+	int balloon_mode;
 	int port;
 	thread_t td;
 	/* simple serialisation of the single poll thread vs detach */
@@ -986,12 +987,14 @@ evcore_probe(device_t dev)
 	if (pci_get_vendor(dev) != 0x1af4)
 		return (ENXIO);
 	if (pci_get_device(dev) != 0x1043 && pci_get_device(dev) != 0x1042 &&
-	    pci_get_device(dev) != 0x1044)
+	    pci_get_device(dev) != 0x1044 && pci_get_device(dev) != 0x1045)
 		return (ENXIO);
 	if (pci_get_device(dev) == 0x1042)
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-blk");
 	else if (pci_get_device(dev) == 0x1044)
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-rng");
+	else if (pci_get_device(dev) == 0x1045)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-balloon");
 	else
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-serial");
 	return (BUS_PROBE_DEFAULT);
@@ -1145,6 +1148,22 @@ evcore_attach(device_t dev)
 		sc->rng_mode = 1;
 		return (0);
 	}
+	if (pci_get_device(dev) == 0x1045) {
+		struct EvBalloonTest t;
+
+		ev_balloon_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_balloon_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "balloon feats=0x%llx num=%u inf=%d actual_inf=%u def=%d actual_def=%u\n",
+		    (unsigned long long)t.feats, t.num_pages, t.inf_rc, t.actual_after_inf,
+		    t.def_rc, t.actual_after_def);
+		device_printf(dev, t.pass ? "BALLOON_TEST PASS\n" : "BALLOON_TEST FAIL\n");
+		sc->attached = 1;
+		sc->balloon_mode = 1;
+		return (0);
+	}
 
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
 	if (rc != 0) {
@@ -1199,10 +1218,11 @@ evcore_detach(device_t dev)
 	wakeup(sc);
 	sc->attached = 0;
 	sc->port = 0;
-	if (!sc->blk_mode && !sc->rng_mode)
+	if (!sc->blk_mode && !sc->rng_mode && !sc->balloon_mode)
 		virtio_serial_shutdown();
 	sc->blk_mode = 0;
 	sc->rng_mode = 0;
+	sc->balloon_mode = 0;
 	evcore_unmap_bars(sc);
 	if (sc->dma_va != NULL) {
 		bus_dmamem_free(sc->dmat, sc->dma_va, sc->dmap);

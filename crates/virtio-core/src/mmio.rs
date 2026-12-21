@@ -125,6 +125,10 @@ impl<'a> Mmio<'a> {
         unsafe { self.hal.mmio_write8(self.base + R_CONFIG + off, v) }
     }
 
+    pub fn config_write32(&self, off: usize, v: u32) {
+        self.w32(R_CONFIG + off, v)
+    }
+
     pub fn config_generation(&self) -> u32 {
         self.r32(R_CONFIG_GENERATION)
     }

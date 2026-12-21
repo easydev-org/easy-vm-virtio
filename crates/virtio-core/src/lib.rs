@@ -36,6 +36,8 @@ pub mod serial_rpc;
 pub mod transport;
 pub mod serial;
 pub mod serial_dev;
+pub mod balloon;
+pub mod balloon_dev;
 pub mod blk;
 pub mod blk_dev;
 pub mod rng;
