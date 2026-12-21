@@ -89,6 +89,16 @@ extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os
     const uint8_t *version);
 extern int32_t virtio_rpc_poll(void);
 
+extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern uint64_t virtio_blk_capacity(void);
+extern uint32_t virtio_blk_block_size(void);
+extern uint64_t virtio_blk_features(void);
+extern int32_t virtio_blk_read(uint64_t sector, uint8_t *buf, size_t len);
+extern int32_t virtio_blk_write(uint64_t sector, const uint8_t *buf, size_t len);
+extern int32_t virtio_blk_flush(void);
+extern uint8_t virtio_blk_last_status(void);
+extern void virtio_blk_shutdown(void);
+
 /* ---- per-instance state (normally one device; use an array) ---- */
 
 #define EVCORE_MAX 4
@@ -111,6 +121,7 @@ struct evcore_state {
 	uint64_t dma_pa;
 	int attached;
 	int stopped;
+	int blk_mode;
 	int port;
 	ddi_taskq_t *tq;
 	kmutex_t lock;
@@ -703,7 +714,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	vid = pci_config_get16(st->pci_h, PCI_CONF_VENID);
 	did = pci_config_get16(st->pci_h, PCI_CONF_DEVID);
 	dev_err(dip, CE_NOTE, "vendor=%x device=%x", vid, did);
-	if (vid != 0x1af4 || did != 0x1043) {
+	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042)) {
 		pci_config_teardown(&st->pci_h);
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_FAILURE);
@@ -736,6 +747,51 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	bzero(&bars, sizeof (bars));
 	for (i = 0; i < EVCORE_BARS; i++)
 		bars.bases[i] = (size_t)st->bars[i].va;
+
+	if (did == 0x1042) {
+		uint64_t cap, feats;
+		uint32_t bs;
+		uint8_t buf[512], cmp[512];
+		int32_t rn, wn, fl, rn2;
+		static const char msg[] = "BLK-WRITE-TEST-ILLUMOS";
+
+		rc = virtio_blk_init_pci(&st->hal, &bars);
+		if (rc != 0) {
+			dev_err(dip, CE_WARN, "virtio_blk_init_pci failed rc=%d", rc);
+			goto fail;
+		}
+		cap = virtio_blk_capacity();
+		bs = virtio_blk_block_size();
+		feats = virtio_blk_features();
+		dev_err(dip, CE_NOTE, "blk cap=%llu blksize=%u feats=0x%llx",
+		    (unsigned long long)cap, bs, (unsigned long long)feats);
+		bzero(buf, sizeof(buf));
+		rn = virtio_blk_read(0, buf, 512);
+		bzero(buf, sizeof(buf));
+		bcopy(msg, buf, sizeof(msg));
+		wn = virtio_blk_write(8, buf, 512);
+		fl = virtio_blk_flush();
+		bzero(cmp, sizeof(cmp));
+		rn2 = virtio_blk_read(8, cmp, 512);
+		dev_err(dip, CE_NOTE, "blk read0=%d write=%d flush=%d readback=%d data=%.24s",
+		    rn, wn, fl, rn2, cmp);
+		if (rn == 512 && wn == 512 && fl == 0 && rn2 == 512 &&
+		    bcmp(cmp, msg, sizeof(msg)) == 0)
+			dev_err(dip, CE_NOTE, "BLK_TEST PASS");
+		else
+			dev_err(dip, CE_NOTE, "BLK_TEST FAIL");
+		virtio_blk_shutdown();
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->blk_mode = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
 
 	rc = virtio_serial_init_pci(&st->hal, &bars);
 	if (rc != 0) {
@@ -803,6 +859,12 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		return (DDI_FAILURE);
 	st = &evcore_states[inst];
 	mutex_enter(&evcore_attach_lock);
+	if (st->blk_mode) {
+		st->blk_mode = 0;
+		evcore_ndev--;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
 	if (st->tq != NULL) {
 		mutex_enter(&st->lock);
 		st->attached = 0;
@@ -855,7 +917,7 @@ static struct dev_ops evcore_ops_dev = {
 
 static struct modldrv evcore_modldrv = {
 	.drv_modops = &mod_driverops,
-	.drv_linkinfo = "easy-vm-virtio Rust core virtio-serial",
+	.drv_linkinfo = "easy-vm-virtio Rust core virtio-serial/blk",
 	.drv_dev_ops = &evcore_ops_dev
 };
 
