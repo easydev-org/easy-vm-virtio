@@ -17,6 +17,19 @@
 通过 `virtio_rpc_init()` 挂上 EVRP 文件操作，并跑内核轮询循环；host 端直接用 EVRP 帧访问
 guest 文件系统，无需任何用户态 agent。
 
+## 设备驱动
+
+core 目前实现两个 virtio 设备驱动，均通过 C ABI 暴露给各 OS shim：
+
+| 设备 | 文件 | C ABI | 说明 |
+|---|---|---|---|
+| virtio-serial/console (id 3) | `serial.rs` / `serial_dev.rs` / `serial_rpc.rs` | `virtio_serial_init[_pci]` / `poll` / `read` / `write` / `port` / `shutdown`，`virtio_rpc_init` / `virtio_rpc_poll` | 多 port、EVRP 文件 RPC；已接入全部 7 OS shim |
+| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown` | 3 描述符链 `[req][data][status]`，同步轮询完成；已接入 Linux 与 FreeBSD shim 并 QEMU 验证 |
+
+virtio-blk 测试：
+- Linux：`shims/linux-initramfs/blk_test.py`（QEMU q35 + `virtio-blk-pci-non-transitional`，guest 自测容量/读/写/flush/回读）→ `LINUX_BLK_TEST PASS`
+- FreeBSD：`shims/freebsd/blk_test.py`（FileOS FreeBSD 盘 + 额外 virtio-blk 盘，`kldload evcore.ko` 后 dmesg 出现 `BLK_TEST PASS`）→ `FREEBSD_BLK_TEST PASS`
+
 ## 构建
 
 ### Rust core（各平台共用）
