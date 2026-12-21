@@ -17,6 +17,19 @@
 通过 `virtio_rpc_init()` 挂上 EVRP 文件操作，并跑内核轮询循环；host 端直接用 EVRP 帧访问
 guest 文件系统，无需任何用户态 agent。
 
+### 共享 C 头文件 `shims/common/evcore_abi.h`
+
+各 OS shim 只保留本平台的薄适配（PCI/BAR/DMA、VFS 回调、线程、日志）；以下内容统一定义在
+`shims/common/evcore_abi.h`，不再在每个 shim 里复制：
+
+- Rust core 的 C ABI 结构体与 `extern` 声明（`HalTable`、`FileOpsTable`、`EvrpStr`、`virtio_*`）；
+- x86 直映的默认 MMIO 访问器（`ev_mmio_read8/16/32`、`ev_mmio_write8/16/32`）；
+- 连续 DMA 区的 bump 分配器 `EvDmaBump` / `ev_dma_bump_alloc()`（illumos/Solaris/NetBSD/OpenBSD/DragonFly 共用）；
+- `ev_path()` 路径拷贝；
+- `ev_blk_selftest()` 统一 virtio-blk 自测（cap/blksize/read0/write/flush/readback）。
+
+各 shim 的 Makefile/构建脚本需要加 `-I../common`（Linux initramfs 已加 `-I../common`）。
+
 ## 设备驱动
 
 core 目前实现两个 virtio 设备驱动，均通过 C ABI 暴露给各 OS shim：
