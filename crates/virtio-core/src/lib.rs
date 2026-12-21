@@ -9,6 +9,7 @@
 //! - [`device`] — generic device state machine / feature negotiation.
 //! - [`vsock`] — virtio-vsock wire protocol.
 //! - [`serial`] — virtio-serial/console wire protocol.
+//! - [`blk`] — virtio-blk wire protocol and [`blk_dev`] device driver.
 //! - [`rpc`] — a private (non-virtio-spec) host↔guest command protocol that can replace a
 //!   userspace agent daemon.
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -35,6 +36,8 @@ pub mod serial_rpc;
 pub mod transport;
 pub mod serial;
 pub mod serial_dev;
+pub mod blk;
+pub mod blk_dev;
 pub mod vsock;
 
 /// Virtio device type IDs (virtio spec).

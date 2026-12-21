@@ -67,6 +67,16 @@ extern int32_t virtio_serial_write(const uint8_t *buf, size_t len);
 extern int32_t virtio_serial_port(void);
 extern void virtio_serial_shutdown(void);
 
+extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern uint64_t virtio_blk_capacity(void);
+extern uint32_t virtio_blk_block_size(void);
+extern uint64_t virtio_blk_features(void);
+extern int32_t virtio_blk_read(uint64_t sector, uint8_t *buf, size_t len);
+extern int32_t virtio_blk_write(uint64_t sector, const uint8_t *buf, size_t len);
+extern int32_t virtio_blk_flush(void);
+extern uint8_t virtio_blk_last_status(void);
+extern void virtio_blk_shutdown(void);
+
 /* ---- private RPC server C ABI (from virtio-core) ---- */
 struct FileOpsTable {
     void *ctx;
@@ -151,7 +161,9 @@ static int pci_cfg_fd = -1;
 static size_t pci_bar_base[6];
 static int pci_mode = 0;
 
-static int find_virtio_pci(void) {
+static char *app(char *p, const char *s);
+static void console_write(const char *s);
+static int find_virtio_pci(uint16_t want_did) {
     DIR *d = opendir("/sys/bus/pci/devices");
     if (!d) return -1;
     struct dirent *e;
@@ -173,6 +185,31 @@ static int find_virtio_pci(void) {
         ssize_t r = read(f, b, sizeof(b) - 1);
         close(f);
         if (r > 0 && strstr(b, "0x1af4")) {
+            if (want_did != 0) {
+                int n2 = 0;
+                char dp[320];
+                const char *pre2 = "/sys/bus/pci/devices/";
+                for (const char *q = pre2; *q; q++) dp[n2++] = *q;
+                for (const char *q = e->d_name; *q && n2 < 240; q++) dp[n2++] = *q;
+                const char *suf2 = "/device";
+                for (const char *q = suf2; *q; q++) dp[n2++] = *q;
+                dp[n2] = 0;
+                int f2 = open(dp, O_RDONLY);
+                if (f2 < 0) continue;
+                char db[32] = {0};
+                ssize_t r2 = read(f2, db, sizeof(db) - 1);
+                close(f2);
+                char want[16];
+                int wn = 0;
+                want[wn++] = '0'; want[wn++] = 'x';
+                const char *hx = "0123456789abcdef";
+                want[wn++] = hx[(want_did >> 12) & 0xf];
+                want[wn++] = hx[(want_did >> 8) & 0xf];
+                want[wn++] = hx[(want_did >> 4) & 0xf];
+                want[wn++] = hx[want_did & 0xf];
+                want[wn] = 0;
+                if (r2 <= 0 || !strstr(db, want)) continue;
+            }
             n = 0;
             for (const char *q = pre; *q; q++) p[n++] = *q;
             for (const char *q = e->d_name; *q && n < 240; q++) p[n++] = *q;
@@ -188,8 +225,8 @@ static int find_virtio_pci(void) {
 }
 
 static uint32_t h_pci_read_config(void *c, uint16_t o, uint8_t l);
-static int pci_open(void) {
-    if (find_virtio_pci() < 0) return -1;
+static int pci_open(uint16_t want_did) {
+    if (find_virtio_pci(want_did) < 0) return -1;
     char p[320];
     int n = 0;
     for (const char *q = pci_dir; *q; q++) p[n++] = *q;
@@ -216,8 +253,6 @@ static int pci_open(void) {
     }
     return 0;
 }
-static void console_write(const char *s);
-
 /* Map the page containing `addr` and return the virtual pointer; MMIO accesses are within one
  * 4 KiB page per BAR/slot in this test. */
 static uint8_t *map_page(size_t addr) {
@@ -291,10 +326,15 @@ static uint64_t h_now_us(void *c) { (void)c; struct timespec ts; clock_gettime(C
 static void h_delay_us(void *c, uint32_t us) { (void)c; struct timespec ts = { us / 1000000, (long)(us % 1000000) * 1000 }; nanosleep(&ts, NULL); }
 static size_t h_page_size(void *c) { (void)c; return 4096; }
 static void h_log(void *c, uint8_t level, const uint8_t *msg, size_t len) {
-    (void)c;
-    (void)level;
-    (void)msg;
-    (void)len;
+    (void)c; (void)level;
+    char b[256];
+    size_t n = 0;
+    b[n++] = 'L'; b[n++] = (char)('0' + (level % 10)); b[n++] = ':'; b[n++] = ' ';
+    size_t m = len < sizeof(b) - n - 2 ? len : sizeof(b) - n - 2;
+    memcpy(b + n, msg, m); n += m;
+    b[n++] = '\n';
+    b[n] = 0;
+    console_write(b);
 }
 
 static struct HalTable HAL;
@@ -336,6 +376,7 @@ static char *fmt_hex(char *p, unsigned long long v) {
     return p;
 }
 static char *app(char *p, const char *s) { while (*s) *p++ = *s++; return p; }
+
 
 static char rx_buf[8192];
 static size_t rx_len = 0;
@@ -385,10 +426,75 @@ int main(void) {
             if (cn > 0) { cb[cn] = 0; if (strstr(cb, "pci=1")) pci_mode = 1; }
         }
     }
+    char line[128];
+    {
+        int bcfd = open("/proc/cmdline", O_RDONLY);
+        if (bcfd >= 0) {
+            char cb[512]; ssize_t cn = read(bcfd, cb, sizeof(cb) - 1); close(bcfd);
+            if (cn > 0) {
+                cb[cn] = 0;
+                if (strstr(cb, "blk=1")) {
+                    if (pci_open(0x1042) < 0) { console_write("SHIM: no virtio-blk pci device\n"); goto done; }
+                    struct BarMap bblk;
+                    for (int i = 0; i < 6; i++) bblk.bases[i] = pci_bar_base[i];
+                    int brc = virtio_blk_init_pci(&HAL, &bblk);
+                    if (brc != 0) {
+                        char *p = line; p = app(p, "SHIM: blk init rc="); p = fmt_u64(p, (unsigned long long)(-brc)); p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                        goto done;
+                    }
+                    uint64_t cap = virtio_blk_capacity();
+                    uint32_t bs = virtio_blk_block_size();
+                    uint64_t feats = virtio_blk_features();
+                    char *p = line;
+                    p = app(p, "SHIM: blk cap="); p = fmt_u64(p, (unsigned long long)cap);
+                    p = app(p, " blksize="); p = fmt_u64(p, (unsigned long long)bs);
+                    p = app(p, " feats=0x"); p = fmt_hex(p, (unsigned long long)feats);
+                    p = app(p, "\n"); *p = 0;
+                    console_write(line);
+                    static uint8_t sbuf[4096];
+                    memset(sbuf, 0, sizeof(sbuf));
+                    int32_t rn = virtio_blk_read(0, sbuf, 512);
+                    {
+                        char *q = line;
+                        q = app(q, "SHIM: blk read0 rc="); q = fmt_u64(q, (unsigned long long)(rn < 0 ? (unsigned long long)(-rn) | 0x80000000ULL : (unsigned long long)rn));
+                        q = app(q, " sig="); 
+                        for (int i = 0; i < 8 && sbuf[i] >= 32 && sbuf[i] < 127; i++) *q++ = (char)sbuf[i];
+                        q = app(q, "\n"); *q = 0;
+                        console_write(line);
+                    }
+                    memset(sbuf, 0x5a, 512);
+                    const char *msg = "BLK-WRITE-TEST-0123456789";
+                    memcpy(sbuf, msg, strlen(msg));
+                    int32_t wn = virtio_blk_write(8, sbuf, 512);
+                    int32_t fl = virtio_blk_flush();
+                    memset(sbuf, 0, sizeof(sbuf));
+                    int32_t rn2 = virtio_blk_read(8, sbuf, 512);
+                    {
+                        char *q = line;
+                        q = app(q, "SHIM: blk write rc="); q = fmt_u64(q, (unsigned long long)(wn < 0 ? (unsigned long long)(-wn) | 0x80000000ULL : (unsigned long long)wn));
+                        q = app(q, " flush="); q = fmt_u64(q, (unsigned long long)(fl < 0 ? (unsigned long long)(-fl) | 0x80000000ULL : (unsigned long long)fl));
+                        q = app(q, " readback rc="); q = fmt_u64(q, (unsigned long long)(rn2 < 0 ? (unsigned long long)(-rn2) | 0x80000000ULL : (unsigned long long)rn2));
+                        q = app(q, " data=");
+                        for (int i = 0; i < 24; i++) *q++ = (char)sbuf[i];
+                        q = app(q, "\n"); *q = 0;
+                        console_write(line);
+                    }
+                    if (rn2 == 512 && memcmp(sbuf, msg, strlen(msg)) == 0 && wn == 512 && fl == 0) {
+                        console_write("SHIM: BLK_TEST PASS\n");
+                    } else {
+                        console_write("SHIM: BLK_TEST FAIL\n");
+                    }
+                    virtio_blk_shutdown();
+                    goto done;
+                }
+            }
+        }
+    }
     size_t base = 0;
     int rc = -1;
     if (pci_mode) {
-        if (pci_open() < 0) { console_write("SHIM: no virtio pci device\n"); goto done; }
+        if (pci_open(0x1043) < 0) { console_write("SHIM: no virtio pci device\n"); goto done; }
         struct BarMap bars;
         for (int i = 0; i < 6; i++) bars.bases[i] = pci_bar_base[i];
         rc = virtio_serial_init_pci(&HAL, &bars);
@@ -404,7 +510,6 @@ int main(void) {
     }
     base = find_mmio(3); /* virtio-console/serial */
     if (!base) { console_write("SHIM: no virtio-serial mmio slot\n"); goto done; }
-    char line[128];
     {
         char *p = line;
         p = app(p, "SHIM: virtio-serial at 0x");

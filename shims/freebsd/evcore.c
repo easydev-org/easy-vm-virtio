@@ -93,6 +93,16 @@ extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os
     const uint8_t *version);
 extern int32_t virtio_rpc_poll(void);
 
+extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern uint64_t virtio_blk_capacity(void);
+extern uint32_t virtio_blk_block_size(void);
+extern uint64_t virtio_blk_features(void);
+extern int32_t virtio_blk_read(uint64_t sector, uint8_t *buf, size_t len);
+extern int32_t virtio_blk_write(uint64_t sector, const uint8_t *buf, size_t len);
+extern int32_t virtio_blk_flush(void);
+extern uint8_t virtio_blk_last_status(void);
+extern void virtio_blk_shutdown(void);
+
 /* ---- device softc ---- */
 
 #define EVCORE_BARS 6
@@ -104,6 +114,7 @@ struct evcore_softc {
 	struct HalTable hal;
 	int attached;
 	int port;
+	int blk_mode;
 	struct proc *kproc;
 };
 
@@ -471,9 +482,13 @@ evcore_probe(device_t dev)
 	did = pci_get_device(dev);
 	if (vid != 0x1af4)
 		return (ENXIO);
-	/* Modern non-transitional virtio-console/serial: 0x1040 + 3 = 0x1043. */
-	if (did != 0x1043)
+	/* Modern non-transitional virtio-blk: 0x1040 + 2 = 0x1042; virtio-serial: 0x1043. */
+	if (did != 0x1043 && did != 0x1042)
 		return (ENXIO);
+	if (did == 0x1042) {
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-blk");
+		return (BUS_PROBE_SPECIFIC);
+	}
 	device_set_desc(dev, "easy-vm-virtio Rust core virtio-serial");
 	/*
 	 * Beat the in-tree virtio_pci_modern driver (BUS_PROBE_DEFAULT): this module owns the
@@ -594,6 +609,48 @@ evcore_attach(device_t dev)
 	for (i = 0; i < EVCORE_BARS; i++)
 		bars.bases[i] = (size_t)sc->bar_va[i];
 
+	if (pci_get_device(dev) == 0x1042) {
+		uint64_t cap, feats;
+		uint32_t bs;
+		uint8_t buf[512];
+		int32_t rn, wn, fl;
+		static const char msg[] = "BLK-WRITE-TEST-FREEBSD";
+		uint8_t cmp[512];
+
+		rc = virtio_blk_init_pci(&sc->hal, &bars);
+		if (rc != 0) {
+			device_printf(dev, "virtio_blk_init_pci failed rc=%d\n", rc);
+			evcore_unmap_bars(sc);
+			return (ENXIO);
+		}
+		cap = virtio_blk_capacity();
+		bs = virtio_blk_block_size();
+		feats = virtio_blk_features();
+		device_printf(dev, "blk cap=%ju blksize=%u feats=0x%jx\n",
+		    (uintmax_t)cap, bs, (uintmax_t)feats);
+		memset(buf, 0, sizeof(buf));
+		rn = virtio_blk_read(0, buf, 512);
+		memset(buf, 0x5a, sizeof(buf));
+		memcpy(buf, msg, sizeof(msg));
+		wn = virtio_blk_write(8, buf, 512);
+		fl = virtio_blk_flush();
+		memset(cmp, 0, sizeof(cmp));
+		{
+			int32_t rn2 = virtio_blk_read(8, cmp, 512);
+			device_printf(dev, "blk read0=%d write=%d flush=%d readback=%d data=%.24s\n",
+			    rn, wn, fl, rn2, cmp);
+			if (rn == 512 && wn == 512 && fl == 0 && rn2 == 512 &&
+			    memcmp(cmp, msg, sizeof(msg)) == 0)
+				device_printf(dev, "BLK_TEST PASS\n");
+			else
+				device_printf(dev, "BLK_TEST FAIL\n");
+		}
+		virtio_blk_shutdown();
+		evcore_unmap_bars(sc);
+		sc->blk_mode = 1;
+		return (0);
+	}
+
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
 	if (rc != 0) {
 		device_printf(dev, "virtio_serial_init_pci failed rc=%d\n", rc);
@@ -640,6 +697,11 @@ evcore_detach(device_t dev)
 	struct evcore_softc *sc = device_get_softc(dev);
 
 	sc->attached = 0;
+	if (sc->blk_mode) {
+		evcore_sc = NULL;
+		evcore_unmap_bars(sc);
+		return (0);
+	}
 	if (sc->port > 0)
 		virtio_serial_shutdown();
 	evcore_sc = NULL;
@@ -680,6 +742,13 @@ evcore_modevent(module_t mod, int what, void *arg)
 			error = device_detach(dev);
 			if (error != 0)
 				printf("evcore: cannot detach in-tree virtio_pci: %d\n",
+				    error);
+		}
+		dev = pci_find_device(0x1af4, 0x1042);
+		if (dev != NULL && device_is_attached(dev)) {
+			error = device_detach(dev);
+			if (error != 0)
+				printf("evcore: cannot detach in-tree virtio_pci(blk): %d\n",
 				    error);
 		}
 		return (0);
