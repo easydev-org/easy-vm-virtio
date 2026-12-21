@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Build the Rust virtio core into one relocatable object for the illumos driver shim.
+#
+# illumos krtld accepts a limited relocation set (no unresolved GOT/PLT), so the core is built
+# with `-C relocation-model=static -C code-model=kernel` for a bare-metal x86_64 target and
+# linked with `ld.lld -r` together with the core/compiler_builtins rlibs from nightly build-std.
+#
+# Output: shims/illumos/virtio_core_kmod.o
+set -euo pipefail
+cd "$(dirname "$0")"
+ROOT="$(cd ../.. && pwd)"
+TARGET_SPEC="${TARGET_SPEC:-$PWD/target-spec.json}"
+LLD="${LLD:-ld.lld}"
+OUT="$PWD/virtio_core_kmod.o"
+TARGET_TRIPLE="x86_64-fbsd-kmod"
+
+( cd "$ROOT" && cargo +nightly build --release --no-default-features --features freestanding \
+    --target "$TARGET_SPEC" -Z build-std=core,compiler_builtins -Z json-target-spec )
+LIB="$ROOT/target/$TARGET_TRIPLE/release/libvirtio_core.a"
+
+SYMS=(
+    virtio_serial_init virtio_serial_init_pci virtio_serial_poll virtio_serial_poll_control
+    virtio_serial_avail virtio_serial_read virtio_serial_write virtio_serial_port
+    virtio_serial_shutdown virtio_rpc_init virtio_rpc_poll
+)
+ARGS=()
+for s in "${SYMS[@]}"; do ARGS+=(-u "$s"); done
+
+"$LLD" -m elf_x86_64_fbsd --build-id=sha1 -r -o "$OUT" --gc-sections \
+    "${ARGS[@]}" --start-group "$LIB" --end-group
+echo "built $OUT"
