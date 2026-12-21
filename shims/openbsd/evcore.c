@@ -89,6 +89,16 @@ extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os
     const uint8_t *version);
 extern int32_t virtio_rpc_poll(void);
 
+extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern uint64_t virtio_blk_capacity(void);
+extern uint32_t virtio_blk_block_size(void);
+extern uint64_t virtio_blk_features(void);
+extern int32_t virtio_blk_read(uint64_t sector, uint8_t *buf, size_t len);
+extern int32_t virtio_blk_write(uint64_t sector, const uint8_t *buf, size_t len);
+extern int32_t virtio_blk_flush(void);
+extern uint8_t virtio_blk_last_status(void);
+extern void virtio_blk_shutdown(void);
+
 /* ---- device softc ---- */
 
 #define EVCORE_BARS 6
@@ -641,9 +651,10 @@ evcore_match(struct device *parent, void *match, void *aux)
 
 	if (PCI_VENDOR(pa->pa_id) != PCI_VENDOR_QUMRANET)
 		return (0);
-	if (PCI_PRODUCT(pa->pa_id) != 0x1043)
+	if (PCI_PRODUCT(pa->pa_id) != 0x1043 &&
+	    PCI_PRODUCT(pa->pa_id) != 0x1042)
 		return (0);
-	/* Beat the generic virtio_pci driver (returns 1) for our 1af4:1043 function. */
+	/* Beat the generic virtio_pci / vioblk drivers (return 1) for our functions. */
 	return (2);
 }
 
@@ -687,6 +698,49 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 	memset(&bars, 0, sizeof(bars));
 	for (i = 0; i < EVCORE_BARS; i++)
 		bars.bases[i] = (size_t)sc->bar_va[i];
+
+	if (PCI_PRODUCT(pa->pa_id) == 0x1042) {
+		uint64_t cap, feats;
+		uint32_t bs;
+		uint8_t buf[512], cmp[512];
+		int32_t rn, wn, fl, rn2;
+		size_t mi;
+		int match = 1;
+		static const char msg[] = "BLK-WRITE-TEST-OPENBSD";
+
+		rc = virtio_blk_init_pci(&sc->hal, &bars);
+		if (rc != 0) {
+			printf("evcore: virtio_blk_init_pci failed rc=%d\n", rc);
+			goto fail;
+		}
+		cap = virtio_blk_capacity();
+		bs = virtio_blk_block_size();
+		feats = virtio_blk_features();
+		printf("evcore: blk cap=%llu blksize=%u feats=0x%llx\n",
+		    (unsigned long long)cap, bs, (unsigned long long)feats);
+		memset(buf, 0, sizeof(buf));
+		rn = virtio_blk_read(0, buf, 512);
+		memset(buf, 0, sizeof(buf));
+		memcpy(buf, msg, sizeof(msg));
+		wn = virtio_blk_write(8, buf, 512);
+		fl = virtio_blk_flush();
+		memset(cmp, 0, sizeof(cmp));
+		rn2 = virtio_blk_read(8, cmp, 512);
+		printf("evcore: blk read0=%d write=%d flush=%d readback=%d data=%.24s\n",
+		    rn, wn, fl, rn2, cmp);
+		for (mi = 0; mi < sizeof(msg); mi++) {
+			if (cmp[mi] != (uint8_t)msg[mi]) {
+				match = 0;
+				break;
+			}
+		}
+		if (rn == 512 && wn == 512 && fl == 0 && rn2 == 512 && match)
+			printf("evcore: BLK_TEST PASS\n");
+		else
+			printf("evcore: BLK_TEST FAIL\n");
+		virtio_blk_shutdown();
+		return;
+	}
 
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
 	if (rc != 0) {
