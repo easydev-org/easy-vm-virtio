@@ -39,6 +39,23 @@
 #include <sys/param.h>
 #include <sys/reboot.h>
 #include <sys/uadmin.h>
+#include <sys/proc.h>
+#include <sys/klwp.h>
+#include <sys/user.h>
+#include <sys/signal.h>
+#include <sys/siginfo.h>
+#include <sys/wait.h>
+#include <sys/procset.h>
+#include <sys/exec.h>
+#include <sys/fcntl.h>
+#include <sys/vmparam.h>
+#include <vm/hat.h>
+#include <vm/as.h>
+#include <sys/model.h>
+#include <sys/class.h>
+#include <sys/vfs_opreg.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 
 #include "evcore_abi.h"
 
@@ -390,6 +407,687 @@ ops_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out, size_t c
 }
 
 
+
+/* ---- delete_file (VFS remove/rmdir, recursive optional) ---- */
+
+static int32_t
+ev_delete_rec(const char *p, int recursive)
+{
+	char *list;
+	char sub[1024];
+	size_t plen;
+	int error, i;
+	uint32_t count, pos;
+
+	if (!recursive) {
+		error = vn_remove((char *)p, UIO_SYSSPACE, RMFILE);
+		if (error != 0)
+			error = vn_remove((char *)p, UIO_SYSSPACE, RMDIRECTORY);
+		return (error == 0 ? 0 : -error);
+	}
+	list = kmem_alloc(4096, KM_SLEEP);
+	error = ops_list_dir(NULL, (const uint8_t *)p, strlen(p),
+	    (uint8_t *)list, 4096);
+	if (error > 0) {
+		memcpy(&count, list, 4);
+		pos = 4;
+		plen = strlen(p);
+		for (i = 0; i < (int)count; i++) {
+			uint32_t nl;
+			if (pos + 4 > (uint32_t)error)
+				break;
+			memcpy(&nl, list + pos, 4);
+			pos += 4;
+			if (pos + nl > (uint32_t)error ||
+			    plen + 1 + nl + 1 > sizeof (sub))
+				break;
+			memcpy(sub, p, plen);
+			sub[plen] = '/';
+			memcpy(sub + plen + 1, list + pos, nl);
+			sub[plen + 1 + nl] = 0;
+			pos += nl;
+			(void) ev_delete_rec(sub, 1);
+		}
+	}
+	kmem_free(list, 4096);
+	error = vn_remove((char *)p, UIO_SYSSPACE, RMDIRECTORY);
+	return (error == 0 ? 0 : -error);
+}
+
+static int32_t
+ops_delete_file(void *ctx, const uint8_t *path, size_t plen, uint8_t recursive)
+{
+	char p[512];
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof (p)) != 0)
+		return (-EINVAL);
+	return (ev_delete_rec(p, recursive != 0));
+}
+
+/* ---- process execution primitives (the job table lives in the Rust core) ----
+ *
+ * The RPC server runs in a real kernel process created with newproc() so that it has an LWP
+ * (lwp_errno, waitid) and a file-descriptor table.  Exec is done with the kernel's native
+ * spawn machinery (cfork with a kspawn_param_t): the child inherits our fd table subset,
+ * applies file actions (stdout/stderr <- in-kernel capture sinks, cwd) and calls
+ * exec_common() with UIO_SYSSPACE before entering userland via lwp_rtt_initial().
+ */
+
+#define EVPROC_MAX 16
+#define EVSINK_CAP 65536
+
+/* Kernel spawn structures (layouts verified against the r151060 genunix CTF). */
+struct ev_spawn_param {
+	uint32_t sp_size;
+	uint32_t sp_datalen;
+	uint32_t sp_attr_off;
+	uint32_t sp_attr_len;
+	uint32_t sp_fattr_off;
+	uint32_t sp_fattr_cnt;
+	uint32_t sp_shell_off;
+	uint32_t sp_shell_len;
+	uint32_t sp_path_off;
+	uint32_t sp_path_len;
+	uint32_t sp_sched_off;
+	uint32_t sp_sched_len;
+	uint8_t sp_data[];
+};
+
+struct ev_spawn_args {
+	uint32_t sa_size;
+	uint32_t sa_datalen;
+	uint32_t sa_arg_off;
+	uint32_t sa_arg_cnt;
+	uint32_t sa_env_off;
+	uint32_t sa_env_cnt;
+	uint8_t sa_data[];
+};
+
+struct ev_kfile_attr {
+	uint32_t kfa_len;
+	uint32_t kfa_type;
+	uint32_t kfa_pathsize;
+	uint32_t kfa_oflag;
+	uint32_t kfa_mode;
+	int32_t kfa_filedes;
+	int32_t kfa_newfiledes;
+	char kfa_path[];
+};
+
+#define EV_FA_OPEN 0
+#define EV_FA_CLOSE 1
+#define EV_FA_DUP2 2
+#define EV_FA_CHDIR 4
+
+struct ev_kspawn {
+	uint8_t ksp_complete;
+	int32_t ksp_error;
+	kmutex_t ksp_lock;
+	kcondvar_t ksp_cv;
+	char ksp_path[MAXPATHLEN];
+	uint8_t ksp_audit;
+	uint8_t pad1[5];
+	vattr_t ksp_vattr;
+	uint8_t ksp_have_vattr;
+	uint8_t pad2[7];
+	char *ksp_argv;
+	uint32_t ksp_argc;
+	uint32_t pad3;
+	size_t ksp_argvsz;
+	void *ksp_param;
+	void *ksp_args;
+	uint32_t ksp_parent_model;
+	int32_t ksp_closefrom;
+	int32_t *ksp_reffds;
+	uint32_t ksp_nreffds;
+	uint32_t pad4;
+};
+
+extern int64_t cfork(int, int, struct ev_kspawn *, int);
+extern int waitid(idtype_t, id_t, k_siginfo_t *, int);
+extern int fdup2(int, int);
+
+_Static_assert(offsetof(struct ev_spawn_param, sp_data) == 48, "spawn_param layout");
+_Static_assert(offsetof(struct ev_spawn_args, sa_data) == 24, "spawn_args layout");
+_Static_assert(sizeof (struct ev_kfile_attr) == 28, "kfile_attr layout");
+_Static_assert(offsetof(struct ev_kspawn, ksp_lock) == 8, "kspawn lock");
+_Static_assert(offsetof(struct ev_kspawn, ksp_cv) == 16, "kspawn cv");
+_Static_assert(offsetof(struct ev_kspawn, ksp_path) == 18, "kspawn path");
+_Static_assert(offsetof(struct ev_kspawn, ksp_vattr) == 1048, "kspawn vattr");
+_Static_assert(offsetof(struct ev_kspawn, ksp_param) == 1216, "kspawn param");
+_Static_assert(offsetof(struct ev_kspawn, ksp_args) == 1224, "kspawn args");
+_Static_assert(offsetof(struct ev_kspawn, ksp_parent_model) == 1232, "kspawn model");
+_Static_assert(offsetof(struct ev_kspawn, ksp_closefrom) == 1236, "kspawn closefrom");
+_Static_assert(offsetof(struct ev_kspawn, ksp_nreffds) == 1248, "kspawn nreffds");
+_Static_assert(sizeof (struct ev_kspawn) == 1256, "kspawn size");
+
+struct evsink {
+	kmutex_t lock;
+	char *buf;
+	size_t len;
+	int eof;
+};
+
+static vnodeops_t *evsink_ops;
+
+static int
+evsink_vop_write(vnode_t *vp, uio_t *uio, int ioflag, cred_t *cr,
+    caller_context_t *ct)
+{
+	struct evsink *sk = vp->v_data;
+	char tmp[512];
+
+	(void)ioflag;
+	(void)cr;
+	(void)ct;
+	while (uio->uio_resid > 0) {
+		size_t n = (size_t)uio->uio_resid;
+
+		if (n > sizeof (tmp))
+			n = sizeof (tmp);
+		if (uiomove(tmp, n, UIO_WRITE, uio) != 0)
+			return (EFAULT);
+		mutex_enter(&sk->lock);
+		if (sk->len < EVSINK_CAP) {
+			size_t room = EVSINK_CAP - sk->len;
+
+			if (n > room)
+				n = room;
+			memcpy(sk->buf + sk->len, tmp, n);
+			sk->len += n;
+		}
+		mutex_exit(&sk->lock);
+	}
+	return (0);
+}
+
+static int
+evsink_vop_close(vnode_t *vp, int flag, int count, offset_t offset, cred_t *cr,
+    caller_context_t *ct)
+{
+	(void)vp;
+	(void)flag;
+	(void)count;
+	(void)offset;
+	(void)cr;
+	(void)ct;
+	return (0);
+}
+
+static void
+evsink_vop_inactive(vnode_t *vp, cred_t *cr, caller_context_t *ct)
+{
+	(void)cr;
+	(void)ct;
+	mutex_enter(&vp->v_lock);
+	VN_RELE_LOCKED(vp);
+	if (vp->v_count != 0) {
+		mutex_exit(&vp->v_lock);
+		return;
+	}
+	mutex_exit(&vp->v_lock);
+	vn_invalid(vp);
+	vn_free(vp);
+}
+
+static int
+evsink_vop_getattr(vnode_t *vp, vattr_t *vap, int flags, cred_t *cr,
+    caller_context_t *ct)
+{
+	(void)vp;
+	(void)flags;
+	(void)cr;
+	(void)ct;
+	bzero(vap, sizeof (*vap));
+	vap->va_mask = AT_ALL;
+	vap->va_type = VFIFO;
+	vap->va_mode = S_IFIFO | 0666;
+	vap->va_nlink = 1;
+	vap->va_size = 0;
+	vap->va_uid = 0;
+	vap->va_gid = 0;
+	return (0);
+}
+
+static const fs_operation_def_t evsink_vnodeops_templ[] = {
+	VOPNAME_WRITE,		{ .vop_write = evsink_vop_write },
+	VOPNAME_CLOSE,		{ .vop_close = evsink_vop_close },
+	VOPNAME_GETATTR,	{ .vop_getattr = evsink_vop_getattr },
+	VOPNAME_INACTIVE,	{ .vop_inactive = evsink_vop_inactive },
+	NULL,			NULL
+};
+
+static struct evsink *
+evsink_alloc(void)
+{
+	struct evsink *sk;
+
+	sk = kmem_zalloc(sizeof (*sk), KM_SLEEP);
+	sk->buf = kmem_alloc(EVSINK_CAP, KM_SLEEP);
+	mutex_init(&sk->lock, NULL, MUTEX_DEFAULT, NULL);
+	return (sk);
+}
+
+static void
+evsink_free(struct evsink *sk)
+{
+	if (sk == NULL)
+		return;
+	mutex_destroy(&sk->lock);
+	kmem_free(sk->buf, EVSINK_CAP);
+	kmem_free(sk, sizeof (*sk));
+}
+
+static size_t
+evsink_drain(struct evsink *sk, uint8_t *out, size_t cap, int *eof)
+{
+	size_t n;
+
+	if (sk == NULL) {
+		*eof = 1;
+		return (0);
+	}
+	mutex_enter(&sk->lock);
+	n = sk->len;
+	if (n > cap)
+		n = cap;
+	if (n > 0) {
+		memcpy(out, sk->buf, n);
+		if (n < sk->len)
+			memmove(sk->buf, sk->buf + n, sk->len - n);
+		sk->len -= n;
+	}
+	*eof = sk->eof && sk->len == 0;
+	mutex_exit(&sk->lock);
+	return (n);
+}
+
+static int
+evsink_install(struct evsink *sk, int *fdp)
+{
+	vnode_t *vp;
+	file_t *fp;
+	int fd, error;
+
+	if (evsink_ops == NULL) {
+		error = vn_make_ops("evsink", evsink_vnodeops_templ,
+		    &evsink_ops);
+		if (error != 0)
+			return (error);
+	}
+	vp = vn_alloc(KM_SLEEP);
+	if (vp == NULL)
+		return (ENOMEM);
+	vn_setops(vp, evsink_ops);
+	vp->v_type = VFIFO;
+	vp->v_vfsp = rootdir->v_vfsp;
+	vp->v_data = sk;
+	error = falloc(vp, FWRITE, &fp, &fd);
+	if (error != 0) {
+		VN_RELE(vp);
+		return (error);
+	}
+	mutex_exit(&fp->f_tlock);
+	setf(fd, fp);
+	*fdp = fd;
+	return (0);
+}
+
+static void
+ev_fd_close(int fd)
+{
+	if (fd >= 0)
+		(void) closeandsetf(fd, NULL);
+}
+
+struct evproc {
+	int used;
+	int pid;
+	struct evsink *out;
+	struct evsink *err;
+	int reaped;
+	int code;
+	int sig;
+};
+static struct evproc evprocs[EVPROC_MAX];
+
+static struct evproc *
+evproc_find(int pid)
+{
+	int i;
+
+	for (i = 0; i < EVPROC_MAX; i++)
+		if (evprocs[i].used && evprocs[i].pid == pid)
+			return (&evprocs[i]);
+	return (NULL);
+}
+
+/* Append a file action record to a spawn_param data buffer. */
+static size_t
+ev_fa_put(uint8_t *data, size_t off, uint32_t type, const char *path,
+    int32_t filedes, int32_t newfiledes)
+{
+	struct ev_kfile_attr *kfa = (struct ev_kfile_attr *)(data + off);
+	uint32_t plen = path != NULL ? (uint32_t)strlen(path) + 1 : 0;
+	uint32_t len = (28 + plen + 3) & ~3U;
+
+	memset(kfa, 0, 28 + plen);
+	kfa->kfa_len = len;
+	kfa->kfa_type = type;
+	kfa->kfa_pathsize = plen;
+	kfa->kfa_oflag = (type == EV_FA_OPEN) ? O_RDONLY : 0;
+	kfa->kfa_mode = 0;
+	kfa->kfa_filedes = filedes;
+	kfa->kfa_newfiledes = newfiledes;
+	if (path != NULL)
+		memcpy(kfa->kfa_path, path, plen);
+	return (off + len);
+}
+
+static int32_t
+ops_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
+    const struct EvrpStr *argv, size_t argc, const uint8_t *cwd, size_t cwd_len,
+    const struct EvrpStr *env, size_t envc, uint32_t timeout_sec, uint64_t *out_pid)
+{
+	struct evspawn_ctx {
+		char *strs[40];
+		int nstr;
+	} c;
+	struct evsink *out = NULL, *err = NULL;
+	int outfd = -1, errfd = -1;
+	int i, error, slot = -1, pid = 0;
+	int nargs, nenv;
+	char *cwd_s = NULL;
+	size_t total_args = 0, total_env = 0;
+	uint8_t *args_blob = NULL, *param_blob = NULL;
+	struct ev_spawn_args *sa;
+	struct ev_spawn_param *sp;
+	struct ev_kspawn *ksp = NULL;
+	int64_t ret;
+	klwp_t *lwp;
+	int fa_cnt;
+	size_t off;
+
+	(void)ctx;
+	(void)timeout_sec;
+	if (argc > 16 || envc > 16)
+		return (-E2BIG);
+	for (i = 0; i < EVPROC_MAX; i++)
+		if (!evprocs[i].used) { slot = i; break; }
+	if (slot < 0)
+		return (-ENOMEM);
+
+	memset(&c, 0, sizeof (c));
+	/* Build argv: shell mode -> {"/bin/sh","-c",shell}, else caller's argv. */
+	if (shell_len > 0) {
+		c.strs[0] = "/bin/sh";
+		c.strs[1] = "-c";
+		c.strs[2] = kmem_alloc(shell_len + 1, KM_SLEEP);
+		memcpy(c.strs[2], shell, shell_len);
+		c.strs[2][shell_len] = 0;
+		c.nstr = 3;
+	} else {
+		if (argc == 0)
+			return (-EINVAL);
+		for (i = 0; i < (int)argc; i++) {
+			c.strs[i] = kmem_alloc(argv[i].len + 1, KM_SLEEP);
+			memcpy(c.strs[i], argv[i].p, argv[i].len);
+			c.strs[i][argv[i].len] = 0;
+		}
+		c.nstr = (int)argc;
+	}
+	nargs = c.nstr;
+	for (i = 0; i < nargs; i++)
+		total_args += strlen(c.strs[i]) + 1;
+	/* env strings live after argv strings in c.strs[16..] */
+	{
+		char *envs[17];
+		nenv = (int)envc;
+		for (i = 0; i < nenv; i++) {
+			envs[i] = kmem_alloc(env[i].len + 1, KM_SLEEP);
+			memcpy(envs[i], env[i].p, env[i].len);
+			envs[i][env[i].len] = 0;
+			total_env += env[i].len + 1;
+		}
+		if (cwd_len > 0) {
+			cwd_s = kmem_alloc(cwd_len + 1, KM_SLEEP);
+			memcpy(cwd_s, cwd, cwd_len);
+			cwd_s[cwd_len] = 0;
+		}
+
+		args_blob = kmem_alloc(24 + total_args + total_env, KM_SLEEP);
+		sa = (struct ev_spawn_args *)args_blob;
+		memset(sa, 0, 24);
+		sa->sa_arg_off = 0;
+		sa->sa_arg_cnt = (uint32_t)nargs;
+		sa->sa_env_off = (uint32_t)total_args;
+		sa->sa_env_cnt = (uint32_t)nenv;
+		off = 0;
+		for (i = 0; i < nargs; i++) {
+			size_t l = strlen(c.strs[i]) + 1;
+			memcpy(sa->sa_data + off, c.strs[i], l);
+			off += l;
+		}
+		for (i = 0; i < nenv; i++) {
+			size_t l = strlen(envs[i]) + 1;
+			memcpy(sa->sa_data + off, envs[i], l);
+			off += l;
+		}
+		sa->sa_datalen = (uint32_t)off;
+		sa->sa_size = (uint32_t)(24 + off);
+		for (i = 0; i < nenv; i++)
+			kmem_free(envs[i], env[i].len + 1);
+
+		/* File actions: /dev/null->0, out->1, err->2, close out/err, optional chdir. */
+		out = evsink_alloc();
+		err = evsink_alloc();
+		if ((error = evsink_install(out, &outfd)) != 0 ||
+		    (error = evsink_install(err, &errfd)) != 0) {
+			ev_fd_close(outfd);
+			evsink_free(out);
+			evsink_free(err);
+			error = error != 0 ? error : ENOMEM;
+			goto out_fail;
+		}
+		/*
+		 * Move the sinks out of the low fd range so the child's file actions
+		 * (open /dev/null on fd 0, dup2 to 1/2) do not collide with them.
+		 */
+		if (outfd != 10) {
+			if ((error = fdup2(outfd, 10)) != 0) {
+				cmn_err(CE_WARN, "evcore: fdup2 out %d->10 failed %d", outfd, error);
+				goto sink_fail;
+			}
+			ev_fd_close(outfd);
+			outfd = 10;
+		}
+		if (errfd != 11) {
+			if ((error = fdup2(errfd, 11)) != 0) {
+				cmn_err(CE_WARN, "evcore: fdup2 err %d->11 failed %d", errfd, error);
+				goto sink_fail;
+			}
+			ev_fd_close(errfd);
+			errfd = 11;
+		}
+		goto sinks_ok;
+sink_fail:
+		ev_fd_close(outfd);
+		ev_fd_close(errfd);
+		evsink_free(out);
+		evsink_free(err);
+		goto out_fail;
+sinks_ok:
+		fa_cnt = 4 + (cwd_s != NULL ? 1 : 0);
+		param_blob = kmem_zalloc(48 + 2048, KM_SLEEP);
+		sp = (struct ev_spawn_param *)param_blob;
+		off = 0;
+		/*
+		 * stdout/stderr already point at our sinks (moved to fds 10/11 above);
+		 * have the child dup them to 1/2 and drop the originals so the exec'd
+		 * program does not inherit sink fds 10/11.  The child-side FA_OPEN
+		 * (kopen()) action is intentionally not used: it proved unstable in this
+		 * kernel path; stdin stays inherited.
+		 */
+		off = ev_fa_put(sp->sp_data, off, EV_FA_DUP2, NULL, outfd, 1);
+		off = ev_fa_put(sp->sp_data, off, EV_FA_DUP2, NULL, errfd, 2);
+		off = ev_fa_put(sp->sp_data, off, EV_FA_CLOSE, NULL, outfd, 0);
+		off = ev_fa_put(sp->sp_data, off, EV_FA_CLOSE, NULL, errfd, 0);
+		if (cwd_s != NULL)
+			off = ev_fa_put(sp->sp_data, off, EV_FA_CHDIR, cwd_s, 0, 0);
+		sp->sp_fattr_off = 0;
+		sp->sp_fattr_cnt = (uint32_t)fa_cnt;
+		sp->sp_datalen = (uint32_t)off;
+		sp->sp_size = (uint32_t)(48 + off);
+
+		ksp = kmem_zalloc(sizeof (*ksp), KM_SLEEP);
+		mutex_init(&ksp->ksp_lock, NULL, MUTEX_DEFAULT, NULL);
+		cv_init(&ksp->ksp_cv, NULL, CV_DEFAULT, NULL);
+		strlcpy(ksp->ksp_path, c.strs[0], sizeof (ksp->ksp_path));
+		ksp->ksp_param = sp;
+		ksp->ksp_args = sa;
+		ksp->ksp_parent_model = DATAMODEL_NATIVE;
+		ksp->ksp_closefrom = INT_MAX;
+		{
+			int reffds[2];
+			reffds[0] = outfd;
+			reffds[1] = errfd;
+			ksp->ksp_reffds = reffds;
+			ksp->ksp_nreffds = 2;
+			mutex_enter(&ksp->ksp_lock);
+			lwp = ttolwp(curthread);
+			if (lwp != NULL)
+				lwp->lwp_errno = 0;
+			ret = cfork(0, 0, ksp, 0);
+			lwp = ttolwp(curthread);
+			if (lwp != NULL && lwp->lwp_errno == 0) {
+				while (!ksp->ksp_complete)
+					cv_wait(&ksp->ksp_cv, &ksp->ksp_lock);
+				error = ksp->ksp_error;
+				pid = (int)(uint32_t)ret;
+			} else {
+				error = lwp != NULL ? lwp->lwp_errno : EAGAIN;
+			}
+		}
+		mutex_exit(&ksp->ksp_lock);
+		mutex_destroy(&ksp->ksp_lock);
+		cv_destroy(&ksp->ksp_cv);
+		kmem_free(ksp, sizeof (*ksp));
+		kmem_free(param_blob, 48 + 2048);
+		kmem_free(args_blob, 24 + total_args + total_env);
+		ev_fd_close(outfd);
+		ev_fd_close(errfd);
+		if (error != 0 || pid <= 0) {
+			evsink_free(out);
+			evsink_free(err);
+			error = error != 0 ? error : EAGAIN;
+			goto out_fail;
+		}
+		evprocs[slot].used = 1;
+		evprocs[slot].pid = pid;
+		evprocs[slot].out = out;
+		evprocs[slot].err = err;
+		evprocs[slot].reaped = 0;
+		evprocs[slot].code = 0;
+		evprocs[slot].sig = 0;
+		*out_pid = (uint64_t)pid;
+		for (i = 0; i < nargs; i++)
+			if (!(shell_len > 0 && i < 2))
+				kmem_free(c.strs[i], strlen(c.strs[i]) + 1);
+		if (cwd_s != NULL)
+			kmem_free(cwd_s, cwd_len + 1);
+		return (0);
+	}
+out_fail:
+	for (i = 0; i < nargs; i++)
+		if (!(shell_len > 0 && i < 2))
+			kmem_free(c.strs[i], strlen(c.strs[i]) + 1);
+	if (cwd_s != NULL)
+		kmem_free(cwd_s, cwd_len + 1);
+	if (args_blob != NULL)
+		kmem_free(args_blob, 24 + total_args + total_env);
+	return (-error);
+}
+
+static int32_t
+ops_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outlen,
+    uint8_t *err, size_t errcap, size_t *errlen, uint8_t *exited,
+    int32_t *code, int32_t *sig)
+{
+	struct evproc *pr;
+	k_siginfo_t info;
+	int error, oeof, eeof;
+
+	(void)ctx;
+	pr = evproc_find((int)pid);
+	if (pr == NULL)
+		return (-ESRCH);
+	*outlen = evsink_drain(pr->out, out, outcap, &oeof);
+	*errlen = evsink_drain(pr->err, err, errcap, &eeof);
+
+	if (!pr->reaped) {
+		bzero(&info, sizeof (info));
+		error = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG);
+		if (error == 0 && info.si_pid == (pid_t)pid) {
+			pr->reaped = 1;
+			if (info.si_code == CLD_EXITED) {
+				pr->code = info.si_status;
+				pr->sig = 0;
+			} else {
+				pr->code = -1;
+				pr->sig = info.si_status;
+			}
+		} else if (error == ECHILD) {
+			pr->reaped = 1;
+			pr->code = -1;
+			pr->sig = 0;
+		}
+		if (pr->reaped) {
+			if (pr->out != NULL) {
+				mutex_enter(&pr->out->lock);
+				pr->out->eof = 1;
+				mutex_exit(&pr->out->lock);
+			}
+			if (pr->err != NULL) {
+				mutex_enter(&pr->err->lock);
+				pr->err->eof = 1;
+				mutex_exit(&pr->err->lock);
+			}
+			if (*outlen < outcap)
+				*outlen += evsink_drain(pr->out,
+				    out + *outlen, outcap - *outlen, &oeof);
+			if (*errlen < errcap)
+				*errlen += evsink_drain(pr->err,
+				    err + *errlen, errcap - *errlen, &eeof);
+		}
+	}
+	if (pr->reaped) {
+		*exited = 1;
+		*code = pr->code;
+		*sig = pr->sig;
+		if (oeof && eeof) {
+			evsink_free(pr->out);
+			evsink_free(pr->err);
+			pr->out = NULL;
+			pr->err = NULL;
+			pr->used = 0;
+		}
+	} else {
+		*exited = 0;
+		*code = 0;
+		*sig = 0;
+	}
+	return (0);
+}
+
+static int32_t
+ops_proc_kill(void *ctx, uint64_t pid)
+{
+	(void)ctx;
+	(void)kill((pid_t)pid, SIGKILL);
+	return (0);
+}
+
 static volatile int evcore_shutdown_mode = -1;
 
 static int32_t
@@ -406,6 +1104,10 @@ static struct FileOpsTable evcore_ops = {
 	.write_file = ops_write_file,
 	.stat_file = ops_stat_file,
 	.list_dir = ops_list_dir,
+	.delete_file = ops_delete_file,
+	.proc_spawn = ops_proc_spawn,
+	.proc_poll = ops_proc_poll,
+	.proc_kill = ops_proc_kill,
 	.shutdown = ops_shutdown,
 };
 
@@ -419,6 +1121,53 @@ static void
 evcore_poll_loop(void *arg)
 {
 	struct evcore_state *st = arg;
+	proc_t *p = curproc;
+
+	/*
+	 * The poll loop runs in a real kernel process (created with newproc() below) so that
+	 * cfork()/waitid()/exec_common() have a proper LWP and file-descriptor table.
+	 */
+	p->p_usrstack = (caddr_t)USRSTACK;
+	p->p_model = DATAMODEL_NATIVE;
+	p->p_stk_ctl = 16ULL * 1024 * 1024;
+	p->p_fno_ctl = 256;
+	p->p_stkprot = PROT_ZFOD & ~PROT_EXEC;
+	p->p_datprot = PROT_ZFOD & ~PROT_EXEC;
+	/*
+	 * newproc() inherits p0's SJCTL|SNOWAIT flags.  SNOWAIT means children
+	 * never become zombies (they are auto-reaped), so waitid() would never
+	 * report exit status for spawned jobs.  Clear it for this process.
+	 */
+	p->p_flag &= ~(SNOWAIT | SJCTL);
+	/*
+	 * newproc() copies the parent's (p0's) p_corefile/p_content, which are NULL
+	 * before corectl_init(); cfork() unconditionally holds both, so give this
+	 * process valid (empty) corectl state.
+	 */
+	{
+		struct ev_corectl_path {
+			refstr_t *ccp_path;
+			kmutex_t ccp_mtx;
+			uint32_t ccp_refcnt;
+		} *cfp;
+		struct ev_corectl_content {
+			uint64_t ccc_content;
+			kmutex_t ccc_mtx;
+			uint32_t ccc_refcnt;
+		} *ccp;
+
+		cfp = kmem_zalloc(sizeof (*cfp), KM_SLEEP);
+		cfp->ccp_path = refstr_alloc("");
+		mutex_init(&cfp->ccp_mtx, NULL, MUTEX_DEFAULT, NULL);
+		cfp->ccp_refcnt = 1;
+		ccp = kmem_zalloc(sizeof (*ccp), KM_SLEEP);
+		ccp->ccc_content = 0;
+		mutex_init(&ccp->ccc_mtx, NULL, MUTEX_DEFAULT, NULL);
+		ccp->ccc_refcnt = 1;
+		p->p_corefile = (struct corectl_path *)cfp;
+		p->p_content = (struct corectl_content *)ccp;
+	}
+	init_mstate(curthread, LMS_SYSTEM);
 
 	for (;;) {
 		mutex_enter(&st->lock);
@@ -441,6 +1190,44 @@ evcore_poll_loop(void *arg)
 		}
 		delay(drv_usectohz(1000));
 	}
+	thread_exit();
+}
+
+extern int newproc(void (*)(), caddr_t, id_t, int, struct contract **, pid_t);
+
+/*
+ * newproc() with a user-class cid (needed so the poll process has a process contract,
+ * without which cfork()'s contract_process_fork() cannot work) calls contract_ctor(),
+ * which dereferences ttolwp(curthread).  The ddi_attach() thread has no LWP, so first
+ * create a syscid kernel process (that path skips contract_process_fork and creates an
+ * LWP via lwp_create()); its entry then creates the real user-class poll process.
+ */
+static void
+evcore_poll_bootstrap(void *arg)
+{
+	int error;
+
+	error = newproc((void (*)())evcore_poll_loop, (caddr_t)arg, defaultcid,
+	    59, NULL, 0);
+	if (error != 0) {
+		cmn_err(CE_WARN, "evcore: newproc(poll) failed %d", error);
+		exit(CLD_EXITED, 1);
+	}
+	/*
+	 * Stay alive: the process contract created for the poll process by
+	 * newproc() is owned by this process, and sys_process_tmpl is
+	 * CT_PR_NOORPHAN -- exiting here would kill the poll process with
+	 * SIGKILL as an orphan.
+	 */
+	for (;;)
+		delay(drv_usectohz(1000000));
+}
+
+static int
+evcore_start_poll(struct evcore_state *st)
+{
+	return (newproc((void (*)())evcore_poll_bootstrap, (caddr_t)st, syscid,
+	    minclsyspri, NULL, 0));
 }
 
 /* ---- BAR / PCI probing ---- */
@@ -711,15 +1498,13 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	 * No dedicated kthread API is exported to modules; the poll loop runs as this instance's
 	 * taskqueue worker. attach() returns immediately.
 	 */
-	st->tq = ddi_taskq_create(dip, "evcore", 1, TASKQ_DEFAULTPRI, 0);
-	if (st->tq == NULL) {
-		dev_err(dip, CE_WARN, "ddi_taskq_create failed");
+	if (evcore_start_poll(st) != 0) {
+		dev_err(dip, CE_WARN, "evcore_start_poll failed");
 		goto fail;
 	}
 	st->attached = 1;
 	evcore_ndev++;
 	ddi_report_dev(dip);
-	(void) ddi_taskq_dispatch(st->tq, evcore_poll_loop, st, TQ_SLEEP);
 	dev_err(dip, CE_NOTE, "RPC server running on virtio-serial port %d", st->port);
 	mutex_exit(&evcore_attach_lock);
 	return (DDI_SUCCESS);
@@ -754,15 +1539,14 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
 	}
-	if (st->tq != NULL) {
+	if (st->attached) {
 		mutex_enter(&st->lock);
 		st->attached = 0;
 		st->stopped = 1;
 		cv_broadcast(&st->cv);
 		mutex_exit(&st->lock);
-		ddi_taskq_wait(st->tq);
-		ddi_taskq_destroy(st->tq);
-		st->tq = NULL;
+		/* Give the poll process time to observe the stop flag. */
+		delay(drv_usectohz(50000));
 	} else {
 		st->attached = 0;
 	}
