@@ -31,6 +31,11 @@
 #include <sys/dirent.h>
 #include <sys/proc.h>
 #include <sys/ucred.h>
+#include <sys/imgact.h>
+#include <sys/wait.h>
+#include <sys/unistd.h>
+#include <sys/filedesc.h>
+#include <sys/sched.h>
 
 #include <machine/bus.h>
 #include <machine/resource.h>
@@ -358,9 +363,9 @@ ops_delete_file(void *ctx, const uint8_t *path, size_t plen, uint8_t recursive)
 	(void)recursive;
 	if (ev_path(path, plen, p, sizeof(p)) < 0)
 		return (-EINVAL);
-	error = kern_funlinkat(td, AT_FDCWD, p, AT_FDCWD, UIO_SYSSPACE, 0, 0);
-	if (error == EPERM || error == EISDIR) {
-		error = kern_frmdirat(td, AT_FDCWD, p, AT_FDCWD, UIO_SYSSPACE, 0);
+	error = kern_funlinkat(td, AT_FDCWD, p, FD_NONE, UIO_SYSSPACE, 0, 0);
+	if (error == EPERM || error == EISDIR || error == EINVAL) {
+		error = kern_frmdirat(td, AT_FDCWD, p, FD_NONE, UIO_SYSSPACE, 0);
 	}
 	return (error != 0 ? -error : 0);
 }
@@ -376,6 +381,348 @@ ops_shutdown(void *ctx, uint8_t mode)
 	return (0);
 }
 
+
+/* ---- process execution primitives (the job table lives in the Rust core) ---- */
+
+#define EVPROC_MAX 16
+struct evproc {
+	int used;
+	pid_t pid;
+	int out_fd;
+	int err_fd;
+	int reaped;
+	int code;
+	int sig;
+};
+static struct evproc evprocs[EVPROC_MAX];
+static struct mtx evproc_mtx;
+static int evproc_mtx_inited;
+
+static struct evproc *
+evproc_find(pid_t pid)
+{
+	int i;
+
+	for (i = 0; i < EVPROC_MAX; i++)
+		if (evprocs[i].used && evprocs[i].pid == pid)
+			return (&evprocs[i]);
+	return (NULL);
+}
+
+struct evspawn_args {
+	char *shell;
+	char *argv[17];
+	char *env[17];
+	int argc;
+	int envc;
+	char *cwd;
+	int out_wr;
+	int err_wr;
+};
+
+static void
+evproc_free_args(struct evspawn_args *sa)
+{
+	int i;
+
+	if (sa == NULL)
+		return;
+	if (sa->shell != NULL)
+		free(sa->shell, M_TEMP);
+	if (sa->cwd != NULL)
+		free(sa->cwd, M_TEMP);
+	for (i = 0; i < 16; i++) {
+		if (sa->argv[i] != NULL)
+			free(sa->argv[i], M_TEMP);
+		if (sa->env[i] != NULL)
+			free(sa->env[i], M_TEMP);
+	}
+	free(sa, M_TEMP);
+}
+
+static void
+evproc_child(void *arg, struct trapframe *frame)
+{
+	struct evspawn_args *sa = arg;
+	struct thread *td = curthread;
+	struct proc *p = td->td_proc;
+	struct image_args iargs;
+	struct vmspace *oldvmspace;
+	int error, i, devnull;
+
+	/* The kthread's pwddesc has no root/cwd; give the child the real root. */
+	pwd_set_rootvnode();
+	/* Child: wire stdout/stderr to the pipes, stdin to /dev/null. */
+	if (kern_openat(td, AT_FDCWD, "/dev/null", UIO_SYSSPACE, O_RDONLY, 0) == 0) {
+		devnull = td->td_retval[0];
+		if (devnull != 0)
+			(void)kern_dup(td, FDDUP_FIXED, 0, devnull, 0);
+		if (devnull > 2)
+			(void)kern_close(td, devnull);
+	}
+	(void)kern_dup(td, FDDUP_FIXED, 0, sa->out_wr, 1);
+	(void)kern_dup(td, FDDUP_FIXED, 0, sa->err_wr, 2);
+	if (sa->out_wr > 2)
+		(void)kern_close(td, sa->out_wr);
+	if (sa->err_wr > 2)
+		(void)kern_close(td, sa->err_wr);
+	if (sa->cwd != NULL)
+		(void)kern_chdir(td, sa->cwd, UIO_SYSSPACE);
+	char *eargv[20];
+	int eargc;
+	if (sa->shell != NULL) {
+		eargv[0] = "/bin/sh";
+		eargv[1] = "-c";
+		eargv[2] = sa->shell;
+		eargv[3] = NULL;
+		eargc = 3;
+	} else {
+		eargc = sa->argc;
+		for (i = 0; i < eargc && i < 17; i++)
+			eargv[i] = sa->argv[i];
+		eargv[eargc < 17 ? eargc : 17] = NULL;
+	}
+	memset(&iargs, 0, sizeof(iargs));
+	error = exec_alloc_args(&iargs);
+	if (error == 0 && (eargc == 0 || eargv[0] == NULL))
+		error = ENOEXEC;
+	if (error == 0)
+		error = exec_args_add_fname(&iargs, eargv[0], UIO_SYSSPACE);
+	for (i = 0; error == 0 && i < eargc; i++) {
+		error = exec_args_add_arg(&iargs, eargv[i], UIO_SYSSPACE);
+	}
+	for (i = 0; error == 0 && i < sa->envc; i++)
+		error = exec_args_add_env(&iargs, sa->env[i], UIO_SYSSPACE);
+	if (error == 0) {
+		memset(td->td_frame, 0, sizeof(*td->td_frame));
+		oldvmspace = p->p_vmspace;
+		error = kern_execve(td, &iargs, NULL, oldvmspace);
+		if (error == EJUSTRETURN) {
+			exec_cleanup(td, oldvmspace);
+			evproc_free_args(sa);
+			(void)frame;
+			return; /* fork_exit() now returns to user mode as the new program */
+		}
+	}
+	if (error != 0 && iargs.buf != NULL)
+		exec_free_args(&iargs);
+	evproc_free_args(sa);
+	exit1(td, error == 0 ? 127 : error, 0);
+}
+
+static int32_t
+ops_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
+    const struct EvrpStr *argv, size_t argc, const uint8_t *cwd, size_t cwd_len,
+    const struct EvrpStr *env, size_t envc, uint32_t timeout_sec, uint64_t *out_pid)
+{
+	struct thread *td = curthread;
+	struct evspawn_args *sa;
+	struct fork_req fr;
+	struct proc *p2;
+	struct thread *td2;
+	int pfd[2], efd[2], error, i, slot = -1;
+
+	(void)ctx;
+	(void)timeout_sec;
+	if (!evproc_mtx_inited) {
+		mtx_init(&evproc_mtx, "evproc", NULL, MTX_DEF);
+		evproc_mtx_inited = 1;
+	}
+	mtx_lock(&evproc_mtx);
+	for (i = 0; i < EVPROC_MAX; i++)
+		if (!evprocs[i].used) { slot = i; break; }
+	mtx_unlock(&evproc_mtx);
+	if (slot < 0)
+		return (-12);
+	sa = malloc(sizeof(*sa), M_TEMP, M_WAITOK | M_ZERO);
+	if (shell_len > 0) {
+		sa->shell = malloc(shell_len + 1, M_TEMP, M_WAITOK);
+		memcpy(sa->shell, shell, shell_len);
+		sa->shell[shell_len] = 0;
+	}
+	if (cwd_len > 0) {
+		sa->cwd = malloc(cwd_len + 1, M_TEMP, M_WAITOK);
+		memcpy(sa->cwd, cwd, cwd_len);
+		sa->cwd[cwd_len] = 0;
+	}
+	if (argc > 0) {
+		if (argc > 16) { error = E2BIG; goto fail; }
+		for (i = 0; i < (int)argc; i++) {
+			sa->argv[i] = malloc(argv[i].len + 1, M_TEMP, M_WAITOK);
+			memcpy(sa->argv[i], argv[i].p, argv[i].len);
+			sa->argv[i][argv[i].len] = 0;
+		}
+		sa->argv[argc] = NULL;
+		sa->argc = (int)argc;
+	}
+	if (envc > 0) {
+		if (envc > 16) { error = E2BIG; goto fail; }
+		for (i = 0; i < (int)envc; i++) {
+			sa->env[i] = malloc(env[i].len + 1, M_TEMP, M_WAITOK);
+			memcpy(sa->env[i], env[i].p, env[i].len);
+			sa->env[i][env[i].len] = 0;
+		}
+		sa->env[envc] = NULL;
+		sa->envc = (int)envc;
+	}
+	error = kern_pipe(td, pfd, O_NONBLOCK, NULL, NULL);
+	if (error != 0)
+		goto fail;
+	error = kern_pipe(td, efd, O_NONBLOCK, NULL, NULL);
+	if (error != 0) {
+		(void)kern_close(td, pfd[0]);
+		(void)kern_close(td, pfd[1]);
+		goto fail;
+	}
+	sa->out_wr = pfd[1];
+	sa->err_wr = efd[1];
+	/*
+	 * The evcore kthread was created as a kernel process (FR2_KPROC), which sets
+	 * PS_NOCLDWAIT on its signal actions.  Clear it so our children stay waitable.
+	 */
+	{
+		struct proc *p1 = td->td_proc;
+		if (p1->p_sigacts != NULL) {
+			mtx_lock(&p1->p_sigacts->ps_mtx);
+			p1->p_sigacts->ps_flag &= ~(PS_NOCLDWAIT | PS_CLDSIGIGN);
+			mtx_unlock(&p1->p_sigacts->ps_mtx);
+		}
+	}
+	bzero(&fr, sizeof(fr));
+	fr.fr_flags = RFFDG | RFPROC | RFSTOPPED;
+	fr.fr_procp = &p2;
+	error = fork1(td, &fr);
+	if (error != 0) {
+		(void)kern_close(td, pfd[0]); (void)kern_close(td, pfd[1]);
+		(void)kern_close(td, efd[0]); (void)kern_close(td, efd[1]);
+		goto fail;
+	}
+	/* The evcore kthread inherits null_sysvec; use a real userland sysent (init's). */
+	if (initproc != NULL && initproc->p_sysent != NULL)
+		p2->p_sysent = initproc->p_sysent;
+	td2 = FIRST_THREAD_IN_PROC(p2);
+	cpu_fork_kthread_handler(td2, (void (*)(void *))evproc_child, sa);
+	thread_lock(td2);
+	TD_SET_CAN_RUN(td2);
+	sched_add(td2, SRQ_BORING);
+	/* Parent: drop the write ends so EOF is seen when the child exits. */
+	(void)kern_close(td, pfd[1]);
+	(void)kern_close(td, efd[1]);
+	mtx_lock(&evproc_mtx);
+	evprocs[slot].used = 1;
+	evprocs[slot].pid = p2->p_pid;
+	evprocs[slot].out_fd = pfd[0];
+	evprocs[slot].err_fd = efd[0];
+	evprocs[slot].reaped = 0;
+	evprocs[slot].code = 0;
+	evprocs[slot].sig = 0;
+	mtx_unlock(&evproc_mtx);
+	*out_pid = (uint64_t)p2->p_pid;
+	return (0);
+fail:
+	evproc_free_args(sa);
+	return (-error);
+}
+
+static int32_t
+ops_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outlen,
+    uint8_t *err, size_t errcap, size_t *errlen, uint8_t *exited,
+    int32_t *code, int32_t *sig)
+{
+	struct thread *td = curthread;
+	struct evproc *pr;
+	struct iovec iov;
+	struct uio auio;
+	int error, status, out_fd, err_fd, reaped;
+
+	(void)ctx;
+	mtx_lock(&evproc_mtx);
+	pr = evproc_find((pid_t)pid);
+	if (pr == NULL) {
+		mtx_unlock(&evproc_mtx);
+		return (-3);
+	}
+	out_fd = pr->out_fd;
+	err_fd = pr->err_fd;
+	reaped = pr->reaped;
+	mtx_unlock(&evproc_mtx);
+	*outlen = 0;
+	*errlen = 0;
+	if (out_fd >= 0) {
+		iov.iov_base = out;
+		iov.iov_len = outcap;
+		memset(&auio, 0, sizeof(auio));
+		auio.uio_iov = &iov;
+		auio.uio_iovcnt = 1;
+		auio.uio_resid = outcap;
+		auio.uio_segflg = UIO_SYSSPACE;
+		auio.uio_rw = UIO_READ;
+		auio.uio_td = td;
+		error = kern_readv(td, out_fd, &auio);
+		if (error == 0)
+			*outlen = outcap - auio.uio_resid;
+	}
+	if (err_fd >= 0) {
+		iov.iov_base = err;
+		iov.iov_len = errcap;
+		memset(&auio, 0, sizeof(auio));
+		auio.uio_iov = &iov;
+		auio.uio_iovcnt = 1;
+		auio.uio_resid = errcap;
+		auio.uio_segflg = UIO_SYSSPACE;
+		auio.uio_rw = UIO_READ;
+		auio.uio_td = td;
+		error = kern_readv(td, err_fd, &auio);
+		if (error == 0)
+			*errlen = errcap - auio.uio_resid;
+	}
+	if (!reaped) {
+		status = 0;
+		error = kern_wait(td, (pid_t)pid, &status, WNOHANG, NULL);
+		if (error == 0 && td->td_retval[0] != 0) {
+			mtx_lock(&evproc_mtx);
+			pr = evproc_find((pid_t)pid);
+			if (pr != NULL) {
+				pr->reaped = 1;
+				if (WIFEXITED(status)) {
+					pr->code = WEXITSTATUS(status);
+					pr->sig = 0;
+				} else if (WIFSIGNALED(status)) {
+					pr->code = -1;
+					pr->sig = WTERMSIG(status);
+				}
+				if (pr->out_fd >= 0) { (void)kern_close(td, pr->out_fd); pr->out_fd = -1; }
+				if (pr->err_fd >= 0) { (void)kern_close(td, pr->err_fd); pr->err_fd = -1; }
+			}
+			mtx_unlock(&evproc_mtx);
+		}
+	}
+	mtx_lock(&evproc_mtx);
+	pr = evproc_find((pid_t)pid);
+	if (pr != NULL) {
+		*exited = (uint8_t)pr->reaped;
+		*code = pr->code;
+		*sig = pr->sig;
+	} else {
+		*exited = 1;
+		*code = -1;
+		*sig = 0;
+	}
+	mtx_unlock(&evproc_mtx);
+	return (0);
+}
+
+static int32_t
+ops_proc_kill(void *ctx, uint64_t pid)
+{
+	struct thread *td = curthread;
+	int error;
+
+	(void)ctx;
+	error = kern_kill(td, (pid_t)pid, SIGKILL);
+	return (error != 0 ? -error : 0);
+}
+
 static struct FileOpsTable evcore_ops = {
 	.ctx = NULL,
 	.read_file = ops_read_file,
@@ -383,6 +730,9 @@ static struct FileOpsTable evcore_ops = {
 	.stat_file = ops_stat_file,
 	.list_dir = ops_list_dir,
 	.delete_file = ops_delete_file,
+	.proc_spawn = ops_proc_spawn,
+	.proc_poll = ops_proc_poll,
+	.proc_kill = ops_proc_kill,
 	.shutdown = ops_shutdown,
 };
 
