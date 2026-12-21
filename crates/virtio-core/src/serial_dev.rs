@@ -297,7 +297,8 @@ impl SerialDevice {
     /// Process control-queue events. Returns true once a named port is open.
     fn poll_control(&mut self) -> bool {
         if let Some(q) = self.ctrl_tx.as_mut() {
-            if q.pop_used(&self.hal).is_some() {
+            if let Some((id, _len)) = q.pop_used(&self.hal) {
+                q.free_chain(id as u16);
                 if let Some(buf) = self.ctrl_tx_buf {
                     unsafe { self.hal.dma_sync_for_cpu(&buf) };
                 }
@@ -411,7 +412,8 @@ impl SerialDevice {
             }
         }
         if let Some(q) = self.port_tx[idx].as_mut() {
-            if q.pop_used(&self.hal).is_some() {
+            if let Some((id, _len)) = q.pop_used(&self.hal) {
+                q.free_chain(id as u16);
                 self.ports[idx].tx_inflight = false;
             }
         }

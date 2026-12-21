@@ -1,12 +1,12 @@
-//! Private RPC server: dispatches decoded [`crate::rpc`] frames to OS-provided file operations.
+//! Private RPC server: dispatches decoded [`crate::rpc`] frames to OS-provided operations.
 //!
-//! The wire protocol is defined in [`crate::rpc`]. This module owns the framing/state machine and
-//! the per-operation request/response encoding; the per-OS shim only supplies a small
-//! [`FileOps`] table (read/write/stat/list). The server never allocates: all buffers are provided
-//! by the caller.
+//! The wire protocol is defined in [`crate::rpc`]. This module owns the framing/state machine,
+//! the per-operation request/response encoding **and the job table** (pid allocation, captured
+//! stdout/stderr, running/exited state, timeout). The per-OS shim supplies only primitives:
+//! file operations, a process spawn/poll/kill trio, power and a clock.
 //!
-//! All large buffers live inside [`RpcServer`] (never on the caller's stack): the core is used
-//! from kernel threads whose stacks are small (FreeBSD kernel stacks are 16 KiB by default).
+//! The server never allocates: all buffers live inside [`RpcServer`], which kernel shims keep in
+//! static memory (never on a kernel-thread stack).
 
 use crate::rpc::{self, Decoder, Encoder, Frame};
 
@@ -15,9 +15,54 @@ use crate::rpc::{self, Decoder, Encoder, Frame};
 pub struct Stat {
     pub size: u64,
     pub mode: u32,
+    pub mtime_unix: u64,
+    pub is_dir: bool,
+    pub symlink: bool,
 }
 
-/// OS file operations used by the RPC server. Paths are raw bytes (not NUL-terminated).
+/// Result of one non-blocking poll of a spawned process.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcPoll {
+    pub out_len: usize,
+    pub err_len: usize,
+    pub exited: bool,
+    pub code: i32,
+    pub signal: i32,
+}
+
+/// Status of a running/finished job, as reported to the host.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JobStatus {
+    pub exited: bool,
+    pub code: i32,
+    pub signal: i32,
+    pub out_truncated: bool,
+    pub err_truncated: bool,
+    pub out_len: usize,
+    pub err_len: usize,
+}
+
+/// Maximum number of argv / env entries accepted in one EXEC request.
+pub const MAX_EXEC_ARGS: usize = 16;
+/// Maximum number of environment entries accepted in one EXEC request.
+pub const MAX_EXEC_ENV: usize = 16;
+/// Maximum number of concurrent jobs tracked by the server.
+pub const MAX_JOBS: usize = 8;
+/// Per-job captured output cap (stdout and stderr each).
+pub const JOB_OUT_CAP: usize = 32768;
+
+/// Parsed EXEC request. Slices borrow the request frame payload.
+pub struct ExecRequest<'a> {
+    pub shell: &'a [u8],
+    pub argv: [&'a [u8]; MAX_EXEC_ARGS],
+    pub argc: usize,
+    pub cwd: &'a [u8],
+    pub env: [&'a [u8]; MAX_EXEC_ENV],
+    pub envc: usize,
+    pub timeout_sec: u32,
+}
+
+/// OS operations used by the RPC server. Paths are raw bytes (not NUL-terminated).
 ///
 /// Every method returns a non-negative value on success or a negative errno-like value on error
 /// (the value is passed through to the host as the `i32 status` field).
@@ -28,20 +73,117 @@ pub trait FileOps {
     /// Serialise directory entries into `out` as `u32 count` followed by `count` entries of
     /// `u32 len + name`. Returns the number of bytes written, or a negative error.
     fn list_dir(&self, path: &[u8], out: &mut [u8]) -> i32;
+
+    /// Delete a file (or directory when `recursive`). Default: not implemented.
+    fn delete_file(&self, _path: &[u8], _recursive: bool) -> i32 {
+        -38 // ENOSYS
+    }
+
+    /// Spawn a command. Returns the OS pid or a negative error. The shim must keep whatever
+    /// per-process resources (pipes, handles) are needed for `proc_poll`/`proc_kill`.
+    fn proc_spawn(&self, _req: &ExecRequest<'_>) -> Result<u64, i32> {
+        Err(-38)
+    }
+
+    /// Non-blocking poll: drain available output into `out`/`err` and report exit status.
+    /// `out_len`/`err_len` are the number of bytes written into `out`/`err` by this call.
+    fn proc_poll(&self, _pid: u64, _out: &mut [u8], _err: &mut [u8]) -> Result<ProcPoll, i32> {
+        Err(-38)
+    }
+
+    /// Kill a process (best effort).
+    fn proc_kill(&self, _pid: u64) -> i32 {
+        -38
+    }
+
+    /// Power management: 0 = powerdown, 1 = halt, 2 = reboot.
+    fn shutdown(&self, _mode: u8) -> i32 {
+        -38
+    }
+
+    /// Check the shared secret. Default: accept everything.
+    fn auth(&self, _token: &[u8]) -> i32 {
+        0
+    }
+
+    /// Architecture string reported by INFO.
+    fn arch(&self) -> &str {
+        "x86_64"
+    }
+
+    /// Whether the server runs privileged.
+    fn privileged(&self) -> bool {
+        true
+    }
+
+    /// Ops advertised by INFO.
+    fn ops(&self) -> &'static [&'static str] {
+        &[
+            "ping", "info", "exec", "exec_status", "job", "kill", "file_get", "file_put",
+            "file_stat", "file_list", "file_delete", "shutdown",
+        ]
+    }
+
+    /// Monotonic time in microseconds (0 when unavailable; timeouts disabled).
+    fn now_us(&self) -> u64 {
+        0
+    }
+
+    /// Short sleep used while waiting for a job.
+    fn delay_us(&self, _us: u32) {}
 }
 
 /// Maximum frame size accepted from the host.
 pub const MAX_FRAME: usize = 64 * 1024;
 /// Maximum response size produced by the server (including the frame header).
 pub const MAX_RESPONSE: usize = 64 * 1024;
-/// Maximum data payload carried in one FS_READ / FS_LIST response.
+/// Maximum data payload carried in one FS_READ / FS_LIST / EXEC output response.
 pub const MAX_DATA: usize = 32768;
+
+#[derive(Clone, Copy)]
+struct Job {
+    used: bool,
+    pid: u64,
+    started_us: u64,
+    timeout_sec: u32,
+    out_len: usize,
+    err_len: usize,
+    out_trunc: bool,
+    err_trunc: bool,
+    exited: bool,
+    code: i32,
+    signal: i32,
+}
+
+impl Job {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            pid: 0,
+            started_us: 0,
+            timeout_sec: 0,
+            out_len: 0,
+            err_len: 0,
+            out_trunc: false,
+            err_trunc: false,
+            exited: false,
+            code: 0,
+            signal: 0,
+        }
+    }
+}
 
 /// Stateful RPC server over a byte stream.
 pub struct RpcServer<'a> {
     ops: &'a dyn FileOps,
     os_name: &'a str,
     version: &'a str,
+    /// Shared secret required in AUTH (empty = no auth required).
+    token: &'a str,
+    authed: bool,
+    jobs: [Job; MAX_JOBS],
+    job_out: [[u8; JOB_OUT_CAP]; MAX_JOBS],
+    job_err: [[u8; JOB_OUT_CAP]; MAX_JOBS],
     /// Partial incoming frame accumulator.
     rx: [u8; MAX_FRAME],
     rx_len: usize,
@@ -54,6 +196,7 @@ pub struct RpcServer<'a> {
     scratch_out: [u8; MAX_RESPONSE],
     scratch_payload: [u8; MAX_RESPONSE],
     scratch_data: [u8; MAX_DATA],
+    scratch_err: [u8; MAX_DATA],
 }
 
 impl<'a> RpcServer<'a> {
@@ -62,6 +205,11 @@ impl<'a> RpcServer<'a> {
             ops,
             os_name,
             version,
+            token: "",
+            authed: true,
+            jobs: [Job::empty(); MAX_JOBS],
+            job_out: [[0u8; JOB_OUT_CAP]; MAX_JOBS],
+            job_err: [[0u8; JOB_OUT_CAP]; MAX_JOBS],
             rx: [0u8; MAX_FRAME],
             rx_len: 0,
             resp: [[0u8; MAX_RESPONSE]; RESP_SLOTS],
@@ -71,38 +219,33 @@ impl<'a> RpcServer<'a> {
             scratch_out: [0u8; MAX_RESPONSE],
             scratch_payload: [0u8; MAX_RESPONSE],
             scratch_data: [0u8; MAX_DATA],
+            scratch_err: [0u8; MAX_DATA],
         }
     }
 
     /// Initialise a server in place at `dst` without constructing it on the stack.
     ///
-    /// `RpcServer` is large (hundreds of KiB of buffers), which does not fit on a kernel-thread
-    /// stack (FreeBSD default kernel stacks are 16 KiB). Kernel shims store the server in static
-    /// or DMA memory and call this from their init path.
+    /// `RpcServer` is large (over a MiB of buffers), which does not fit on a kernel-thread stack
+    /// (FreeBSD default kernel stacks are 16 KiB). Kernel shims store the server in static or DMA
+    /// memory and call this from their init path.
     ///
     /// # Safety
     /// `dst` must point to writable, suitably aligned memory for one `RpcServer<'static>` and must
-    /// not be used as a server until this returns. `ops`, `os_name` and `version` must outlive it.
+    /// not be used as a server until this returns. `ops`, `os_name`, `version` and `token` must
+    /// outlive it.
     pub unsafe fn init_in_place(
         dst: *mut RpcServer<'static>,
         ops: &'static dyn FileOps,
         os_name: &'static str,
         version: &'static str,
+        token: &'static str,
     ) {
+        core::ptr::write_bytes(dst as *mut u8, 0, core::mem::size_of::<RpcServer<'static>>());
         core::ptr::addr_of_mut!((*dst).ops).write(ops);
         core::ptr::addr_of_mut!((*dst).os_name).write(os_name);
         core::ptr::addr_of_mut!((*dst).version).write(version);
-        core::ptr::addr_of_mut!((*dst).rx_len).write(0);
-        core::ptr::addr_of_mut!((*dst).resp_head).write(0);
-        core::ptr::addr_of_mut!((*dst).resp_len).write(0);
-        core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).rx) as *mut u8, 0, MAX_FRAME);
-        let resp = core::ptr::addr_of_mut!((*dst).resp) as *mut u8;
-        core::ptr::write_bytes(resp, 0, core::mem::size_of::<[[u8; MAX_RESPONSE]; RESP_SLOTS]>());
-        let lens = core::ptr::addr_of_mut!((*dst).resp_lens) as *mut usize;
-        core::ptr::write_bytes(lens, 0, RESP_SLOTS);
-        core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).scratch_out) as *mut u8, 0, MAX_RESPONSE);
-        core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).scratch_payload) as *mut u8, 0, MAX_RESPONSE);
-        core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).scratch_data) as *mut u8, 0, MAX_DATA);
+        core::ptr::addr_of_mut!((*dst).token).write(token);
+        core::ptr::addr_of_mut!((*dst).authed).write(token.is_empty());
     }
 
     /// Feed bytes received from the host. Returns the number of bytes consumed from `data`.
@@ -141,19 +284,43 @@ impl<'a> RpcServer<'a> {
             Some((frame, _n)) => frame,
             None => return,
         };
-        let len = dispatch_payload(
-            self.ops,
-            self.os_name,
-            self.version,
-            frame,
-            &mut self.scratch_payload,
-            &mut self.scratch_data,
-        )
-        .and_then(|plen| {
-            let resp = Frame { kind: frame.kind, seq: frame.seq, payload: &self.scratch_payload[..plen] };
-            resp.encode(&mut self.scratch_out)
-        })
-        .unwrap_or(0);
+        let kind = frame.kind;
+        let seq = frame.seq;
+        let plen = {
+            let RpcServer {
+                ops,
+                os_name,
+                version,
+                token,
+                authed,
+                jobs,
+                job_out,
+                job_err,
+                scratch_payload,
+                scratch_data,
+                ..
+            } = self;
+            dispatch_inner(
+                *ops,
+                os_name,
+                version,
+                token,
+                authed,
+                jobs,
+                job_out,
+                job_err,
+                frame,
+                scratch_payload,
+                scratch_data,
+            )
+        };
+        let len = match plen {
+            Some(plen) => {
+                let resp = Frame { kind, seq, payload: &self.scratch_payload[..plen] };
+                resp.encode(&mut self.scratch_out).unwrap_or(0)
+            }
+            None => 0,
+        };
         if len == 0 {
             return;
         }
@@ -179,23 +346,142 @@ impl<'a> RpcServer<'a> {
         self.resp_len -= 1;
         n
     }
+
+    fn find_job(&self, pid: u64) -> Option<usize> {
+        self.jobs.iter().position(|j| j.used && j.pid == pid)
+    }
+
 }
 
-fn dispatch_payload(
+/// Poll a job slot, appending any new output and updating its exit state.
+/// When `wait` is true, blocks (with the shim's delay primitive) until the job exits or its
+/// timeout expires. Returns true when the job has exited.
+fn poll_job(
+    ops: &dyn FileOps,
+    jobs: &mut [Job; MAX_JOBS],
+    job_out: &mut [[u8; JOB_OUT_CAP]; MAX_JOBS],
+    job_err: &mut [[u8; JOB_OUT_CAP]; MAX_JOBS],
+    idx: usize,
+    wait: bool,
+) -> bool {
+    let pid = jobs[idx].pid;
+    loop {
+        let mut out_buf = [0u8; 4096];
+        let mut err_buf = [0u8; 4096];
+        match ops.proc_poll(pid, &mut out_buf, &mut err_buf) {
+            Ok(p) => {
+                let on = core::cmp::min(p.out_len, out_buf.len());
+                let j = &mut jobs[idx];
+                let room = JOB_OUT_CAP - j.out_len;
+                let take = core::cmp::min(on, room);
+                if take > 0 {
+                    job_out[idx][j.out_len..j.out_len + take].copy_from_slice(&out_buf[..take]);
+                    j.out_len += take;
+                }
+                if on > take {
+                    j.out_trunc = true;
+                }
+                let en = core::cmp::min(p.err_len, err_buf.len());
+                let room = JOB_OUT_CAP - j.err_len;
+                let take = core::cmp::min(en, room);
+                if take > 0 {
+                    job_err[idx][j.err_len..j.err_len + take].copy_from_slice(&err_buf[..take]);
+                    j.err_len += take;
+                }
+                if en > take {
+                    j.err_trunc = true;
+                }
+                if p.exited {
+                    j.exited = true;
+                    j.code = p.code;
+                    j.signal = p.signal;
+                    return true;
+                }
+                // Enforce the request timeout when a clock is available.
+                if j.timeout_sec > 0 {
+                    let now = ops.now_us();
+                    if now != 0 && j.started_us != 0
+                        && now.saturating_sub(j.started_us) > (j.timeout_sec as u64) * 1_000_000
+                    {
+                        let _ = ops.proc_kill(pid);
+                        j.timeout_sec = 0;
+                    }
+                }
+            }
+            Err(_) => {
+                let j = &mut jobs[idx];
+                j.exited = true;
+                j.code = -1;
+                return true;
+            }
+        }
+        if !wait {
+            return false;
+        }
+        ops.delay_us(2000);
+    }
+}
+
+fn job_status(jobs: &[Job; MAX_JOBS], idx: usize) -> JobStatus {
+    let j = &jobs[idx];
+    JobStatus {
+        exited: j.exited,
+        code: j.code,
+        signal: j.signal,
+        out_truncated: j.out_trunc,
+        err_truncated: j.err_trunc,
+        out_len: j.out_len,
+        err_len: j.err_len,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_inner(
     ops: &dyn FileOps,
     os_name: &str,
     version: &str,
+    token: &str,
+    authed: &mut bool,
+    jobs: &mut [Job; MAX_JOBS],
+    job_out: &mut [[u8; JOB_OUT_CAP]; MAX_JOBS],
+    job_err: &mut [[u8; JOB_OUT_CAP]; MAX_JOBS],
     frame: Frame<'_>,
     payload: &mut [u8; MAX_RESPONSE],
     data: &mut [u8; MAX_DATA],
 ) -> Option<usize> {
     let mut d = Decoder::new(frame.payload);
     let mut e = Encoder::new(payload);
+
+    if frame.kind == rpc::kind::AUTH {
+        let t = d.blob().unwrap_or(b"");
+        let ok = if token.is_empty() {
+            true
+        } else {
+            t == token.as_bytes() && ops.auth(t) == 0
+        };
+        e.i32(if ok { 0 } else { -13 })?;
+        if ok {
+            *authed = true;
+        }
+        return Some(e.len());
+    }
+    if !*authed {
+        e.i32(-13)?; // EACCES
+        return Some(e.len());
+    }
+
     match frame.kind {
         rpc::kind::PING => Some(0),
         rpc::kind::INFO => {
             e.string(os_name)?;
             e.string(version)?;
+            e.string(ops.arch())?;
+            e.u8(ops.privileged() as u8)?;
+            let list = ops.ops();
+            e.u32(list.len() as u32)?;
+            for op in list {
+                e.string(op)?;
+            }
             Some(e.len())
         }
         rpc::kind::FS_READ => {
@@ -235,11 +521,17 @@ fn dispatch_payload(
                     e.i32(0)?;
                     e.u64(st.size)?;
                     e.u32(st.mode)?;
+                    e.u64(st.mtime_unix)?;
+                    e.u8(st.is_dir as u8)?;
+                    e.u8(st.symlink as u8)?;
                 }
                 Err(rc) => {
                     e.i32(rc)?;
                     e.u64(0)?;
                     e.u32(0)?;
+                    e.u64(0)?;
+                    e.u8(0)?;
+                    e.u8(0)?;
                 }
             }
             Some(e.len())
@@ -257,13 +549,155 @@ fn dispatch_payload(
             }
             Some(e.len())
         }
+        rpc::kind::FS_DELETE => {
+            let path = d.blob()?;
+            let recursive = d.u8().unwrap_or(0) != 0;
+            let rc = ops.delete_file(path, recursive);
+            if rc < 0 {
+                e.i32(rc)?;
+                e.u8(0)?;
+            } else {
+                e.i32(0)?;
+                e.u8(1)?;
+            }
+            Some(e.len())
+        }
         rpc::kind::SHUTDOWN => {
-            let _mode = d.u8();
+            let mode = d.u8().unwrap_or(0);
+            let rc = ops.shutdown(mode);
+            e.i32(rc)?;
+            Some(e.len())
+        }
+        rpc::kind::EXEC => {
+            let req = parse_exec(&mut d)?;
+            match ops.proc_spawn(&req) {
+                Ok(pid) => {
+                    let mut slot = None;
+                    for i in 0..MAX_JOBS {
+                        if !jobs[i].used {
+                            slot = Some(i);
+                            break;
+                        }
+                    }
+                    if slot.is_none() {
+                        for i in 0..MAX_JOBS {
+                            if jobs[i].exited {
+                                slot = Some(i);
+                                break;
+                            }
+                        }
+                    }
+                    let Some(idx) = slot else {
+                        let _ = ops.proc_kill(pid);
+                        e.i32(-12)?;
+                        e.u64(0)?;
+                        return Some(e.len());
+                    };
+                    jobs[idx] = Job {
+                        used: true,
+                        pid,
+                        started_us: ops.now_us(),
+                        timeout_sec: req.timeout_sec,
+                        out_len: 0,
+                        err_len: 0,
+                        out_trunc: false,
+                        err_trunc: false,
+                        exited: false,
+                        code: 0,
+                        signal: 0,
+                    };
+                    e.i32(0)?;
+                    e.u64(pid)?;
+                }
+                Err(rc) => {
+                    e.i32(rc)?;
+                    e.u64(0)?;
+                }
+            }
+            Some(e.len())
+        }
+        rpc::kind::EXEC_STATUS => {
+            let pid = d.u64()?;
+            let Some(idx) = jobs.iter().position(|j| j.used && j.pid == pid) else {
+                encode_job_err(&mut e)?;
+                return Some(e.len());
+            };
+            if !jobs[idx].exited {
+                poll_job(ops, jobs, job_out, job_err, idx, false);
+            }
+            let st = job_status(jobs, idx);
             e.i32(0)?;
+            e.u8(st.exited as u8)?;
+            e.i32(st.code)?;
+            e.i32(st.signal)?;
+            e.blob(&job_out[idx][..st.out_len])?;
+            e.blob(&job_err[idx][..st.err_len])?;
+            e.u8(st.out_truncated as u8)?;
+            e.u8(st.err_truncated as u8)?;
+            Some(e.len())
+        }
+        rpc::kind::JOB => {
+            let pid = d.u64()?;
+            let wait = d.u8().unwrap_or(0) != 0;
+            let Some(idx) = jobs.iter().position(|j| j.used && j.pid == pid) else {
+                encode_job_err(&mut e)?;
+                return Some(e.len());
+            };
+            if !jobs[idx].exited {
+                poll_job(ops, jobs, job_out, job_err, idx, wait);
+            }
+            let st = job_status(jobs, idx);
+            e.i32(0)?;
+            e.string(if st.exited { "exited" } else { "running" })?;
+            e.i32(st.code)?;
+            e.blob(&job_out[idx][..st.out_len])?;
+            e.blob(&job_err[idx][..st.err_len])?;
+            e.u8(st.out_truncated as u8)?;
+            e.u8(st.err_truncated as u8)?;
+            Some(e.len())
+        }
+        rpc::kind::KILL => {
+            let pid = d.u64()?;
+            let rc = ops.proc_kill(pid);
+            e.i32(rc)?;
             Some(e.len())
         }
         _ => None,
     }
+}
+
+fn encode_job_err(e: &mut Encoder<'_>) -> Option<()> {
+    e.i32(-3)?; // ESRCH
+    e.string("")?;
+    e.i32(0)?;
+    e.blob(&[])?;
+    e.blob(&[])?;
+    e.u8(0)?;
+    e.u8(0)?;
+    Some(())
+}
+
+fn parse_exec<'a>(d: &mut Decoder<'a>) -> Option<ExecRequest<'a>> {
+    let shell = d.blob()?;
+    let argc = d.u32()? as usize;
+    if argc > MAX_EXEC_ARGS {
+        return None;
+    }
+    let mut argv: [&[u8]; MAX_EXEC_ARGS] = [&[]; MAX_EXEC_ARGS];
+    for i in 0..argc {
+        argv[i] = d.blob()?;
+    }
+    let cwd = d.blob()?;
+    let envc = d.u32()? as usize;
+    if envc > MAX_EXEC_ENV {
+        return None;
+    }
+    let mut env: [&[u8]; MAX_EXEC_ENV] = [&[]; MAX_EXEC_ENV];
+    for i in 0..envc {
+        env[i] = d.blob()?;
+    }
+    let timeout_sec = d.u32()?;
+    Some(ExecRequest { shell, argv, argc, cwd, env, envc, timeout_sec })
 }
 
 const RESP_SLOTS: usize = 8;

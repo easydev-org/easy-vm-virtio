@@ -69,12 +69,24 @@ struct BarMap {
 	size_t bases[6];
 };
 
+struct EvrpStr {
+	const uint8_t *p;
+	size_t len;
+};
+
 struct FileOpsTable {
 	void *ctx;
 	int32_t (*read_file)(void *, const uint8_t *, size_t, uint64_t, uint8_t *, size_t);
 	int32_t (*write_file)(void *, const uint8_t *, size_t, uint64_t, const uint8_t *, size_t);
-	int32_t (*stat_file)(void *, const uint8_t *, size_t, uint64_t *, uint32_t *);
+	int32_t (*stat_file)(void *, const uint8_t *, size_t, uint64_t *, uint32_t *, uint64_t *, uint8_t *, uint8_t *);
 	int32_t (*list_dir)(void *, const uint8_t *, size_t, uint8_t *, size_t);
+	int32_t (*delete_file)(void *, const uint8_t *, size_t, uint8_t);
+	int32_t (*proc_spawn)(void *, const uint8_t *, size_t, const struct EvrpStr *, size_t,
+	    const uint8_t *, size_t, const struct EvrpStr *, size_t, uint32_t, uint64_t *);
+	int32_t (*proc_poll)(void *, uint64_t, uint8_t *, size_t, size_t *, uint8_t *, size_t, size_t *,
+	    uint8_t *, int32_t *, int32_t *);
+	int32_t (*proc_kill)(void *, uint64_t);
+	int32_t (*shutdown)(void *, uint8_t);
 };
 
 extern int32_t virtio_serial_init_pci(const struct HalTable *hal, const struct BarMap *bars);
@@ -88,6 +100,7 @@ extern void virtio_serial_shutdown(void);
 extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os_name,
     const uint8_t *version);
 extern int32_t virtio_rpc_poll(void);
+extern void virtio_rpc_set_token(const uint8_t *token);
 
 extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern uint64_t virtio_blk_capacity(void);
@@ -403,7 +416,7 @@ ops_write_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off,
 
 static int32_t
 ops_stat_file(void *ctx, const uint8_t *path, size_t plen, uint64_t *size,
-    uint32_t *mode)
+    uint32_t *mode, uint64_t *mtime, uint8_t *is_dir, uint8_t *symlink)
 {
 	char p[512];
 	vnode_t *vp;
@@ -413,16 +426,19 @@ ops_stat_file(void *ctx, const uint8_t *path, size_t plen, uint64_t *size,
 	(void)ctx;
 	if (ev_path(path, plen, p, sizeof (p)) != 0)
 		return (-EINVAL);
-	if ((error = lookupname(p, UIO_SYSSPACE, FOLLOW, NULL, &vp)) != 0)
+	if ((error = lookupname(p, UIO_SYSSPACE, NOFOLLOW, NULL, &vp)) != 0)
 		return (-error);
 	bzero(&va, sizeof (va));
-	va.va_mask = AT_SIZE | AT_MODE | AT_TYPE;
+	va.va_mask = AT_SIZE | AT_MODE | AT_TYPE | AT_MTIME;
 	error = fop_getattr(vp, &va, 0, kcred, NULL);
 	VN_RELE(vp);
 	if (error != 0)
 		return (-error);
 	*size = (uint64_t)va.va_size;
-	*mode = (uint32_t)va.va_mode | (va.va_type == VDIR ? S_IFDIR : S_IFREG);
+	*mode = (uint32_t)va.va_mode | (va.va_type == VDIR ? S_IFDIR : (va.va_type == VLNK ? S_IFLNK : S_IFREG));
+	*mtime = (uint64_t)va.va_mtime.tv_sec;
+	*is_dir = (va.va_type == VDIR) ? 1 : 0;
+	*symlink = (va.va_type == VLNK) ? 1 : 0;
 	return (0);
 }
 
@@ -500,6 +516,7 @@ ops_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out, size_t c
 	bcopy(&count, out, 4);
 	return ((int32_t)pos);
 }
+
 
 static struct FileOpsTable evcore_ops = {
 	.ctx = NULL,

@@ -319,7 +319,7 @@ impl virtio_core::rpc_server::FileOps for MemFs {
     fn stat_file(&self, path: &[u8]) -> Result<virtio_core::rpc_server::Stat, i32> {
         let files = self.files.borrow();
         match files.get(path) {
-            Some(d) => Ok(virtio_core::rpc_server::Stat { size: d.len() as u64, mode: 0o100644 }),
+            Some(d) => Ok(virtio_core::rpc_server::Stat { size: d.len() as u64, mode: 0o100644, ..Default::default() }),
             None => Err(-2),
         }
     }
@@ -369,6 +369,16 @@ fn rpc_call(server: &mut virtio_core::rpc_server::RpcServer, kind: u8, seq: u32,
 
 #[test]
 fn rpc_server_dispatch() {
+    // RpcServer holds ~800 KiB of static-style buffers; give the test thread a larger stack.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(rpc_server_dispatch_inner)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn rpc_server_dispatch_inner() {
     use virtio_core::rpc;
     use virtio_core::rpc_server::RpcServer;
     let fs = MemFs::new();

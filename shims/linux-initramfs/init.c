@@ -27,6 +27,8 @@
 #include <time.h>
 #include <unistd.h>
 
+static void console_write(const char *s);
+
 /* ---- C ABI exported by virtio-core ---- */
 struct DmaBuf {
     uint8_t *virt;
@@ -78,15 +80,28 @@ extern uint8_t virtio_blk_last_status(void);
 extern void virtio_blk_shutdown(void);
 
 /* ---- private RPC server C ABI (from virtio-core) ---- */
+struct EvrpStr {
+    const uint8_t *p;
+    size_t len;
+};
+
 struct FileOpsTable {
     void *ctx;
     int32_t (*read_file)(void *, const uint8_t *, size_t, uint64_t, uint8_t *, size_t);
     int32_t (*write_file)(void *, const uint8_t *, size_t, uint64_t, const uint8_t *, size_t);
-    int32_t (*stat_file)(void *, const uint8_t *, size_t, uint64_t *, uint32_t *);
+    int32_t (*stat_file)(void *, const uint8_t *, size_t, uint64_t *, uint32_t *, uint64_t *, uint8_t *, uint8_t *);
     int32_t (*list_dir)(void *, const uint8_t *, size_t, uint8_t *, size_t);
+    int32_t (*delete_file)(void *, const uint8_t *, size_t, uint8_t);
+    int32_t (*proc_spawn)(void *, const uint8_t *, size_t, const struct EvrpStr *, size_t,
+                          const uint8_t *, size_t, const struct EvrpStr *, size_t, uint32_t, uint64_t *);
+    int32_t (*proc_poll)(void *, uint64_t, uint8_t *, size_t, size_t *, uint8_t *, size_t, size_t *,
+                         uint8_t *, int32_t *, int32_t *);
+    int32_t (*proc_kill)(void *, uint64_t);
+    int32_t (*shutdown)(void *, uint8_t);
 };
 extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os_name, const uint8_t *version);
 extern int32_t virtio_rpc_poll(void);
+extern void virtio_rpc_set_token(const uint8_t *token);
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -117,14 +132,18 @@ static int32_t ops_write_file(void *c, const uint8_t *path, size_t plen, uint64_
     close(fd);
     return n < 0 ? -5 : (int32_t)n;
 }
-static int32_t ops_stat_file(void *c, const uint8_t *path, size_t plen, uint64_t *size, uint32_t *mode) {
+static int32_t ops_stat_file(void *c, const uint8_t *path, size_t plen, uint64_t *size, uint32_t *mode,
+                             uint64_t *mtime, uint8_t *is_dir, uint8_t *symlink) {
     (void)c;
     char p[512];
     if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
     struct stat st;
-    if (stat(p, &st) < 0) return -2;
+    if (lstat(p, &st) < 0) return -2;
     *size = (uint64_t)st.st_size;
     *mode = (uint32_t)st.st_mode;
+    *mtime = (uint64_t)st.st_mtime;
+    *is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+    *symlink = S_ISLNK(st.st_mode) ? 1 : 0;
     return 0;
 }
 static int32_t ops_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *out, size_t cap) {
@@ -151,7 +170,172 @@ static int32_t ops_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *
     memcpy(out, &count, 4);
     return (int32_t)pos;
 }
-static struct FileOpsTable RPC_OPS = { 0, ops_read_file, ops_write_file, ops_stat_file, ops_list_dir };
+#include <sys/wait.h>
+#include <signal.h>
+#include <sys/reboot.h>
+#include <poll.h>
+
+static int32_t ops_delete_file(void *c, const uint8_t *path, size_t plen, uint8_t recursive) {
+    (void)c;
+    char p[512];
+    if (path_from(path, plen, p, sizeof(p)) < 0) return -22;
+    if (recursive) {
+        /* simple recursive delete using opendir/readdir/unlink/rmdir */
+        DIR *d = opendir(p);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL) {
+                if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+                char sub[1024];
+                size_t a = strlen(p), b = strlen(e->d_name);
+                if (a + 1 + b + 1 > sizeof(sub)) continue;
+                memcpy(sub, p, a); sub[a] = '/'; memcpy(sub + a + 1, e->d_name, b + 1);
+                ops_delete_file(c, (const uint8_t *)sub, a + 1 + b, 1);
+            }
+            closedir(d);
+        }
+        return rmdir(p) == 0 ? 0 : -5;
+    }
+    return unlink(p) == 0 ? 0 : -2;
+}
+
+/* ---- process execution primitives (no job table / no output buffering here) ---- */
+
+#define EVRP_MAX_PROCS 16
+struct evrp_proc {
+    int used;
+    uint64_t pid;
+    int out_fd, err_fd;
+    int reaped;
+    int code, sig;
+};
+static struct evrp_proc procs[EVRP_MAX_PROCS];
+
+static struct evrp_proc *proc_find(uint64_t pid) {
+    for (int i = 0; i < EVRP_MAX_PROCS; i++)
+        if (procs[i].used && procs[i].pid == pid) return &procs[i];
+    return NULL;
+}
+
+static void proc_close_fds(struct evrp_proc *p) {
+    if (p->out_fd >= 0) { close(p->out_fd); p->out_fd = -1; }
+    if (p->err_fd >= 0) { close(p->err_fd); p->err_fd = -1; }
+}
+
+static int32_t ops_proc_spawn(void *c, const uint8_t *shell, size_t shell_len,
+                              const struct EvrpStr *argv, size_t argc,
+                              const uint8_t *cwd, size_t cwd_len,
+                              const struct EvrpStr *env, size_t envc,
+                              uint32_t timeout_sec, uint64_t *out_pid) {
+    (void)c; (void)timeout_sec;
+    int ofd[2], efd[2];
+    if (pipe(ofd) < 0) return -12;
+    if (pipe(efd) < 0) { close(ofd[0]); close(ofd[1]); return -12; }
+    char cwd_s[512], shell_s[4096];
+    char *argvs[32]; char *envs[32];
+    if (cwd_len >= sizeof(cwd_s) || shell_len >= sizeof(shell_s)) {
+        close(ofd[0]); close(ofd[1]); close(efd[0]); close(efd[1]); return -22;
+    }
+    memcpy(cwd_s, cwd, cwd_len); cwd_s[cwd_len] = 0;
+    memcpy(shell_s, shell, shell_len); shell_s[shell_len] = 0;
+    size_t n = 0;
+    if (argc > 0) {
+        for (size_t i = 0; i < argc && n < 31; i++) {
+            argvs[n] = (char *)malloc(argv[i].len + 1);
+            memcpy(argvs[n], argv[i].p, argv[i].len); argvs[n][argv[i].len] = 0; n++;
+        }
+        argvs[n] = NULL;
+    } else {
+        argvs[0] = "/bin/sh"; argvs[1] = "-c"; argvs[2] = shell_s; argvs[3] = NULL;
+    }
+    size_t ne = 0;
+    for (size_t i = 0; i < envc && ne < 31; i++) {
+        envs[ne] = (char *)malloc(env[i].len + 1);
+        memcpy(envs[ne], env[i].p, env[i].len); envs[ne][env[i].len] = 0; ne++;
+    }
+    envs[ne] = NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(ofd[0]); close(ofd[1]); close(efd[0]); close(efd[1]); return -12;
+    }
+    if (pid == 0) {
+        dup2(ofd[1], 1); dup2(efd[1], 2);
+        close(ofd[0]); close(ofd[1]); close(efd[0]); close(efd[1]);
+        if (cwd_s[0]) { if (chdir(cwd_s) != 0) _exit(126); }
+        if (ne > 0) execve(argvs[0], argvs, envs);
+        else execv(argvs[0], argvs);
+        _exit(127);
+    }
+    close(ofd[1]); close(efd[1]);
+    /* Non-blocking read ends: proc_poll must never block on a live child with no output. */
+    fcntl(ofd[0], F_SETFL, fcntl(ofd[0], F_GETFL) | O_NONBLOCK);
+    fcntl(efd[0], F_SETFL, fcntl(efd[0], F_GETFL) | O_NONBLOCK);
+    for (int i = 0; i < EVRP_MAX_PROCS; i++) {
+        if (!procs[i].used) {
+            procs[i].used = 1; procs[i].pid = (uint64_t)pid;
+            procs[i].out_fd = ofd[0]; procs[i].err_fd = efd[0];
+            procs[i].reaped = 0; procs[i].code = 0; procs[i].sig = 0;
+            *out_pid = (uint64_t)pid;
+            return 0;
+        }
+    }
+    close(ofd[0]); close(efd[0]);
+    kill(pid, SIGKILL);
+    return -12;
+}
+
+static int32_t ops_proc_poll(void *c, uint64_t pid,
+                             uint8_t *out, size_t outcap, size_t *outlen,
+                             uint8_t *err, size_t errcap, size_t *errlen,
+                             uint8_t *exited, int32_t *code, int32_t *sig) {
+    (void)c;
+    struct evrp_proc *p = proc_find(pid);
+    if (!p) return -3;
+    ssize_t n = 0;
+    size_t o = 0, e = 0;
+    if (p->out_fd >= 0) {
+        n = read(p->out_fd, out, outcap);
+        if (n > 0) o = (size_t)n;
+    }
+    if (p->err_fd >= 0) {
+        n = read(p->err_fd, err, errcap);
+        if (n > 0) e = (size_t)n;
+    }
+    if (!p->reaped) {
+        int st = 0;
+        pid_t r = waitpid((pid_t)pid, &st, WNOHANG);
+        if (r == (pid_t)pid) {
+            p->reaped = 1;
+            if (WIFEXITED(st)) { p->code = WEXITSTATUS(st); p->sig = 0; }
+            else if (WIFSIGNALED(st)) { p->code = -1; p->sig = WTERMSIG(st); }
+        }
+    }
+    if (p->reaped) proc_close_fds(p);
+    *outlen = o; *errlen = e;
+    *exited = (uint8_t)p->reaped;
+    *code = p->code; *sig = p->sig;
+    return 0;
+}
+
+static int32_t ops_proc_kill(void *c, uint64_t pid) {
+    (void)c;
+    struct evrp_proc *p = proc_find(pid);
+    if (!p) return -3;
+    return kill((pid_t)pid, SIGKILL) == 0 ? 0 : -3;
+}
+
+static volatile int rpc_shutdown_mode = -1;
+static int32_t ops_shutdown(void *c, uint8_t mode) {
+    (void)c;
+    /* Reply must reach the host before the guest powers off: defer the reboot to the poll loop. */
+    rpc_shutdown_mode = (int)mode;
+    return 0;
+}
+
+static struct FileOpsTable RPC_OPS = {
+    0, ops_read_file, ops_write_file, ops_stat_file, ops_list_dir,
+    ops_delete_file, ops_proc_spawn, ops_proc_poll, ops_proc_kill, ops_shutdown
+};
 
 /* ---- Hal implementation ---- */
 static int mem_fd = -1;
@@ -162,7 +346,6 @@ static size_t pci_bar_base[6];
 static int pci_mode = 0;
 
 static char *app(char *p, const char *s);
-static void console_write(const char *s);
 static int find_virtio_pci(uint16_t want_did) {
     DIR *d = opendir("/sys/bus/pci/devices");
     if (!d) return -1;
@@ -378,6 +561,7 @@ static char *fmt_hex(char *p, unsigned long long v) {
 static char *app(char *p, const char *s) { while (*s) *p++ = *s++; return p; }
 
 
+static void console_write(const char *s);
 static char rx_buf[8192];
 static size_t rx_len = 0;
 
@@ -563,17 +747,44 @@ after_init:
         }
     }
     if (rpc_mode) {
+        {
+            int cfd = open("/proc/cmdline", O_RDONLY);
+            if (cfd >= 0) {
+                char cb[512]; ssize_t cn = read(cfd, cb, sizeof(cb) - 1); close(cfd);
+                if (cn > 0) {
+                    cb[cn] = 0;
+                    char *t = strstr(cb, "rpc_token=");
+                    if (t) {
+                        t += 10;
+                        char tok[128]; int ti = 0;
+                        while (*t && *t != ' ' && *t != '\n' && ti < 127) tok[ti++] = *t++;
+                        tok[ti] = 0;
+                        virtio_rpc_set_token((const uint8_t *)tok);
+                    }
+                }
+            }
+        }
         virtio_rpc_init(&RPC_OPS, (const uint8_t *)"linux", (const uint8_t *)"fileos-initramfs-1");
         console_write("SHIM: RPC mode\n");
         int loops = 0;
         while (loops++ < 200000) {
             virtio_serial_poll();
-            int sent = virtio_rpc_poll();
-            (void)sent;
+            (void)virtio_rpc_poll();
             usleep(1000);
-            /* Exit when the host closes the port (host sends "quit" is not part of RPC; use timeout). */
+            if (rpc_shutdown_mode >= 0) {
+                /* give the serial TX buffer time to drain the reply */
+                for (int i = 0; i < 200; i++) { virtio_serial_poll(); usleep(1000); }
+                console_write("SHIM: RPC shutdown\n");
+                break;
+            }
         }
         console_write("SHIM: RPC done\n");
+        if (rpc_shutdown_mode >= 0) {
+            sync();
+            if (rpc_shutdown_mode == 2) reboot(RB_AUTOBOOT);
+            else if (rpc_shutdown_mode == 1) reboot(RB_HALT_SYSTEM);
+            else reboot(RB_POWER_OFF);
+        }
         goto done;
     }
 

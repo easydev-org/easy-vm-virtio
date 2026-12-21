@@ -23,6 +23,17 @@
 //! - `FS_STAT` request: `u32 path_len + path`; reply: `i32 status`, `u64 size`, `u32 mode`.
 //! - `FS_LIST` request: `u32 path_len + path`; reply: `i32 status`, `u32 n`, `n * (u32 len + name)`.
 //! - `SHUTDOWN` request: `u8 mode`; reply: `i32 status`.
+//! - `FS_DELETE` request: `u32 path_len + path`, `u8 recursive`; reply: `i32 status`, `u8 removed`.
+//! - `EXEC` request: `blob shell`, `u32 argc`, `argc * blob argv`, `blob cwd`,
+//!   `u32 envc`, `envc * blob env`, `u32 timeout_sec`; reply: `i32 status`, `u64 pid`.
+//! - `EXEC_STATUS` request: `u64 pid`; reply: `i32 status`, `u8 exited`, `i32 exitcode`,
+//!   `i32 signal`, `blob stdout`, `blob stderr`, `u8 out_truncated`, `u8 err_truncated`.
+//! - `JOB` request: `u64 pid`, `u8 wait`; reply: `i32 status`, `blob state` ("running"|"exited"),
+//!   `i32 code`, `blob stdout`, `blob stderr`, `u8 out_truncated`, `u8 err_truncated`.
+//! - `KILL` request: `u64 pid`; reply: `i32 status`.
+//! - `AUTH` request: `blob token`; reply: `i32 status`.
+//! - `INFO` reply also appends `blob arch`, `u8 privileged`, `u32 nops`, `nops * blob op`.
+//! - `FS_STAT` reply also appends `u64 mtime_unix`, `u8 is_dir`, `u8 symlink`.
 
 pub const MAGIC: [u8; 4] = *b"EVRP";
 pub const VERSION: u8 = 1;
@@ -36,6 +47,19 @@ pub mod kind {
     pub const FS_STAT: u8 = 5;
     pub const FS_LIST: u8 = 6;
     pub const SHUTDOWN: u8 = 7;
+    pub const FS_DELETE: u8 = 8;
+    pub const EXEC: u8 = 9;
+    pub const EXEC_STATUS: u8 = 10;
+    pub const JOB: u8 = 11;
+    pub const KILL: u8 = 12;
+    pub const AUTH: u8 = 13;
+}
+
+/// Shutdown modes (same values as the hypervisor agent protocol).
+pub mod shutdown_mode {
+    pub const POWERDOWN: u8 = 0;
+    pub const HALT: u8 = 1;
+    pub const REBOOT: u8 = 2;
 }
 
 /// A decoded frame borrowing its payload.

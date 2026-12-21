@@ -1,15 +1,27 @@
 //! C ABI bridge: run the private [`crate::rpc_server::RpcServer`] over the active virtio-serial
-//! port. Shims call `virtio_rpc_poll()` in their event loop and provide a [`FileOps`] table via
+//! port. Shims call `virtio_rpc_poll()` in their event loop and provide an operations table via
 //! C function pointers.
 //!
-//! The server is ~740 KiB of static buffers. It lives in `.bss` here and is initialised in place
-//! (`RpcServer::init_in_place`) so shims on small kernel stacks never construct it on the stack.
+//! The server (including the job table and output buffers) is over a MiB of static buffers. It
+//! lives in `.bss` here and is initialised in place (`RpcServer::init_in_place`) so shims on
+//! small kernel stacks never construct it on the stack.
 
-use crate::rpc_server::{FileOps, RpcServer, Stat, MAX_RESPONSE};
+use crate::rpc_server::{
+    ExecRequest, FileOps, ProcPoll, RpcServer, Stat, MAX_DATA, MAX_EXEC_ARGS, MAX_EXEC_ENV, MAX_RESPONSE,
+};
 use crate::serial_dev;
 use core::mem::MaybeUninit;
 
-/// C ABI file operations table.
+/// C ABI (ptr, len) string slice.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EvrpStr {
+    pub p: *const u8,
+    pub len: usize,
+}
+
+/// C ABI operations table. The first four file callbacks are mandatory; the rest may be NULL
+/// (operations then return -ENOSYS). Function pointers are stored as `Option` so NULL is safe.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FileOpsTable {
@@ -18,11 +30,59 @@ pub struct FileOpsTable {
     pub read_file: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize, u64, *mut u8, usize) -> i32,
     /// Write `len` bytes at `offset`; returns bytes written or negative error.
     pub write_file: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize, u64, *const u8, usize) -> i32,
-    /// Stat: returns 0 on success and fills `size`/`mode`, or negative error.
-    pub stat_file: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize, *mut u64, *mut u32) -> i32,
+    /// Stat: returns 0 on success and fills `size`/`mode`/`mtime`/`is_dir`/`symlink`.
+    pub stat_file: unsafe extern "C" fn(
+        *mut core::ffi::c_void,
+        *const u8,
+        usize,
+        *mut u64,
+        *mut u32,
+        *mut u64,
+        *mut u8,
+        *mut u8,
+    ) -> i32,
     /// List a directory: writes `u32 count` + entries (`u32 len` + name) into `out`; returns
     /// bytes written or negative error.
     pub list_dir: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize, *mut u8, usize) -> i32,
+    /// Delete a file or directory (recursive when `recursive != 0`).
+    pub delete_file: Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize, u8) -> i32>,
+    /// Spawn a command; on success stores the OS pid and returns 0.
+    pub proc_spawn: Option<
+        unsafe extern "C" fn(
+            *mut core::ffi::c_void,
+            *const u8,
+            usize,
+            *const EvrpStr,
+            usize,
+            *const u8,
+            usize,
+            *const EvrpStr,
+            usize,
+            u32,
+            *mut u64,
+        ) -> i32,
+    >,
+    /// Non-blocking poll: writes available output into `out`/`err`, sets `outlen`/`errlen`,
+    /// `exited`, `code`, `signal`. Returns 0 on success or a negative error (unknown pid).
+    pub proc_poll: Option<
+        unsafe extern "C" fn(
+            *mut core::ffi::c_void,
+            u64,
+            *mut u8,
+            usize,
+            *mut usize,
+            *mut u8,
+            usize,
+            *mut usize,
+            *mut u8,
+            *mut i32,
+            *mut i32,
+        ) -> i32,
+    >,
+    /// Kill a process.
+    pub proc_kill: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64) -> i32>,
+    /// Power management (0 powerdown, 1 halt, 2 reboot).
+    pub shutdown: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u8) -> i32>,
 }
 
 struct TableOps(&'static FileOpsTable);
@@ -41,17 +101,115 @@ impl FileOps for TableOps {
     fn stat_file(&self, path: &[u8]) -> Result<Stat, i32> {
         let mut size = 0u64;
         let mut mode = 0u32;
+        let mut mtime = 0u64;
+        let mut is_dir = 0u8;
+        let mut symlink = 0u8;
         let rc = unsafe {
-            (self.0.stat_file)(self.0.ctx, path.as_ptr(), path.len(), &mut size, &mut mode)
+            (self.0.stat_file)(
+                self.0.ctx,
+                path.as_ptr(),
+                path.len(),
+                &mut size,
+                &mut mode,
+                &mut mtime,
+                &mut is_dir,
+                &mut symlink,
+            )
         };
         if rc < 0 {
             Err(rc)
         } else {
-            Ok(Stat { size, mode })
+            Ok(Stat { size, mode, mtime_unix: mtime, is_dir: is_dir != 0, symlink: symlink != 0 })
         }
     }
     fn list_dir(&self, path: &[u8], out: &mut [u8]) -> i32 {
         unsafe { (self.0.list_dir)(self.0.ctx, path.as_ptr(), path.len(), out.as_mut_ptr(), out.len()) }
+    }
+    fn delete_file(&self, path: &[u8], recursive: bool) -> i32 {
+        match self.0.delete_file {
+            Some(f) => unsafe { f(self.0.ctx, path.as_ptr(), path.len(), recursive as u8) },
+            None => -38,
+        }
+    }
+    fn proc_spawn(&self, req: &ExecRequest<'_>) -> Result<u64, i32> {
+        let Some(f) = self.0.proc_spawn else { return Err(-38) };
+        let mut argv = [EvrpStr { p: core::ptr::null(), len: 0 }; MAX_EXEC_ARGS];
+        for i in 0..req.argc {
+            argv[i] = EvrpStr { p: req.argv[i].as_ptr(), len: req.argv[i].len() };
+        }
+        let mut env = [EvrpStr { p: core::ptr::null(), len: 0 }; MAX_EXEC_ENV];
+        for i in 0..req.envc {
+            env[i] = EvrpStr { p: req.env[i].as_ptr(), len: req.env[i].len() };
+        }
+        let mut pid = 0u64;
+        let rc = unsafe {
+            f(
+                self.0.ctx,
+                req.shell.as_ptr(),
+                req.shell.len(),
+                argv.as_ptr(),
+                req.argc,
+                req.cwd.as_ptr(),
+                req.cwd.len(),
+                env.as_ptr(),
+                req.envc,
+                req.timeout_sec,
+                &mut pid,
+            )
+        };
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok(pid)
+        }
+    }
+    fn proc_poll(&self, pid: u64, out: &mut [u8], err: &mut [u8]) -> Result<ProcPoll, i32> {
+        let Some(f) = self.0.proc_poll else { return Err(-38) };
+        let mut outlen = 0usize;
+        let mut errlen = 0usize;
+        let mut exited = 0u8;
+        let mut code = 0i32;
+        let mut signal = 0i32;
+        let outcap = core::cmp::min(out.len(), MAX_DATA);
+        let errcap = core::cmp::min(err.len(), MAX_DATA);
+        let rc = unsafe {
+            f(
+                self.0.ctx,
+                pid,
+                out.as_mut_ptr(),
+                outcap,
+                &mut outlen,
+                err.as_mut_ptr(),
+                errcap,
+                &mut errlen,
+                &mut exited,
+                &mut code,
+                &mut signal,
+            )
+        };
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok(ProcPoll {
+                out_len: core::cmp::min(outlen, outcap),
+                err_len: core::cmp::min(errlen, errcap),
+                exited: exited != 0,
+                code,
+                signal,
+            })
+        }
+    }
+    fn proc_kill(&self, pid: u64) -> i32 {
+        match self.0.proc_kill {
+            Some(f) => unsafe { f(self.0.ctx, pid) },
+            None => -38,
+        }
+    }
+    fn shutdown(&self, mode: u8) -> i32 {
+        match self.0.shutdown {
+            Some(f) => unsafe { f(self.0.ctx, mode) },
+            None => -38,
+        }
     }
 }
 
@@ -59,8 +217,25 @@ static mut OPS: Option<FileOpsTable> = None;
 static mut OPS_STATIC: Option<TableOps> = None;
 static mut SERVER_MEM: MaybeUninit<RpcServer<'static>> = MaybeUninit::uninit();
 static mut SERVER_READY: bool = false;
+static mut TOKEN: [u8; 256] = [0; 256];
+static mut TOKEN_LEN: usize = 0;
 static mut RX: [u8; MAX_RESPONSE] = [0; MAX_RESPONSE];
 static mut TX: [u8; MAX_RESPONSE] = [0; MAX_RESPONSE];
+
+/// C ABI: set the shared secret required by AUTH (NUL-terminated; empty disables auth).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_rpc_set_token(token: *const u8) {
+    if token.is_null() {
+        TOKEN_LEN = 0;
+        return;
+    }
+    let mut n = 0usize;
+    while *token.add(n) != 0 && n < 255 {
+        n += 1;
+    }
+    core::ptr::copy_nonoverlapping(token, core::ptr::addr_of_mut!(TOKEN) as *mut u8, n);
+    TOKEN_LEN = n;
+}
 
 /// C ABI: initialise the RPC server. `os_name` and `version` are NUL-terminated strings.
 #[no_mangle]
@@ -74,8 +249,10 @@ pub unsafe extern "C" fn virtio_rpc_init(ops: *const FileOpsTable, os_name: *con
     let adapter: &'static TableOps = (*core::ptr::addr_of!(OPS_STATIC)).as_ref().unwrap();
     let os = cstr(os_name);
     let ver = cstr(version);
+    let tok_bytes = core::slice::from_raw_parts(core::ptr::addr_of!(TOKEN) as *const u8, TOKEN_LEN);
+    let tok = core::str::from_utf8(tok_bytes).unwrap_or("");
     let dst = core::ptr::addr_of_mut!(SERVER_MEM) as *mut RpcServer<'static>;
-    RpcServer::init_in_place(dst, adapter, os, ver);
+    RpcServer::init_in_place(dst, adapter, os, ver, tok);
     SERVER_READY = true;
     0
 }

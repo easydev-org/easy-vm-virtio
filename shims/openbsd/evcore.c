@@ -69,12 +69,24 @@ struct BarMap {
 	size_t bases[6];
 };
 
+struct EvrpStr {
+	const uint8_t *p;
+	size_t len;
+};
+
 struct FileOpsTable {
 	void *ctx;
 	int32_t (*read_file)(void *, const uint8_t *, size_t, uint64_t, uint8_t *, size_t);
 	int32_t (*write_file)(void *, const uint8_t *, size_t, uint64_t, const uint8_t *, size_t);
-	int32_t (*stat_file)(void *, const uint8_t *, size_t, uint64_t *, uint32_t *);
+	int32_t (*stat_file)(void *, const uint8_t *, size_t, uint64_t *, uint32_t *, uint64_t *, uint8_t *, uint8_t *);
 	int32_t (*list_dir)(void *, const uint8_t *, size_t, uint8_t *, size_t);
+	int32_t (*delete_file)(void *, const uint8_t *, size_t, uint8_t);
+	int32_t (*proc_spawn)(void *, const uint8_t *, size_t, const struct EvrpStr *, size_t,
+	    const uint8_t *, size_t, const struct EvrpStr *, size_t, uint32_t, uint64_t *);
+	int32_t (*proc_poll)(void *, uint64_t, uint8_t *, size_t, size_t *, uint8_t *, size_t, size_t *,
+	    uint8_t *, int32_t *, int32_t *);
+	int32_t (*proc_kill)(void *, uint64_t);
+	int32_t (*shutdown)(void *, uint8_t);
 };
 
 extern int32_t virtio_serial_init_pci(const struct HalTable *hal, const struct BarMap *bars);
@@ -88,6 +100,7 @@ extern void virtio_serial_shutdown(void);
 extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os_name,
     const uint8_t *version);
 extern int32_t virtio_rpc_poll(void);
+extern void virtio_rpc_set_token(const uint8_t *token);
 
 extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern uint64_t virtio_blk_capacity(void);
@@ -379,7 +392,7 @@ out:
 
 static int32_t
 ops_stat_file(void *ctx, const uint8_t *path, size_t plen, uint64_t *size,
-    uint32_t *mode)
+    uint32_t *mode, uint64_t *mtime, uint8_t *is_dir, uint8_t *symlink)
 {
 	struct vnode *vp = NULL;
 	struct proc *p = curproc;
@@ -406,6 +419,9 @@ ops_stat_file(void *ctx, const uint8_t *path, size_t plen, uint64_t *size,
 	}
 	*size = (uint64_t)sb.st_size;
 	*mode = (uint32_t)sb.st_mode;
+	*mtime = (uint64_t)sb.st_mtime;
+	*is_dir = S_ISDIR(sb.st_mode) ? 1 : 0;
+	*symlink = S_ISLNK(sb.st_mode) ? 1 : 0;
 	ret = 0;
 out:
 	KERNEL_UNLOCK();
@@ -502,6 +518,7 @@ out:
 	KERNEL_UNLOCK();
 	return (ret);
 }
+
 
 static struct FileOpsTable evcore_ops = {
 	.ctx = NULL,
