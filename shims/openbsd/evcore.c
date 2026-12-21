@@ -13,6 +13,8 @@
  * using kernel VFS calls (NDINIT+vn_open / vn_rdwr / VOP_GETATTR / VOP_READDIR / vn_close).
  */
 #include <sys/param.h>
+#include <sys/reboot.h>
+#include <sys/signalvar.h>
 #include <sys/systm.h>
 #include <sys/device.h>
 #include <sys/kernel.h>
@@ -394,12 +396,23 @@ out:
 }
 
 
+static volatile int evcore_shutdown_mode = -1;
+
+static int32_t
+ops_shutdown(void *ctx, uint8_t mode)
+{
+	(void)ctx;
+	evcore_shutdown_mode = (int)mode;
+	return (0);
+}
+
 static struct FileOpsTable evcore_ops = {
 	.ctx = NULL,
 	.read_file = ops_read_file,
 	.write_file = ops_write_file,
 	.stat_file = ops_stat_file,
 	.list_dir = ops_list_dir,
+	.shutdown = ops_shutdown,
 };
 
 /* ---- polling kthread ---- */
@@ -412,6 +425,11 @@ evcore_poll_thread(void *arg)
 	while (!sc->stopped) {
 		virtio_serial_poll();
 		(void)virtio_rpc_poll();
+		if (evcore_shutdown_mode >= 0) {
+			delay(200000);
+			prsignal(initprocess, SIGUSR1);
+			delay(500000);
+		}
 		tsleep_nsec(sc, PWAIT, "evcore", 1000000);
 	}
 	kthread_exit(0);

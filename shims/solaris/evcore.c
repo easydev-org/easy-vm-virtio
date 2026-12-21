@@ -43,6 +43,8 @@
 #include <sys/ddidevmap.h>
 #include <sys/sysmacros.h>
 #include <sys/param.h>
+#include <sys/reboot.h>
+#include <sys/uadmin.h>
 
 #include "evcore_abi.h"
 
@@ -300,17 +302,17 @@ ops_stat_file(void *ctx, const uint8_t *path, size_t plen, uint64_t *size,
 	(void)ctx;
 	if (ev_path(path, plen, p, sizeof (p)) != 0)
 		return (-EINVAL);
-	if ((error = lookupname(p, UIO_SYSSPACE, NOFOLLOW, NULL, &vp)) != 0)
+	if ((error = lookupname(p, UIO_SYSSPACE, FOLLOW, NULL, &vp)) != 0)
 		return (-error);
 	bzero(&va, sizeof (va));
-	va.va_mask = AT_SIZE | AT_MODE | AT_TYPE | AT_MTIME;
+	va.va_mask = AT_SIZE | AT_MODE | AT_TYPE;
 	error = fop_getattr(vp, &va, 0, kcred, NULL);
 	VN_RELE(vp);
 	if (error != 0)
 		return (-error);
 	*size = (uint64_t)va.va_size;
 	*mode = (uint32_t)va.va_mode | (va.va_type == VDIR ? S_IFDIR : (va.va_type == VLNK ? S_IFLNK : S_IFREG));
-	*mtime = (uint64_t)va.va_mtime.tv_sec;
+	*mtime = 0;
 	*is_dir = (va.va_type == VDIR) ? 1 : 0;
 	*symlink = (va.va_type == VLNK) ? 1 : 0;
 	return (0);
@@ -388,12 +390,23 @@ ops_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out, size_t c
 }
 
 
+static volatile int evcore_shutdown_mode = -1;
+
+static int32_t
+ops_shutdown(void *ctx, uint8_t mode)
+{
+	(void)ctx;
+	evcore_shutdown_mode = (int)mode;
+	return (0);
+}
+
 static struct FileOpsTable evcore_ops = {
 	.ctx = NULL,
 	.read_file = ops_read_file,
 	.write_file = ops_write_file,
 	.stat_file = ops_stat_file,
 	.list_dir = ops_list_dir,
+	.shutdown = ops_shutdown,
 };
 
 /* ---- polling taskq ---- */
@@ -417,6 +430,15 @@ evcore_poll_loop(void *arg)
 		mutex_exit(&st->lock);
 		virtio_serial_poll();
 		(void) virtio_rpc_poll();
+		if (evcore_shutdown_mode >= 0) {
+			delay(drv_usectohz(200000));
+			if (evcore_shutdown_mode == 2)
+				(void) kadmin(A_REBOOT, AD_BOOT, NULL, kcred);
+			else if (evcore_shutdown_mode == 1)
+				(void) kadmin(A_SHUTDOWN, AD_HALT, NULL, kcred);
+			else
+				(void) kadmin(A_SHUTDOWN, AD_POWEROFF, NULL, kcred);
+		}
 		delay(drv_usectohz(1000));
 	}
 }
