@@ -84,6 +84,8 @@ struct evcore_softc {
 
 	int attached;
 	int stopped;
+	int blk_mode;
+	int rng_mode;
 	int port;
 	thread_t td;
 	/* simple serialisation of the single poll thread vs detach */
@@ -983,10 +985,13 @@ evcore_probe(device_t dev)
 {
 	if (pci_get_vendor(dev) != 0x1af4)
 		return (ENXIO);
-	if (pci_get_device(dev) != 0x1043 && pci_get_device(dev) != 0x1042)
+	if (pci_get_device(dev) != 0x1043 && pci_get_device(dev) != 0x1042 &&
+	    pci_get_device(dev) != 0x1044)
 		return (ENXIO);
 	if (pci_get_device(dev) == 0x1042)
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-blk");
+	else if (pci_get_device(dev) == 0x1044)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-rng");
 	else
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-serial");
 	return (BUS_PROBE_DEFAULT);
@@ -1121,6 +1126,23 @@ evcore_attach(device_t dev)
 		    t.rn, t.wn, t.fl, t.rn2, t.data);
 		device_printf(dev, t.pass ? "BLK_TEST PASS\n" : "BLK_TEST FAIL\n");
 		sc->attached = 1;
+		sc->blk_mode = 1;
+		return (0);
+	}
+	if (pci_get_device(dev) == 0x1044) {
+		struct EvRngTest t;
+
+		ev_rng_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_rng_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "rng feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x\n",
+		    (unsigned long long)t.feats, t.n1, t.n2,
+		    t.data[0], t.data[1], t.data[2], t.data[3]);
+		device_printf(dev, t.pass ? "RNG_TEST PASS\n" : "RNG_TEST FAIL\n");
+		sc->attached = 1;
+		sc->rng_mode = 1;
 		return (0);
 	}
 
@@ -1177,7 +1199,10 @@ evcore_detach(device_t dev)
 	wakeup(sc);
 	sc->attached = 0;
 	sc->port = 0;
-	virtio_serial_shutdown();
+	if (!sc->blk_mode && !sc->rng_mode)
+		virtio_serial_shutdown();
+	sc->blk_mode = 0;
+	sc->rng_mode = 0;
 	evcore_unmap_bars(sc);
 	if (sc->dma_va != NULL) {
 		bus_dmamem_free(sc->dmat, sc->dma_va, sc->dmap);

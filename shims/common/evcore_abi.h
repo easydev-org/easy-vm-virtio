@@ -78,6 +78,12 @@ extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os
 extern int32_t virtio_rpc_poll(void);
 extern void virtio_rpc_set_token(const uint8_t *token);
 
+extern int32_t virtio_rng_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_rng_init(const struct HalTable *hal, size_t base);
+extern int32_t virtio_rng_read(uint8_t *buf, size_t len);
+extern uint64_t virtio_rng_features(void);
+extern void virtio_rng_shutdown(void);
+
 extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern uint64_t virtio_blk_capacity(void);
 extern uint32_t virtio_blk_block_size(void);
@@ -222,6 +228,49 @@ static inline void ev_blk_selftest(const struct HalTable *hal, const struct BarM
 		r->data[i] = (char)cmp[i];
 	r->pass = (r->rn == 512 && r->wn == 512 && r->fl == 0 && r->rn2 == 512 && r->match);
 	virtio_blk_shutdown();
+}
+
+/* ---- shared virtio-rng self-test ---- */
+
+struct EvRngTest {
+	int32_t init_rc;
+	uint64_t feats;
+	int32_t n1, n2;
+	int nonzero;
+	int differ;
+	int pass;
+	uint8_t data[8];
+};
+
+static inline void ev_rng_selftest(const struct HalTable *hal, const struct BarMap *bars,
+    struct EvRngTest *r)
+{
+	uint8_t a[32], b[32];
+
+	r->init_rc = virtio_rng_init_pci(hal, bars);
+	if (r->init_rc != 0) {
+		r->pass = 0;
+		return;
+	}
+	r->feats = virtio_rng_features();
+	for (int i = 0; i < 32; i++) {
+		a[i] = 0;
+		b[i] = 0;
+	}
+	r->n1 = virtio_rng_read(a, sizeof (a));
+	r->n2 = virtio_rng_read(b, sizeof (b));
+	r->nonzero = 0;
+	for (int i = 0; i < 32; i++)
+		if (a[i] != 0 || b[i] != 0)
+			r->nonzero = 1;
+	r->differ = 0;
+	for (int i = 0; i < 32; i++)
+		if (a[i] != b[i])
+			r->differ = 1;
+	for (int i = 0; i < 8; i++)
+		r->data[i] = a[i];
+	r->pass = (r->n1 == 32 && r->n2 == 32 && r->nonzero && r->differ);
+	virtio_rng_shutdown();
 }
 
 #endif /* EVCORE_ABI_H */

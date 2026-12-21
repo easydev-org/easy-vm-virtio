@@ -65,6 +65,7 @@ struct evcore_softc {
 	int attached;
 	int port;
 	int blk_mode;
+	int rng_mode;
 	struct proc *kproc;
 };
 
@@ -772,11 +773,15 @@ evcore_probe(device_t dev)
 	did = pci_get_device(dev);
 	if (vid != 0x1af4)
 		return (ENXIO);
-	/* Modern non-transitional virtio-blk: 0x1040 + 2 = 0x1042; virtio-serial: 0x1043. */
-	if (did != 0x1043 && did != 0x1042)
+	/* Modern non-transitional virtio-blk: 0x1040 + 2 = 0x1042; virtio-serial: 0x1043; virtio-rng: 0x1044. */
+	if (did != 0x1043 && did != 0x1042 && did != 0x1044)
 		return (ENXIO);
 	if (did == 0x1042) {
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-blk");
+		return (BUS_PROBE_SPECIFIC);
+	}
+	if (did == 0x1044) {
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-rng");
 		return (BUS_PROBE_SPECIFIC);
 	}
 	device_set_desc(dev, "easy-vm-virtio Rust core virtio-serial");
@@ -918,6 +923,23 @@ evcore_attach(device_t dev)
 		return (0);
 	}
 
+	if (pci_get_device(dev) == 0x1044) {
+		struct EvRngTest t;
+
+		ev_rng_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_rng_init_pci failed rc=%d\n", t.init_rc);
+			evcore_unmap_bars(sc);
+			return (ENXIO);
+		}
+		device_printf(dev, "rng feats=0x%jx n1=%d n2=%d data=%02x%02x%02x%02x\n",
+		    (uintmax_t)t.feats, t.n1, t.n2, t.data[0], t.data[1], t.data[2], t.data[3]);
+		device_printf(dev, t.pass ? "RNG_TEST PASS\n" : "RNG_TEST FAIL\n");
+		evcore_unmap_bars(sc);
+		sc->rng_mode = 1;
+		return (0);
+	}
+
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
 	if (rc != 0) {
 		device_printf(dev, "virtio_serial_init_pci failed rc=%d\n", rc);
@@ -964,7 +986,9 @@ evcore_detach(device_t dev)
 	struct evcore_softc *sc = device_get_softc(dev);
 
 	sc->attached = 0;
-	if (sc->blk_mode) {
+	if (sc->blk_mode || sc->rng_mode) {
+		sc->blk_mode = 0;
+		sc->rng_mode = 0;
 		evcore_sc = NULL;
 		evcore_unmap_bars(sc);
 		return (0);
@@ -1016,6 +1040,13 @@ evcore_modevent(module_t mod, int what, void *arg)
 			error = device_detach(dev);
 			if (error != 0)
 				printf("evcore: cannot detach in-tree virtio_pci(blk): %d\n",
+				    error);
+		}
+		dev = pci_find_device(0x1af4, 0x1044);
+		if (dev != NULL && device_is_attached(dev)) {
+			error = device_detach(dev);
+			if (error != 0)
+				printf("evcore: cannot detach in-tree virtio_pci(rng): %d\n",
 				    error);
 		}
 		return (0);

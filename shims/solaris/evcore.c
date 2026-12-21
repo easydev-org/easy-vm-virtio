@@ -72,6 +72,7 @@ struct evcore_state {
 	uint64_t dma_pa;
 	int attached;
 	int stopped;
+	int rng_mode;
 	int port;
 	ddi_taskq_t *tq;
 	kmutex_t lock;
@@ -623,7 +624,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	vid = pci_config_get16(st->pci_h, PCI_CONF_VENID);
 	did = pci_config_get16(st->pci_h, PCI_CONF_DEVID);
 	cmn_err(CE_NOTE, "evcore: vendor=%x device=%x", vid, did);
-	if (vid != 0x1af4 || did != 0x1043) {
+	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1044)) {
 		pci_config_teardown(&st->pci_h);
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_FAILURE);
@@ -680,6 +681,31 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	bzero(&bars, sizeof (bars));
 	for (i = 0; i < EVCORE_BARS; i++)
 		bars.bases[i] = (size_t)st->bars[i].va;
+
+	if (did == 0x1044) {
+		struct EvRngTest t;
+
+		ev_rng_selftest(&st->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			cmn_err(CE_WARN, "evcore: rng virtio_rng_init_pci failed rc=%d", t.init_rc);
+			goto fail;
+		}
+		cmn_err(CE_NOTE, "evcore: rng feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x",
+		    (unsigned long long)t.feats, t.n1, t.n2,
+		    t.data[0], t.data[1], t.data[2], t.data[3]);
+		cmn_err(CE_NOTE, t.pass ? "evcore: RNG_TEST PASS" : "evcore: RNG_TEST FAIL");
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->rng_mode = 1;
+		st->attached = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
 
 	rc = virtio_serial_init_pci(&st->hal, &bars);
 	if (rc != 0) {
@@ -747,6 +773,13 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		return (DDI_FAILURE);
 	st = &evcore_states[inst];
 	mutex_enter(&evcore_attach_lock);
+	if (st->rng_mode) {
+		st->rng_mode = 0;
+		st->attached = 0;
+		evcore_ndev--;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
 	if (st->tq != NULL) {
 		mutex_enter(&st->lock);
 		st->attached = 0;
@@ -783,10 +816,11 @@ evcore_getinfo(dev_info_t *dip, ddi_info_cmd_t infocmd, void *arg, void **result
 }
 
 
-/* ---- direct virtio-blk probe (bypassing driver binding) ---- */
+/* ---- direct virtio-blk / virtio-rng probe (bypassing driver binding) ---- */
 
 struct evcore_blk_walk {
 	dev_info_t *dip;
+	int want_did;
 };
 
 static int
@@ -801,7 +835,7 @@ evcore_blk_walk_cb(dev_info_t *dip, void *arg)
 		return (DDI_WALK_CONTINUE);
 	did = ddi_prop_get_int(DDI_DEV_T_ANY, dip, DDI_PROP_DONTPASS,
 	    "device-id", -1);
-	if (did == 0x1042) {
+	if (did == w->want_did) {
 		w->dip = dip;
 		return (DDI_WALK_TERMINATE);
 	}
@@ -813,7 +847,7 @@ evcore_blk_probe(dev_info_t *dip)
 {
 	static struct evcore_state bst;
 	struct BarMap bars;
-	int i;
+	int i, did;
 
 	bzero(&bst, sizeof (bst));
 	bst.dip = dip;
@@ -821,6 +855,7 @@ evcore_blk_probe(dev_info_t *dip)
 		cmn_err(CE_WARN, "evcore: blk pci_config_setup failed");
 		return;
 	}
+	did = pci_config_get16(bst.pci_h, PCI_CONF_DEVID);
 	if (ev_map_bars(&bst) != DDI_SUCCESS) {
 		pci_config_teardown(&bst.pci_h);
 		return;
@@ -851,7 +886,19 @@ evcore_blk_probe(dev_info_t *dip)
 	for (i = 0; i < EVCORE_BARS; i++)
 		bars.bases[i] = (size_t)bst.bars[i].va;
 
-	{
+	if (did == 0x1044) {
+		struct EvRngTest t;
+
+		ev_rng_selftest(&bst.hal, &bars, &t);
+		if (t.init_rc != 0) {
+			cmn_err(CE_WARN, "evcore: rng virtio_rng_init_pci failed");
+			goto out;
+		}
+		cmn_err(CE_NOTE, "evcore: rng feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x",
+		    (unsigned long long)t.feats, t.n1, t.n2,
+		    t.data[0], t.data[1], t.data[2], t.data[3]);
+		cmn_err(CE_NOTE, t.pass ? "evcore: RNG_TEST PASS" : "evcore: RNG_TEST FAIL");
+	} else {
 		struct EvBlkTest t;
 
 		ev_blk_selftest(&bst.hal, &bars, "BLK-WRITE-TEST-SOLARIS", &t);
@@ -915,6 +962,7 @@ _init(void)
 		struct evcore_blk_walk w;
 
 		w.dip = NULL;
+		w.want_did = 0x1042;
 		ddi_walk_devs(ddi_root_node(), evcore_blk_walk_cb, &w);
 		if (w.dip != NULL)
 			evcore_blk_probe(w.dip);

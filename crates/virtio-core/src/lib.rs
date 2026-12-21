@@ -38,6 +38,8 @@ pub mod serial;
 pub mod serial_dev;
 pub mod blk;
 pub mod blk_dev;
+pub mod rng;
+pub mod rng_dev;
 pub mod vsock;
 
 /// Virtio device type IDs (virtio spec).

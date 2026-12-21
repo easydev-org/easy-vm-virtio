@@ -16,8 +16,11 @@ Windows, macOS DriverKit).
   - `pci.rs` — virtio-pci **modern** transport (capability parsing, BAR map, notify)
   - `device.rs` — generic virtio device state machine and feature negotiation
   - `serial.rs` / `serial_dev.rs` — virtio-serial/console protocol + MMIO device driver with C ABI
+  - `blk.rs` / `blk_dev.rs` — virtio-blk protocol + PCI/MMIO device driver with C ABI
+  - `rng.rs` / `rng_dev.rs` — virtio-rng protocol + PCI/MMIO device driver with C ABI
+  - `serial_rpc.rs` / `rpc_server.rs` — in-kernel EVRP RPC server (files + jobs)
   - `vsock.rs` — virtio-vsock wire protocol (header, credits, stream state machine)
-  - `rpc.rs` — private "extra" host↔guest frame protocol (agent replacement candidate)
+  - `rpc.rs` — private "extra" host↔guest frame protocol (EVRP, replaces the userspace agent)
 - `shims/linux-initramfs/` — Phase-1 Linux shim: static musl `init` + QEMU microvm/q35 tests
   (`qemu_test.py` for the raw port, `rpc_test.py` for the private RPC protocol; `PCI=1` selects
   the virtio-pci modern transport on q35).

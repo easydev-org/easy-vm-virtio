@@ -80,6 +80,8 @@ struct evcore_softc {
 
 	int attached;
 	int stopped;
+	int blk_mode;
+	int rng_mode;
 	int port;
 	struct proc *kproc;
 
@@ -1210,7 +1212,8 @@ evcore_match(struct device *parent, void *match, void *aux)
 	if (PCI_VENDOR(pa->pa_id) != PCI_VENDOR_QUMRANET)
 		return (0);
 	if (PCI_PRODUCT(pa->pa_id) != 0x1043 &&
-	    PCI_PRODUCT(pa->pa_id) != 0x1042)
+	    PCI_PRODUCT(pa->pa_id) != 0x1042 &&
+	    PCI_PRODUCT(pa->pa_id) != 0x1044)
 		return (0);
 	/* Beat the generic virtio_pci / vioblk drivers (return 1) for our functions. */
 	return (2);
@@ -1270,6 +1273,22 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		printf("evcore: blk read0=%d write=%d flush=%d readback=%d data=%.24s\n",
 		    t.rn, t.wn, t.fl, t.rn2, t.data);
 		printf(t.pass ? "evcore: BLK_TEST PASS\n" : "evcore: BLK_TEST FAIL\n");
+		sc->blk_mode = 1;
+		return;
+	}
+	if (PCI_PRODUCT(pa->pa_id) == 0x1044) {
+		struct EvRngTest t;
+
+		ev_rng_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_rng_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: rng feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x\n",
+		    (unsigned long long)t.feats, t.n1, t.n2,
+		    t.data[0], t.data[1], t.data[2], t.data[3]);
+		printf(t.pass ? "evcore: RNG_TEST PASS\n" : "evcore: RNG_TEST FAIL\n");
+		sc->rng_mode = 1;
 		return;
 	}
 

@@ -84,6 +84,7 @@ struct evcore_state {
 	int attached;
 	int stopped;
 	int blk_mode;
+	int rng_mode;
 	int port;
 	ddi_taskq_t *tq;
 	kmutex_t lock;
@@ -1410,7 +1411,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	vid = pci_config_get16(st->pci_h, PCI_CONF_VENID);
 	did = pci_config_get16(st->pci_h, PCI_CONF_DEVID);
 	dev_err(dip, CE_NOTE, "vendor=%x device=%x", vid, did);
-	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042)) {
+	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042 && did != 0x1044)) {
 		pci_config_teardown(&st->pci_h);
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_FAILURE);
@@ -1464,6 +1465,30 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		}
 		pci_config_teardown(&st->pci_h);
 		st->blk_mode = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
+
+	if (did == 0x1044) {
+		struct EvRngTest t;
+
+		ev_rng_selftest(&st->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			dev_err(dip, CE_WARN, "virtio_rng_init_pci failed rc=%d", t.init_rc);
+			goto fail;
+		}
+		dev_err(dip, CE_NOTE, "rng feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x",
+		    (unsigned long long)t.feats, t.n1, t.n2,
+		    t.data[0], t.data[1], t.data[2], t.data[3]);
+		dev_err(dip, CE_NOTE, t.pass ? "RNG_TEST PASS" : "RNG_TEST FAIL");
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->rng_mode = 1;
 		evcore_ndev++;
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
@@ -1533,8 +1558,9 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		return (DDI_FAILURE);
 	st = &evcore_states[inst];
 	mutex_enter(&evcore_attach_lock);
-	if (st->blk_mode) {
+	if (st->blk_mode || st->rng_mode) {
 		st->blk_mode = 0;
+		st->rng_mode = 0;
 		evcore_ndev--;
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);

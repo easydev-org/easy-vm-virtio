@@ -359,6 +359,12 @@ static int pci_open(uint16_t want_did) {
     }
     return 0;
 }
+/* Unbind the device from any in-kernel driver so the Rust core can drive it. */
+static void pci_unbind(const char *bdf) {
+    const char *drv = "/sys/bus/pci/drivers/virtio-pci/unbind";
+    int f = open(drv, O_WRONLY);
+    if (f >= 0) { write(f, bdf, strlen(bdf)); close(f); }
+}
 /* Map the page containing `addr` and return the virtual pointer; MMIO accesses are within one
  * 4 KiB page per BAR/slot in this test. */
 static uint8_t *map_page(size_t addr) {
@@ -537,6 +543,46 @@ int main(void) {
     }
     char line[128];
     {
+        int rcfd = open("/proc/cmdline", O_RDONLY);
+        if (rcfd >= 0) {
+            char cb[512]; ssize_t cn = read(rcfd, cb, sizeof(cb) - 1); close(rcfd);
+            if (cn > 0) {
+                cb[cn] = 0;
+                if (strstr(cb, "rng=1")) {
+                    if (pci_open(0x1044) < 0) { console_write("SHIM: no virtio-rng pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap brng;
+                    for (int i = 0; i < 6; i++) brng.bases[i] = pci_bar_base[i];
+                    struct EvRngTest t;
+                    ev_rng_selftest(&HAL, &brng, &t);
+                    if (t.init_rc != 0) {
+                        char *p = line; p = app(p, "SHIM: rng init rc="); p = fmt_u64(p, (unsigned long long)(-t.init_rc)); p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                        goto done;
+                    }
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: rng feats=0x"); p = fmt_hex(p, (unsigned long long)t.feats);
+                        p = app(p, " n1="); p = fmt_u64(p, (unsigned long long)t.n1);
+                        p = app(p, " n2="); p = fmt_u64(p, (unsigned long long)t.n2);
+                        p = app(p, " data="); p = fmt_hex(p, (unsigned long long)t.data[0]);
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                    }
+                    console_write(t.pass ? "SHIM: RNG_TEST PASS\n" : "SHIM: RNG_TEST FAIL\n");
+                    goto done;
+                }
+            }
+        }
+    }
+    {
         int bcfd = open("/proc/cmdline", O_RDONLY);
         if (bcfd >= 0) {
             char cb[512]; ssize_t cn = read(bcfd, cb, sizeof(cb) - 1); close(bcfd);
@@ -544,6 +590,10 @@ int main(void) {
                 cb[cn] = 0;
                 if (strstr(cb, "blk=1")) {
                     if (pci_open(0x1042) < 0) { console_write("SHIM: no virtio-blk pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
                     struct BarMap bblk;
                     for (int i = 0; i < 6; i++) bblk.bases[i] = pci_bar_base[i];
                     int brc = virtio_blk_init_pci(&HAL, &bblk);

@@ -43,6 +43,7 @@ SYMS=(
     virtio_blk_init_pci virtio_blk_init virtio_blk_capacity virtio_blk_block_size
     virtio_blk_features virtio_blk_read virtio_blk_write virtio_blk_flush
     virtio_blk_last_status virtio_blk_shutdown
+    virtio_rng_init_pci virtio_rng_init virtio_rng_read virtio_rng_features virtio_rng_shutdown
 )
 ARGS=()
 for s in "${SYMS[@]}"; do

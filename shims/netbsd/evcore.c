@@ -97,6 +97,8 @@ struct evcore_softc {
 
 	int attached;
 	int port;
+	int blk_mode;
+	int rng_mode;
 	lwp_t *lwp;
 	kmutex_t lock;
 	kcondvar_t cv;
@@ -1107,7 +1109,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 
 	vid = pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_ID_REG) & 0xffff;
 	did = (pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_ID_REG) >> 16) & 0xffff;
-	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042))
+	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042 && did != 0x1044))
 		return;
 
 	if (ev_map_bars(sc) != 0)
@@ -1157,6 +1159,28 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		cv_destroy(&sc->cv);
 		mutex_destroy(&sc->lock);
 		sc->attached = 1;
+		sc->blk_mode = 1;
+		return;
+	}
+	if (did == 0x1044) {
+		struct EvRngTest t;
+
+		ev_rng_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_rng_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: rng feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x\n",
+		    (unsigned long long)t.feats, t.n1, t.n2,
+		    t.data[0], t.data[1], t.data[2], t.data[3]);
+		printf(t.pass ? "evcore: RNG_TEST PASS\n" : "evcore: RNG_TEST FAIL\n");
+		ev_unmap_bars(sc);
+		if (sc->dmamap != NULL)
+			bus_dmamap_destroy(sc->dmat, sc->dmamap);
+		cv_destroy(&sc->cv);
+		mutex_destroy(&sc->lock);
+		sc->attached = 1;
+		sc->rng_mode = 1;
 		return;
 	}
 
@@ -1224,8 +1248,11 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
 				fa.product = PCI_PRODUCT_QUMRANET_VIRTIO_1040 + 3;
 				if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
-					printf("evcore: no virtio-blk/serial PCI device\n");
-					return (ENXIO);
+					fa.product = PCI_PRODUCT_QUMRANET_VIRTIO_1040 + 4;
+					if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
+						printf("evcore: no virtio-blk/serial/rng PCI device\n");
+						return (ENXIO);
+					}
 				}
 			}
 			product = fa.product;
@@ -1251,21 +1278,20 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 		if (!found)
 			return (ENOENT);
 		if (evcore_sc.attached) {
-			mutex_enter(&evcore_sc.lock);
-			evcore_sc.stopped = 1;
-			cv_broadcast(&evcore_sc.cv);
-			mutex_exit(&evcore_sc.lock);
-			if (evcore_sc.lwp != NULL) {
-				kthread_join(evcore_sc.lwp);
-				evcore_sc.lwp = NULL;
+			if (!evcore_sc.blk_mode && !evcore_sc.rng_mode) {
+				mutex_enter(&evcore_sc.lock);
+				evcore_sc.stopped = 1;
+				cv_broadcast(&evcore_sc.cv);
+				mutex_exit(&evcore_sc.lock);
+				if (evcore_sc.lwp != NULL) {
+					kthread_join(evcore_sc.lwp);
+					evcore_sc.lwp = NULL;
+				}
+				virtio_serial_shutdown();
 			}
 			evcore_sc.attached = 0;
-			virtio_serial_shutdown();
-			ev_unmap_bars(&evcore_sc);
-			if (evcore_sc.dmamap != NULL)
-				bus_dmamap_destroy(evcore_sc.dmat, evcore_sc.dmamap);
-			cv_destroy(&evcore_sc.cv);
-			mutex_destroy(&evcore_sc.lock);
+			evcore_sc.blk_mode = 0;
+			evcore_sc.rng_mode = 0;
 		}
 		mutex_destroy(&evcore_dma_lock);
 		found = 0;

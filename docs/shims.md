@@ -26,18 +26,20 @@ guest 文件系统，无需任何用户态 agent。
 - x86 直映的默认 MMIO 访问器（`ev_mmio_read8/16/32`、`ev_mmio_write8/16/32`）；
 - 连续 DMA 区的 bump 分配器 `EvDmaBump` / `ev_dma_bump_alloc()`（illumos/Solaris/NetBSD/OpenBSD/DragonFly 共用）；
 - `ev_path()` 路径拷贝；
-- `ev_blk_selftest()` 统一 virtio-blk 自测（cap/blksize/read0/write/flush/readback）。
+- `ev_blk_selftest()` 统一 virtio-blk 自测（cap/blksize/read0/write/flush/readback）；
+- `ev_rng_selftest()` 统一 virtio-rng 自测（两次 32 字节读取，非零且互不相同）。
 
 各 shim 的 Makefile/构建脚本需要加 `-I../common`（Linux initramfs 已加 `-I../common`）。
 
 ## 设备驱动
 
-core 目前实现两个 virtio 设备驱动，均通过 C ABI 暴露给各 OS shim：
+core 目前实现三个 virtio 设备驱动，均通过 C ABI 暴露给各 OS shim：
 
 | 设备 | 文件 | C ABI | 说明 |
 |---|---|---|---|
 | virtio-serial/console (id 3) | `serial.rs` / `serial_dev.rs` / `serial_rpc.rs` | `virtio_serial_init[_pci]` / `poll` / `read` / `write` / `port` / `shutdown`，`virtio_rpc_init` / `virtio_rpc_poll` | 多 port、EVRP 文件 RPC；已接入全部 7 OS shim |
 | virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown` | 3 描述符链 `[req][data][status]`，同步轮询完成；已接入全部 7 OS shim 并 QEMU 验证 |
+| virtio-rng (id 4) | `rng.rs` / `rng_dev.rs` | `virtio_rng_init[_pci]` / `read` / `features` / `shutdown` | 单队列（8 项）、单 device-writable 描述符（最多 64 字节/次），同步轮询完成；已接入全部 7 OS shim 并 QEMU 验证 |
 
 virtio-blk 测试：
 - Linux：`shims/linux-initramfs/blk_test.py`（QEMU q35 + `virtio-blk-pci-non-transitional`，guest 自测容量/读/写/flush/回读）→ `LINUX_BLK_TEST PASS`
@@ -47,6 +49,15 @@ virtio-blk 测试：
 - DragonFly：`shims/dragonfly/blk_test.py`（FileOS DragonFly 盘 + 额外 virtio-blk 盘，`kldload evcore.ko` 后 dmesg 出现 `BLK_TEST PASS`）→ `DRAGONFLY_BLK_TEST PASS`
 - illumos：`shims/illumos/blk_test.py`（OmniOS builder 盘 + 额外 virtio-blk 盘，`add_drv -i '"pci1af4,1042.1af4.1100.1"' evcore` 后重启，dmesg 出现 `BLK_TEST PASS`）→ `ILLUMOS_BLK_TEST PASS`
 - Solaris：`shims/solaris/blk_test.py`（FileOS Solaris 盘 + 额外 virtio-blk 盘，`add_drv` 加载后模块 `_init` 在 devinfo 树中定位 1af4:1042 节点直接自测，console 出现 `BLK_TEST PASS`）→ `SOLARIS_BLK_TEST PASS`
+
+virtio-rng 测试（`virtio-rng-pci-non-transitional`，1af4:1044；guest 自测两次 32 字节随机读取）：
+- Linux：`shims/linux-initramfs/rng_test.py`（内核参数 `rng=1`，需先 `pci_unbind` 解绑内核 `virtio-pci` 驱动）→ `LINUX_RNG_TEST PASS`
+- FreeBSD：`shims/freebsd/rng_test.py`（`kldload evcore.ko`，dmesg `RNG_TEST PASS`）→ `FREEBSD_RNG_TEST PASS`
+- NetBSD：`shims/netbsd/rng_test.py`（`modload evcore.kmod`）→ `NETBSD_RNG_TEST PASS`
+- OpenBSD：`shims/openbsd/rng_test.py`（内建 evcore 内核）→ `OPENBSD_RNG_TEST PASS`
+- DragonFly：`shims/dragonfly/rng_test.py`（`kldload evcore.ko`）→ `DRAGONFLY_RNG_TEST PASS`
+- illumos：`shims/illumos/rng_test.py`（`add_drv -i '"pci1af4,1044.1af4.1100.1"' evcore` + 重启）→ `ILLUMOS_RNG_TEST PASS`
+- Solaris：`shims/solaris/rng_test.py`（`add_drv` + `devfsadm -i evcore` 触发 attach 自测）→ `SOLARIS_RNG_TEST PASS`
 
 ## 构建
 
@@ -171,5 +182,8 @@ python3 shims/solaris/load_and_test.py      # -> SOLARIS_RPC_TEST PASS
 - Solaris：krtld 拒绝 PLT32（用 `patch-reloc.py` 改写为 PC32）；无 `dev_err`（用 `cmn_err`）；
   `vn_openat` 参数不同（用 `vn_open`）；PCI command 需使能 Bus Master + Memory Space
   （`0x0006`），同时屏蔽 legacy INTx（bit 10）和 MSI/MSI-X（polled core 不装中断处理）。
-- 设备 id：`virtio-serial-pci-non-transitional` 的 PCI device id 是 `0x1043`
-  （`0x1040 + 3`），`add_drv -i '"pci1af4,1043"'`。
+- 设备 id：`virtio-serial-pci-non-transitional` 是 `0x1043`（`0x1040 + 3`），
+  `virtio-rng-pci-non-transitional` 是 `0x1044`（`0x1040 + 4`）；
+  `add_drv -i '"pci1af4,1043"'` / `add_drv -i '"pci1af4,1044.1af4.1100.1"'`。
+- Linux initramfs：内核 `virtio-pci` 驱动会先绑定现代 virtio 设备，Rust core 直接访问 common
+  config 前必须写 `/sys/bus/pci/drivers/virtio-pci/unbind` 解绑，否则读到的 feature 全为 0。
