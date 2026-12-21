@@ -106,6 +106,16 @@ extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os
     const uint8_t *version);
 extern int32_t virtio_rpc_poll(void);
 
+extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern uint64_t virtio_blk_capacity(void);
+extern uint32_t virtio_blk_block_size(void);
+extern uint64_t virtio_blk_features(void);
+extern int32_t virtio_blk_read(uint64_t sector, uint8_t *buf, size_t len);
+extern int32_t virtio_blk_write(uint64_t sector, const uint8_t *buf, size_t len);
+extern int32_t virtio_blk_flush(void);
+extern uint8_t virtio_blk_last_status(void);
+extern void virtio_blk_shutdown(void);
+
 /* ---- per-instance state ---- */
 
 #define EVCORE_BARS 6
@@ -652,16 +662,21 @@ ev_alloc_dma(struct evcore_softc *sc)
 
 /* ---- module glue ---- */
 
+struct evcore_find_arg {
+	struct pci_attach_args *out;
+	uint16_t product;
+};
+
 static int
 evcore_find_pci(void *cookie, const struct pci_attach_args *pa)
 {
-	struct pci_attach_args *out = cookie;
+	struct evcore_find_arg *arg = cookie;
 
 	if (PCI_VENDOR(pa->pa_id) != PCI_VENDOR_QUMRANET)
 		return (0);
-	if (PCI_PRODUCT(pa->pa_id) != PCI_PRODUCT_QUMRANET_VIRTIO_1040 + 3)
+	if (PCI_PRODUCT(pa->pa_id) != arg->product)
 		return (0);
-	*out = *pa;
+	*arg->out = *pa;
 	return (1);
 }
 
@@ -681,7 +696,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 
 	vid = pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_ID_REG) & 0xffff;
 	did = (pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_ID_REG) >> 16) & 0xffff;
-	if (vid != 0x1af4 || did != 0x1043)
+	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042))
 		return;
 
 	if (ev_map_bars(sc) != 0)
@@ -711,6 +726,55 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 	memset(&bars, 0, sizeof(bars));
 	for (i = 0; i < EVCORE_BARS; i++)
 		bars.bases[i] = (size_t)sc->bars[i].va;
+
+	if (did == 0x1042) {
+		uint64_t cap, feats;
+		uint32_t bs;
+		uint8_t buf[512], cmp[512];
+		int32_t rn, wn, fl, rn2;
+		size_t mi;
+		int match = 1;
+		static const char msg[] = "BLK-WRITE-TEST-NETBSD";
+
+		rc = virtio_blk_init_pci(&sc->hal, &bars);
+		if (rc != 0) {
+			printf("evcore: virtio_blk_init_pci failed rc=%d\n", rc);
+			goto fail;
+		}
+		cap = virtio_blk_capacity();
+		bs = virtio_blk_block_size();
+		feats = virtio_blk_features();
+		printf("evcore: blk cap=%llu blksize=%u feats=0x%llx\n",
+		    (unsigned long long)cap, bs, (unsigned long long)feats);
+		memset(buf, 0, sizeof(buf));
+		rn = virtio_blk_read(0, buf, 512);
+		memset(buf, 0, sizeof(buf));
+		memcpy(buf, msg, sizeof(msg));
+		wn = virtio_blk_write(8, buf, 512);
+		fl = virtio_blk_flush();
+		memset(cmp, 0, sizeof(cmp));
+		rn2 = virtio_blk_read(8, cmp, 512);
+		printf("evcore: blk read0=%d write=%d flush=%d readback=%d data=%.24s\n",
+		    rn, wn, fl, rn2, cmp);
+		for (mi = 0; mi < sizeof(msg); mi++) {
+			if (cmp[mi] != (uint8_t)msg[mi]) {
+				match = 0;
+				break;
+			}
+		}
+		if (rn == 512 && wn == 512 && fl == 0 && rn2 == 512 && match)
+			printf("evcore: BLK_TEST PASS\n");
+		else
+			printf("evcore: BLK_TEST FAIL\n");
+		virtio_blk_shutdown();
+		ev_unmap_bars(sc);
+		if (sc->dmamap != NULL)
+			bus_dmamap_destroy(sc->dmat, sc->dmamap);
+		cv_destroy(&sc->cv);
+		mutex_destroy(&sc->lock);
+		sc->attached = 1;
+		return;
+	}
 
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
 	if (rc != 0) {
@@ -766,10 +830,22 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 
 	switch (cmd) {
 	case MODULE_CMD_INIT:
-		memset(&pa, 0, sizeof(pa));
-		if (pci_find_device1(&pa, evcore_find_pci, &pa) == 0) {
-			printf("evcore: no virtio-serial PCI device (1af4:1043)\n");
-			return (ENXIO);
+		{
+			struct evcore_find_arg fa;
+			uint16_t product = 0;
+
+			memset(&pa, 0, sizeof(pa));
+			fa.out = &pa;
+			fa.product = PCI_PRODUCT_QUMRANET_VIRTIO_1040 + 2;
+			if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
+				fa.product = PCI_PRODUCT_QUMRANET_VIRTIO_1040 + 3;
+				if (pci_find_device1(&pa, evcore_find_pci, &fa) == 0) {
+					printf("evcore: no virtio-blk/serial PCI device\n");
+					return (ENXIO);
+				}
+			}
+			product = fa.product;
+			(void)product;
 		}
 		found = 1;
 		mutex_init(&evcore_dma_lock, MUTEX_DEFAULT, IPL_NONE);
