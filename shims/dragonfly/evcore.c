@@ -42,6 +42,15 @@
 #include <sys/thread2.h>
 #include <sys/ucred.h>
 #include <sys/mount.h>
+#include <sys/imgact.h>
+#include <sys/kern_syscall.h>
+#include <sys/filedesc.h>
+#include <sys/nlookup.h>
+#include <sys/wait.h>
+#include <sys/resource.h>
+#include <sys/spinlock.h>
+#include <sys/spinlock2.h>
+#include <sys/namecache.h>
 
 
 #include <bus/pci/pcivar.h>
@@ -349,6 +358,527 @@ ops_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out,
 }
 
 
+
+/* ---- delete_file (VFS unlink/rmdir, recursive optional) ---- */
+
+static int
+ev_unlink_path(const char *p)
+{
+	struct nlookupdata nd;
+	int error;
+
+	error = nlookup_init(&nd, p, UIO_SYSSPACE, 0);
+	if (error != 0)
+		return (error);
+	error = kern_unlink(&nd);
+	nlookup_done(&nd);
+	if (error == 0)
+		return (0);
+	error = nlookup_init(&nd, p, UIO_SYSSPACE, 0);
+	if (error != 0)
+		return (error);
+	error = kern_rmdir(&nd);
+	nlookup_done(&nd);
+	return (error);
+}
+
+static int32_t
+ev_delete_rec(const char *p, int recursive)
+{
+	char *list;
+	char sub[1024];
+	size_t plen;
+	int error, i;
+	uint32_t count, pos;
+
+	if (!recursive) {
+		error = ev_unlink_path(p);
+		return (error == 0 ? 0 : -error);
+	}
+	list = kmalloc(4096, M_TEMP, M_WAITOK);
+	error = ops_list_dir(NULL, (const uint8_t *)p, strlen(p),
+	    (uint8_t *)list, 4096);
+	if (error > 0) {
+		memcpy(&count, list, 4);
+		pos = 4;
+		plen = strlen(p);
+		for (i = 0; i < (int)count; i++) {
+			uint32_t nl;
+			if (pos + 4 > (uint32_t)error)
+				break;
+			memcpy(&nl, list + pos, 4);
+			pos += 4;
+			if (pos + nl > (uint32_t)error ||
+			    plen + 1 + nl + 1 > sizeof(sub))
+				break;
+			memcpy(sub, p, plen);
+			sub[plen] = '/';
+			memcpy(sub + plen + 1, list + pos, nl);
+			sub[plen + 1 + nl] = 0;
+			pos += nl;
+			(void)ev_delete_rec(sub, 1);
+		}
+	}
+	kfree(list, M_TEMP);
+	error = ev_unlink_path(p);
+	return (error == 0 ? 0 : -error);
+}
+
+static int32_t
+ops_delete_file(void *ctx, const uint8_t *path, size_t plen, uint8_t recursive)
+{
+	char p[512];
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof(p)) != 0)
+		return (-EINVAL);
+	return (ev_delete_rec(p, recursive != 0));
+}
+
+/* ---- process execution primitives (the job table lives in the Rust core) ---- */
+
+#define EVPROC_MAX 16
+#define EVSINK_CAP 65536
+
+struct evsink {
+	struct spinlock spin;
+	char *buf;
+	size_t len;
+	int eof;
+};
+
+static int evsink_write(struct file *, struct uio *, struct ucred *, int);
+static int evsink_close(struct file *);
+
+static struct fileops evsinkops = {
+	.fo_write = evsink_write,
+	.fo_close = evsink_close,
+};
+
+static int
+evsink_write(struct file *fp, struct uio *uio, struct ucred *cred, int flags)
+{
+	struct evsink *sk = fp->f_data;
+	char tmp[512];
+
+	(void)cred;
+	(void)flags;
+	while (uio->uio_resid > 0) {
+		size_t n = uio->uio_resid;
+		if (n > sizeof(tmp))
+			n = sizeof(tmp);
+		if (uiomove(tmp, n, uio) != 0)
+			return (EFAULT);
+		spin_lock(&sk->spin);
+		if (sk->len < EVSINK_CAP) {
+			size_t room = EVSINK_CAP - sk->len;
+			if (n > room)
+				n = room;
+			memcpy(sk->buf + sk->len, tmp, n);
+			sk->len += n;
+		}
+		spin_unlock(&sk->spin);
+	}
+	return (0);
+}
+
+static int
+evsink_close(struct file *fp)
+{
+	struct evsink *sk = fp->f_data;
+
+	if (sk != NULL) {
+		spin_lock(&sk->spin);
+		sk->eof = 1;
+		spin_unlock(&sk->spin);
+	}
+	fp->f_ops = NULL;
+	fp->f_data = NULL;
+	return (0);
+}
+
+static struct evsink *
+evsink_alloc(void)
+{
+	struct evsink *sk;
+
+	sk = kmalloc(sizeof(*sk), M_TEMP, M_WAITOK | M_ZERO);
+	sk->buf = kmalloc(EVSINK_CAP, M_TEMP, M_WAITOK);
+	spin_init(&sk->spin, "evsink");
+	return (sk);
+}
+
+static void
+evsink_free(struct evsink *sk)
+{
+	if (sk == NULL)
+		return;
+	kfree(sk->buf, M_TEMP);
+	kfree(sk, M_TEMP);
+}
+
+/* Child-side: install an evsink on fd 1 (out) or 2 (err). */
+static int
+evsink_attach(struct proc *p, struct evsink *sk, int target)
+{
+	struct thread *td = curthread;
+	struct file *fp;
+	int fd, error;
+
+	error = falloc(td->td_lwp, &fp, NULL);
+	if (error != 0)
+		return (error);
+	fp->f_flag = FWRITE;
+	fp->f_type = DTYPE_PIPE;
+	fp->f_ops = &evsinkops;
+	fp->f_data = sk;
+	error = fdalloc(p, 0, &fd);
+	if (error != 0) {
+		fdrop(fp);
+		return (error);
+	}
+	fsetfd(p->p_fd, fp, fd);
+	fdrop(fp);
+	if (fd != target) {
+		int src = fd, dst = target;
+		error = kern_dup(DUP_FIXED, src, dst, &dst);
+		(void)kern_close(src);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+
+struct evproc {
+	int used;
+	int pid;
+	struct evsink *out;
+	struct evsink *err;
+	int reaped;
+	int code;
+	int sig;
+};
+static struct evproc evprocs[EVPROC_MAX];
+
+static struct evproc *
+evproc_find(int pid)
+{
+	int i;
+
+	for (i = 0; i < EVPROC_MAX; i++)
+		if (evprocs[i].used && evprocs[i].pid == pid)
+			return (&evprocs[i]);
+	return (NULL);
+}
+
+struct evspawn_args {
+	char *shell;
+	char *argv[17];
+	char *env[17];
+	int argc;
+	int envc;
+	char *cwd;
+	struct evsink *out;
+	struct evsink *err;
+};
+
+static void
+evproc_free_args(struct evspawn_args *sa)
+{
+	int i;
+
+	if (sa == NULL)
+		return;
+	if (sa->shell != NULL)
+		kfree(sa->shell, M_TEMP);
+	if (sa->cwd != NULL)
+		kfree(sa->cwd, M_TEMP);
+	for (i = 0; i < 17; i++) {
+		if (sa->argv[i] != NULL)
+			kfree(sa->argv[i], M_TEMP);
+		if (sa->env[i] != NULL)
+			kfree(sa->env[i], M_TEMP);
+	}
+	kfree(sa, M_TEMP);
+}
+
+static char *
+evstrdup(const uint8_t *p, size_t len)
+{
+	char *r;
+
+	r = kmalloc(len + 1, M_TEMP, M_WAITOK);
+	if (len > 0)
+		memcpy(r, p, len);
+	r[len] = 0;
+	return (r);
+}
+
+static void
+evproc_child(void *arg, struct trapframe *frame)
+{
+	struct evspawn_args *sa = arg;
+	struct proc *p = curproc;
+	struct lwp *lp = curthread->td_lwp;
+	struct nlookupdata nd;
+	struct image_args ia;
+	char *eargv[20];
+	char *eenv[17];
+	char *fname, *buf, *dp;
+	size_t total;
+	int eargc, envc, i, fd, error;
+
+	(void)frame;
+
+	/* stdin <- /dev/null */
+	if (nlookup_init(&nd, "/dev/null", UIO_SYSSPACE, 0) == 0) {
+		error = kern_open(&nd, O_RDONLY, 0, &fd);
+		nlookup_done(&nd);
+		if (error == 0) {
+			if (fd != 0) {
+				int rfd = 0;
+				(void)kern_dup(DUP_FIXED, fd, 0, &rfd);
+				(void)kern_close(fd);
+			}
+		}
+	}
+	/* stdout/stderr <- capture sinks */
+	if (sa->out != NULL)
+		(void)evsink_attach(p, sa->out, 1);
+	if (sa->err != NULL)
+		(void)evsink_attach(p, sa->err, 2);
+
+	/* cwd */
+	if (sa->cwd != NULL) {
+		if (nlookup_init(&nd, sa->cwd, UIO_SYSSPACE, 0) == 0) {
+			(void)kern_chdir(&nd);
+			nlookup_done(&nd);
+		}
+	}
+
+	if (sa->shell != NULL) {
+		eargv[0] = "/bin/sh";
+		eargv[1] = "-c";
+		eargv[2] = sa->shell;
+		eargv[3] = NULL;
+		eargc = 3;
+	} else {
+		eargc = sa->argc;
+		for (i = 0; i < eargc && i < 17; i++)
+			eargv[i] = sa->argv[i];
+		eargv[eargc < 17 ? eargc : 17] = NULL;
+	}
+	envc = sa->envc;
+	for (i = 0; i < envc; i++)
+		eenv[i] = sa->env[i];
+	eenv[envc] = NULL;
+
+	if (eargc == 0 || eargv[0] == NULL)
+		goto fail;
+
+	total = 0;
+	for (i = 0; i < eargc; i++)
+		total += strlen(eargv[i]) + 1;
+	for (i = 0; i < envc; i++)
+		total += strlen(eenv[i]) + 1;
+	buf = kmalloc(total + 16, M_TEMP, M_WAITOK);
+	fname = evstrdup((const uint8_t *)eargv[0], strlen(eargv[0]));
+
+	memset(&ia, 0, sizeof(ia));
+	ia.buf = buf;
+	ia.begin_argv = buf;
+	ia.endp = buf;
+	ia.space = ARG_MAX;
+	ia.fname = fname;
+	dp = buf;
+	for (i = 0; i < eargc; i++) {
+		size_t len = strlen(eargv[i]) + 1;
+		memcpy(dp, eargv[i], len);
+		dp += len;
+		ia.space -= len;
+		ia.argc++;
+	}
+	ia.begin_envv = dp;
+	for (i = 0; i < envc; i++) {
+		size_t len = strlen(eenv[i]) + 1;
+		memcpy(dp, eenv[i], len);
+		dp += len;
+		ia.space -= len;
+		ia.envc++;
+	}
+	ia.endp = dp;
+
+	error = nlookup_init(&nd, fname, UIO_SYSSPACE, NLC_FOLLOW);
+	if (error == 0) {
+		error = kern_execve(&nd, NULL, 0, &ia);
+		nlookup_done(&nd);
+	}
+	kfree(buf, M_TEMP);
+	kfree(fname, M_TEMP);
+	evproc_free_args(sa);
+	if (error == 0) {
+		/* Success: return through fork_trampoline into user mode. */
+		p->p_usched->acquire_curproc(lp);
+		return;
+	}
+fail:
+	evproc_free_args(sa);
+	exit1(W_EXITCODE(127, 0));
+}
+
+static int32_t
+ops_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
+    const struct EvrpStr *argv, size_t argc, const uint8_t *cwd, size_t cwd_len,
+    const struct EvrpStr *env, size_t envc, uint32_t timeout_sec, uint64_t *out_pid)
+{
+	struct lwp *lp = curthread->td_lwp;
+	struct evspawn_args *sa;
+	struct proc *p2;
+	struct lwp *lp2;
+	int error, i, slot = -1;
+
+	(void)ctx;
+	(void)timeout_sec;
+	for (i = 0; i < EVPROC_MAX; i++)
+		if (!evprocs[i].used) { slot = i; break; }
+	if (slot < 0)
+		return (-ENOMEM);
+	if (argc > 16 || envc > 16)
+		return (-E2BIG);
+	sa = kmalloc(sizeof(*sa), M_TEMP, M_WAITOK | M_ZERO);
+	if (shell_len > 0)
+		sa->shell = evstrdup(shell, shell_len);
+	if (cwd_len > 0)
+		sa->cwd = evstrdup(cwd, cwd_len);
+	for (i = 0; i < (int)argc; i++)
+		sa->argv[i] = evstrdup(argv[i].p, argv[i].len);
+	sa->argv[argc] = NULL;
+	sa->argc = (int)argc;
+	for (i = 0; i < (int)envc; i++)
+		sa->env[i] = evstrdup(env[i].p, env[i].len);
+	sa->env[envc] = NULL;
+	sa->envc = (int)envc;
+	sa->out = evsink_alloc();
+	sa->err = evsink_alloc();
+
+	error = fork1(lp, RFFDG | RFPROC, &p2);
+	if (error != 0) {
+		evsink_free(sa->out);
+		evsink_free(sa->err);
+		evproc_free_args(sa);
+		return (-error);
+	}
+	lp2 = ONLY_LWP_IN_PROC(p2);
+	cpu_set_fork_handler(lp2,
+	    (void (*)(void *, struct trapframe *))evproc_child, sa);
+	PHOLD(p2);
+	start_forked_proc(lp, p2);
+	PRELE(p2);
+
+	evprocs[slot].used = 1;
+	evprocs[slot].pid = p2->p_pid;
+	evprocs[slot].out = sa->out;
+	evprocs[slot].err = sa->err;
+	evprocs[slot].reaped = 0;
+	evprocs[slot].code = 0;
+	evprocs[slot].sig = 0;
+	*out_pid = (uint64_t)p2->p_pid;
+	return (0);
+}
+
+static size_t
+evsink_drain(struct evsink *sk, uint8_t *out, size_t cap, int *eof)
+{
+	size_t n;
+
+	if (sk == NULL) {
+		*eof = 1;
+		return (0);
+	}
+	spin_lock(&sk->spin);
+	n = sk->len;
+	if (n > cap)
+		n = cap;
+	if (n > 0) {
+		memcpy(out, sk->buf, n);
+		if (n < sk->len)
+			memmove(sk->buf, sk->buf + n, sk->len - n);
+		sk->len -= n;
+	}
+	*eof = sk->eof && sk->len == 0;
+	spin_unlock(&sk->spin);
+	return (n);
+}
+
+static int32_t
+ops_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outlen,
+    uint8_t *err, size_t errcap, size_t *errlen, uint8_t *exited,
+    int32_t *code, int32_t *sig)
+{
+	struct evproc *pr;
+	struct __wrusage wru;
+	int status, error, res, oeof, eeof;
+
+	(void)ctx;
+	pr = evproc_find((int)pid);
+	if (pr == NULL) {
+		return (-ESRCH);
+	}
+	*outlen = evsink_drain(pr->out, out, outcap, &oeof);
+	*errlen = evsink_drain(pr->err, err, errcap, &eeof);
+
+	if (!pr->reaped) {
+		status = 0;
+		res = 0;
+		memset(&wru, 0, sizeof(wru));
+		error = kern_wait(P_PID, (id_t)pid, &status,
+		    WEXITED | WNOHANG, &wru, NULL, &res);
+		if (error == 0 && res != 0) {
+			pr->reaped = 1;
+			if (WIFEXITED(status)) {
+				pr->code = WEXITSTATUS(status);
+				pr->sig = 0;
+			} else if (WIFSIGNALED(status)) {
+				pr->code = -1;
+				pr->sig = WTERMSIG(status);
+			}
+			if (*outlen < outcap)
+				*outlen += evsink_drain(pr->out,
+				    out + *outlen, outcap - *outlen, &oeof);
+			if (*errlen < errcap)
+				*errlen += evsink_drain(pr->err,
+				    err + *errlen, errcap - *errlen, &eeof);
+		}
+	}
+	if (pr->reaped) {
+		*exited = 1;
+		*code = pr->code;
+		*sig = pr->sig;
+		if (oeof && eeof) {
+			evsink_free(pr->out);
+			evsink_free(pr->err);
+			pr->out = NULL;
+			pr->err = NULL;
+			pr->used = 0;
+		}
+	} else {
+		*exited = 0;
+		*code = 0;
+		*sig = 0;
+	}
+	return (0);
+}
+
+static int32_t
+ops_proc_kill(void *ctx, uint64_t pid)
+{
+	int error;
+
+	(void)ctx;
+	error = kern_kill(SIGKILL, (pid_t)pid, -1);
+	return (error != 0 ? -error : 0);
+}
+
 static volatile int evcore_shutdown_mode = -1;
 
 static int32_t
@@ -365,10 +895,20 @@ static struct FileOpsTable evcore_ops = {
 	.write_file = ops_write_file,
 	.stat_file = ops_stat_file,
 	.list_dir = ops_list_dir,
+	.delete_file = ops_delete_file,
+	.proc_spawn = ops_proc_spawn,
+	.proc_poll = ops_proc_poll,
+	.proc_kill = ops_proc_kill,
 	.shutdown = ops_shutdown,
 };
 
-/* ---- polling kthread ---- */
+/* ---- polling process ----
+ *
+ * The RPC server and the process primitives run in a real kernel process (forked from proc0
+ * like init) rather than a pure LWKT thread, so curproc/curthread->td_lwp exist for fork1,
+ * kern_wait, kern_execve and VFS lookups.  stdout/stderr capture uses in-kernel sink fileops
+ * rather than pipes, so a chatty child can never block on a full pipe.
+ */
 
 static void
 evcore_poll_thread(void *arg)
@@ -390,7 +930,50 @@ evcore_poll_thread(void *arg)
 		}
 		tsleep(sc, 0, "evcore", 1);
 	}
-	kthread_exit();
+}
+
+static void
+evcore_proc_entry(void *arg, struct trapframe *frame)
+{
+	struct evcore_softc *sc = arg;
+	struct proc *p = curproc;
+
+	(void)frame;
+	/* Give the poll process a proper root/cwd (proc0's fd table is empty). */
+	if (rootvnode != NULL) {
+		p->p_fd->fd_cdir = rootvnode;
+		vref(p->p_fd->fd_cdir);
+		p->p_fd->fd_rdir = rootvnode;
+		vref(p->p_fd->fd_rdir);
+		cache_copy(&rootnch, &p->p_fd->fd_ncdir);
+		cache_copy(&rootnch, &p->p_fd->fd_nrdir);
+	}
+	strlcpy(p->p_comm, "evcore", sizeof(p->p_comm));
+	p->p_usched->acquire_curproc(ONLY_LWP_IN_PROC(p));
+	evcore_poll_thread(sc);
+	exit1(0);
+}
+
+static int
+evcore_start_thread(struct evcore_softc *sc)
+{
+	struct proc *p;
+	struct lwp *lp;
+	int error;
+
+	error = fork1(&lwp0, RFFDG | RFPROC, &p);
+	if (error != 0)
+		return (error);
+	p->p_flags |= P_SYSTEM;
+	p->p_sigacts->ps_flag &= ~(PS_NOCLDWAIT | PS_CLDSIGIGN);
+	lp = ONLY_LWP_IN_PROC(p);
+	cpu_set_fork_handler(lp,
+	    (void (*)(void *, struct trapframe *))evcore_proc_entry, sc);
+	PHOLD(p);
+	start_forked_proc(&lwp0, p);
+	PRELE(p);
+	sc->td = lp->lwp_thread;
+	return (0);
 }
 
 /* ---- PCI driver ---- */
@@ -568,8 +1151,8 @@ evcore_attach(device_t dev)
 
 	sc->stopped = 0;
 	sc->attached = 1;
-	if (kthread_create(evcore_poll_thread, sc, &sc->td, "evcore") != 0) {
-		device_printf(dev, "kthread_create failed\n");
+	if (evcore_start_thread(sc) != 0) {
+		device_printf(dev, "evcore_start_thread failed\n");
 		sc->attached = 0;
 		goto fail;
 	}

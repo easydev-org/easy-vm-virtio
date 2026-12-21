@@ -298,6 +298,7 @@ impl<'a> RpcServer<'a> {
                 job_err,
                 scratch_payload,
                 scratch_data,
+                scratch_err,
                 ..
             } = self;
             dispatch_inner(
@@ -312,6 +313,7 @@ impl<'a> RpcServer<'a> {
                 frame,
                 scratch_payload,
                 scratch_data,
+                scratch_err,
             )
         };
         let len = match plen {
@@ -361,14 +363,16 @@ fn poll_job(
     jobs: &mut [Job; MAX_JOBS],
     job_out: &mut [[u8; JOB_OUT_CAP]; MAX_JOBS],
     job_err: &mut [[u8; JOB_OUT_CAP]; MAX_JOBS],
+    out_buf: &mut [u8; MAX_DATA],
+    err_buf: &mut [u8; MAX_DATA],
     idx: usize,
     wait: bool,
 ) -> bool {
     let pid = jobs[idx].pid;
     loop {
-        let mut out_buf = [0u8; 4096];
-        let mut err_buf = [0u8; 4096];
-        match ops.proc_poll(pid, &mut out_buf, &mut err_buf) {
+        // Use the server's scratch buffers rather than stack arrays: kernel-thread stacks
+        // are small (16 KiB on DragonFly) and this path may block in wait/exec primitives.
+        match ops.proc_poll(pid, &mut out_buf[..], &mut err_buf[..]) {
             Ok(p) => {
                 let on = core::cmp::min(p.out_len, out_buf.len());
                 let j = &mut jobs[idx];
@@ -448,6 +452,7 @@ fn dispatch_inner(
     frame: Frame<'_>,
     payload: &mut [u8; MAX_RESPONSE],
     data: &mut [u8; MAX_DATA],
+    errdata: &mut [u8; MAX_DATA],
 ) -> Option<usize> {
     let mut d = Decoder::new(frame.payload);
     let mut e = Encoder::new(payload);
@@ -623,7 +628,7 @@ fn dispatch_inner(
                 return Some(e.len());
             };
             if !jobs[idx].exited {
-                poll_job(ops, jobs, job_out, job_err, idx, false);
+                poll_job(ops, jobs, job_out, job_err, data, errdata, idx, false);
             }
             let st = job_status(jobs, idx);
             e.i32(0)?;
@@ -644,7 +649,7 @@ fn dispatch_inner(
                 return Some(e.len());
             };
             if !jobs[idx].exited {
-                poll_job(ops, jobs, job_out, job_err, idx, wait);
+                poll_job(ops, jobs, job_out, job_err, data, errdata, idx, wait);
             }
             let st = job_status(jobs, idx);
             e.i32(0)?;
