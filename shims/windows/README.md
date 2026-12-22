@@ -68,3 +68,26 @@ serial ... -> SERIAL_TEST PASS
 ```
 RNG_TEST PASS / BALLOON_TEST PASS / NET_TEST PASS / SERIAL_TEST PASS / BLK_TEST PASS
 ```
+
+- **Windows 11 x64 (real tiny11core)**: `evcore_tiny11_test.py` boots the
+  published tiny11core disk (Windows 11 10.0.26200.6584).  Its baked-in
+  `easyvm-agent` service dials `172.30.0.1:47590`.  Stage 1 enables
+  `testsigning`, installs a test CA into `Root` and `TrustedPublisher`, pushes
+  the Authenticode-signed driver, creates the kernel service and reboots the
+  guest in place; stage 2 starts the service and reads
+  `\Windows\evcore-report.txt` (and the COM1 mirror):
+
+```
+blk ... -> BLK_TEST PASS
+rng ... -> RNG_TEST PASS
+balloon ... -> BALLOON_TEST PASS
+net ... -> NET_TEST PASS
+serial ... -> SERIAL_TEST PASS
+```
+
+  The reboot is required: starting the driver before testsigning is active
+  fails with `ERROR_INVALID_IMAGE_HASH` (577).  Scratch devices are attached as
+  modern non-transitional functions (1af4:1041..1045); the boot disk stays
+  transitional virtio-blk.  The host side of the virtio-serial port must accept
+  one connection or QEMU never sends `PORT_OPEN` and `SERIAL_TEST` fails with
+  `port=-1`.

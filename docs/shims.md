@@ -246,6 +246,13 @@ EVSIGN_CERT=cert.pem EVSIGN_KEY=key.pem ./build.sh  # Authenticode 签名（test
   `evcore.sys` 作为 boot-start service；FreeLoader 不能带 virtio-blk 盘启动，所以 rng/balloon/
   net/serial 开机直接挂，blk 在内核 banner 出现后用 QMP 热插拔；从 COM1 读报告）→
   `REACTOS_EVCORE_TEST PASS`（`RNG/BALLOON/NET/SERIAL/BLK_TEST PASS`）。
+- Windows 11 x64（真实 tiny11core 发布盘，`10.0.26200.6584`）：
+  `shims/windows/evcore_tiny11_test.py`（盘内自带 `easyvm-agent` 作为 boot service 反连
+  `172.30.0.1:47590`；第一阶段开 testsigning、把测试 CA 加进 Root/TrustedPublisher、推送
+  `osslsigncode` 签名的 `evcore.sys`、`sc create evcore`，然后 `shutdown /r` 在同一台 VM 内
+  重启；第二阶段 `sc start evcore`，读 `\Windows\evcore-report.txt` 与 COM1 镜像）→
+  `WIN_TINY_EVCORE_TEST PASS`（五项自测全 PASS）。注意必须等重启使 testsigning 生效后再
+  `sc start`，否则会得到错误 577（签名无法验证）。
 
 ### DragonFly kmod
 
