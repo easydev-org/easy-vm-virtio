@@ -1,10 +1,10 @@
-# 内核 shim（Linux / FreeBSD / NetBSD / OpenBSD / DragonFly / illumos / Solaris）
+# 内核 shim（Linux / FreeBSD / NetBSD / OpenBSD / DragonFly / illumos）
 
 `crates/virtio-core` 只用 `no_std` Rust 实现协议与队列逻辑；每个 OS 只需要提供一个薄薄的
 `HalTable` 适配层（C 代码），把平台原语映射进去：
 
-| HAL 原语 | Linux (`shims/linux-initramfs`) | FreeBSD (`shims/freebsd`) | NetBSD (`shims/netbsd`) | OpenBSD (`shims/openbsd`) | DragonFly (`shims/dragonfly`) | illumos (`shims/illumos`) | Solaris (`shims/solaris`) |
-|---|---|---|---|---|---|---|---|
+| HAL 原语 | Linux (`shims/linux-initramfs`) | FreeBSD (`shims/freebsd`) | NetBSD (`shims/netbsd`) | OpenBSD (`shims/openbsd`) | DragonFly (`shims/dragonfly`) | illumos (`shims/illumos`) |
+|---|---|---|---|---|---|---|
 | PCI config | `/sys`/`/proc` 或 port I/O | `pci_read_config`/`pci_write_config` | `pci_conf_read`/`pci_conf_write` | `pci_conf_read`/`pci_conf_write` | `pci_read_config`/`pci_write_config` | `pci_config_setup` + get/put | `pci_config_setup` + get/put |
 | BAR 映射 | `mmap`/port I/O | `bus_alloc_resource_any` + `pmap_mapdev` | `x86_mem_add_mapping` | `_bus_space_map` | `bus_alloc_resource_any(RF_ACTIVE)` + `rman_get_virtual` | `ddi_regs_map_setup` | `ddi_regs_map_setup` |
 | DMA | `mmap`/virtio-mmio | `contigmalloc` + `pmap_kextract` | `bus_dmamem_alloc/map/load` | `bus_dmamem_alloc/map/load` | `bus_dmamem_coherent_any` | `ddi_dma_alloc_handle` + `ddi_dma_mem_alloc` + `ddi_dma_addr_bind_handle` | 同 illumos |
@@ -24,7 +24,7 @@ guest 文件系统，无需任何用户态 agent。
 
 - Rust core 的 C ABI 结构体与 `extern` 声明（`HalTable`、`FileOpsTable`、`EvrpStr`、`virtio_*`）；
 - x86 直映的默认 MMIO 访问器（`ev_mmio_read8/16/32`、`ev_mmio_write8/16/32`）；
-- 连续 DMA 区的 bump 分配器 `EvDmaBump` / `ev_dma_bump_alloc()`（illumos/Solaris/NetBSD/OpenBSD/DragonFly 共用）；
+- 连续 DMA 区的 bump 分配器 `EvDmaBump` / `ev_dma_bump_alloc()`（illumos/NetBSD/OpenBSD/DragonFly 共用）；
 - `ev_path()` 路径拷贝；
 - `ev_blk_selftest()` 统一 virtio-blk 自测（cap/blksize/read0/write/flush/readback）；
 - `ev_rng_selftest()` 统一 virtio-rng 自测（两次 32 字节读取，非零且互不相同）；
@@ -39,11 +39,11 @@ core 目前实现五个 virtio 设备驱动，均通过 C ABI 暴露给各 OS sh
 
 | 设备 | 文件 | C ABI | 说明 |
 |---|---|---|---|
-| virtio-serial/console (id 3) | `serial.rs` / `serial_dev.rs` / `serial_rpc.rs` | `virtio_serial_init[_pci]` / `poll` / `read` / `write` / `port` / `shutdown`，`virtio_rpc_init` / `virtio_rpc_poll` | 多 port、EVRP 文件 RPC；已接入全部 7 OS shim |
-| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown` | 3 描述符链 `[req][data][status]`，同步轮询完成；已接入全部 7 OS shim 并 QEMU 验证 |
-| virtio-rng (id 4) | `rng.rs` / `rng_dev.rs` | `virtio_rng_init[_pci]` / `read` / `features` / `shutdown` | 单队列（8 项）、单 device-writable 描述符（最多 64 字节/次），同步轮询完成；已接入全部 7 OS shim 并 QEMU 验证 |
-| virtio-balloon (id 5) | `balloon.rs` / `balloon_dev.rs` | `virtio_balloon_init[_pci]` / `features` / `num_pages` / `actual` / `config_actual` / `inflate` / `deflate` / `shutdown` | inflateq(0) + deflateq(1) 各 8 项，PFN 数组 device-readable 提交，同步轮询完成并维护配置空间 `actual`（偏移 4）；已接入全部 7 OS shim 并 QEMU 验证 |
-| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；已接入全部 7 OS shim 并 QEMU 验证 |
+| virtio-serial/console (id 3) | `serial.rs` / `serial_dev.rs` / `serial_rpc.rs` | `virtio_serial_init[_pci]` / `poll` / `read` / `write` / `port` / `shutdown`，`virtio_rpc_init` / `virtio_rpc_poll` | 多 port、EVRP 文件 RPC；已接入全部 6 OS shim |
+| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown` | 3 描述符链 `[req][data][status]`，同步轮询完成；已接入全部 6 OS shim 并 QEMU 验证 |
+| virtio-rng (id 4) | `rng.rs` / `rng_dev.rs` | `virtio_rng_init[_pci]` / `read` / `features` / `shutdown` | 单队列（8 项）、单 device-writable 描述符（最多 64 字节/次），同步轮询完成；已接入全部 6 OS shim 并 QEMU 验证 |
+| virtio-balloon (id 5) | `balloon.rs` / `balloon_dev.rs` | `virtio_balloon_init[_pci]` / `features` / `num_pages` / `actual` / `config_actual` / `inflate` / `deflate` / `shutdown` | inflateq(0) + deflateq(1) 各 8 项，PFN 数组 device-readable 提交，同步轮询完成并维护配置空间 `actual`（偏移 4）；已接入全部 6 OS shim 并 QEMU 验证 |
+| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；已接入全部 6 OS shim 并 QEMU 验证 |
 
 virtio-blk 测试：
 - Linux：`shims/linux-initramfs/blk_test.py`（QEMU q35 + `virtio-blk-pci-non-transitional`，guest 自测容量/读/写/flush/回读）→ `LINUX_BLK_TEST PASS`
@@ -52,7 +52,6 @@ virtio-blk 测试：
 - OpenBSD：`shims/openbsd/blk_test.py`（内建 evcore 的 EASYFSMOD_MP 内核 + 额外 virtio-blk 盘，dmesg 出现 `BLK_TEST PASS`）→ `OPENBSD_BLK_TEST PASS`
 - DragonFly：`shims/dragonfly/blk_test.py`（FileOS DragonFly 盘 + 额外 virtio-blk 盘，`kldload evcore.ko` 后 dmesg 出现 `BLK_TEST PASS`）→ `DRAGONFLY_BLK_TEST PASS`
 - illumos：`shims/illumos/blk_test.py`（OmniOS builder 盘 + 额外 virtio-blk 盘，`add_drv -i '"pci1af4,1042.1af4.1100.1"' evcore` 后重启，dmesg 出现 `BLK_TEST PASS`）→ `ILLUMOS_BLK_TEST PASS`
-- Solaris：`shims/solaris/blk_test.py`（FileOS Solaris 盘 + 额外 virtio-blk 盘，`add_drv` 加载后模块 `_init` 在 devinfo 树中定位 1af4:1042 节点直接自测，console 出现 `BLK_TEST PASS`）→ `SOLARIS_BLK_TEST PASS`
 
 virtio-rng 测试（`virtio-rng-pci-non-transitional`，1af4:1044；guest 自测两次 32 字节随机读取）：
 - Linux：`shims/linux-initramfs/rng_test.py`（内核参数 `rng=1`，需先 `pci_unbind` 解绑内核 `virtio-pci` 驱动）→ `LINUX_RNG_TEST PASS`
@@ -61,7 +60,6 @@ virtio-rng 测试（`virtio-rng-pci-non-transitional`，1af4:1044；guest 自测
 - OpenBSD：`shims/openbsd/rng_test.py`（内建 evcore 内核）→ `OPENBSD_RNG_TEST PASS`
 - DragonFly：`shims/dragonfly/rng_test.py`（`kldload evcore.ko`）→ `DRAGONFLY_RNG_TEST PASS`
 - illumos：`shims/illumos/rng_test.py`（`add_drv -i '"pci1af4,1044.1af4.1100.1"' evcore` + 重启）→ `ILLUMOS_RNG_TEST PASS`
-- Solaris：`shims/solaris/rng_test.py`（`add_drv` + `devfsadm -i evcore` 触发 attach 自测）→ `SOLARIS_RNG_TEST PASS`
 
 virtio-balloon 测试（`virtio-balloon-pci-non-transitional`，1af4:1045；guest 对一块 DMA 页做 inflate 再 deflate 并核对 `actual`）：
 - Linux：`shims/linux-initramfs/balloon_test.py`（`balloon=1`，先 `pci_unbind`）→ `LINUX_BALLOON_TEST PASS`
@@ -70,7 +68,6 @@ virtio-balloon 测试（`virtio-balloon-pci-non-transitional`，1af4:1045；gues
 - OpenBSD：`shims/openbsd/balloon_test.py` → `OPENBSD_BALLOON_TEST PASS`
 - DragonFly：`shims/dragonfly/balloon_test.py` → `DRAGONFLY_BALLOON_TEST PASS`
 - illumos：`shims/illumos/balloon_test.py` → `ILLUMOS_BALLOON_TEST PASS`
-- Solaris：`shims/solaris/balloon_test.py` → `SOLARIS_BALLOON_TEST PASS`
 
 virtio-net 测试（`virtio-net-pci-non-transitional`，1af4:1041；guest 读取 MAC/link 并在 transmitq1 发送一帧 60 字节广播 ARP）：
 - Linux：`shims/linux-initramfs/net_test.py`（`net=1`，先 `pci_unbind`）→ `LINUX_NET_TEST PASS`
@@ -79,14 +76,12 @@ virtio-net 测试（`virtio-net-pci-non-transitional`，1af4:1041；guest 读取
 - OpenBSD：`shims/openbsd/net_test.py` → `OPENBSD_NET_TEST PASS`
 - DragonFly：`shims/dragonfly/net_test.py` → `DRAGONFLY_NET_TEST PASS`
 - illumos：`shims/illumos/net_test.py` → `ILLUMOS_NET_TEST PASS`
-- Solaris：`shims/solaris/net_test.py` → `SOLARIS_NET_TEST PASS`
 
 ## 构建
 
 ### Rust core（各平台共用）
 
-内核模块加载器（FreeBSD `link_elf_obj`、NetBSD `kobj`、DragonFly `link_elf_obj`、illumos/Solaris
-`krtld`）都只支持有限的 x86-64 relocation 且没有 GOT/PLT，所以 core 用
+内核模块加载器（FreeBSD `link_elf_obj`、NetBSD `kobj`、DragonFly `link_elf_obj`、illumos `krtld`）都只支持有限的 x86-64 relocation 且没有 GOT/PLT，所以 core 用
 `-C relocation-model=static -C code-model=kernel` 编到一个裸机 target，再用 `ld.lld -r` 和
 nightly `build-std` 的 `core`/`compiler_builtins` 链接成单个可重定位对象（只剩
 `memcpy/memmove/memset` 未定义，由内核导出）：
@@ -153,22 +148,6 @@ make CC=/opt/gcc-14/bin/gcc LD=/usr/bin/ld evcore
 # -> evcore（ELF64 REL，OSABI Solaris）
 ```
 
-### Solaris 11.4 驱动
-
-与 illumos 同源（DDI API 相同），但有三处差异：
-- Solaris 11.4 的 krtld **不接受 `R_AMD64_PLT32`** 重定位（报 `invalid kernel module relocation
-  type`），`patch-reloc.py` 把 PLT32（type 4）改写为等价的 PC32（type 2，x86-64 上两者计算相同）。
-- Solaris 不导出 `dev_err()`，改用 `cmn_err()`。
-- Solaris 的 `vn_openat` 签名与 illumos 不同（多 `umask`/`startvp`/`fd` 参数），改用 `vn_open()`。
-- Solaris 的启动盘是 transitional virtio-blk（`1af4:1001`），`1af4:1042` 属于第二块 virtio-blk 盘；
-  `vtioblk` 已占用 `pci1af4,1042` 别名且运行期无法卸载，所以 evcore 在 `_init` 中用
-  `ddi_walk_devs()` 按 `vendor-id`/`device-id` 属性找到该节点，绕过驱动绑定直接映射 BAR/DMA 调用
-  Rust core 的 blk C ABI 做自测（模块仅以 `pci1af4,1042.1af4.1100.1` 注册，不影响启动盘）。
-
-```sh
-make CC=/opt/gcc-14/bin/gcc LD=/usr/bin/ld evcore   # 自动运行 patch-reloc.py
-```
-
 ## 运行测试
 
 每个 shim 目录下都有 `load_and_test.py`（QEMU q35 + FileOS 对应 OS 盘 +
@@ -181,7 +160,6 @@ python3 shims/netbsd/load_and_test.py       # -> NETBSD_RPC_TEST PASS
 python3 shims/openbsd/load_and_test.py      # -> OPENBSD_RPC_TEST PASS
 python3 shims/dragonfly/load_and_test.py    # -> DRAGONFLY_RPC_TEST PASS
 python3 shims/illumos/load_and_test.py      # -> ILLUMOS_RPC_TEST PASS
-python3 shims/solaris/load_and_test.py      # -> SOLARIS_RPC_TEST PASS
 ```
 
 ## bring-up 注意事项
@@ -201,7 +179,6 @@ python3 shims/solaris/load_and_test.py      # -> SOLARIS_RPC_TEST PASS
   连续 DMA；`VOP_READDIR_FP` 需要 `struct file *`（由 `fp_open` 得到）。
 - illumos：`devfsadm` 与 `add_drv` 可能并发调用 `attach()`，需要互斥锁并在已 attach 时直接
   返回成功；poll 线程停止用 `condvar` + `stopped` 标志，不能用会被 `bzero` 清零的字段。
-- Solaris：krtld 拒绝 PLT32（用 `patch-reloc.py` 改写为 PC32）；无 `dev_err`（用 `cmn_err`）；
   `vn_openat` 参数不同（用 `vn_open`）；PCI command 需使能 Bus Master + Memory Space
   （`0x0006`），同时屏蔽 legacy INTx（bit 10）和 MSI/MSI-X（polled core 不装中断处理）。
 - 设备 id：`virtio-serial-pci-non-transitional` 是 `0x1043`（`0x1040 + 3`），

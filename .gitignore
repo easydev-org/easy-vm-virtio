@@ -17,7 +17,3 @@ __pycache__/
 /shims/openbsd/virtio_core_kmod.o
 /shims/openbsd/evcore.o
 /shims/openbsd/bsd
-/shims/solaris/virtio_core_kmod.o
-/shims/solaris/evcore
-/shims/solaris/evcore.o
-/shims/solaris/evcore.patched

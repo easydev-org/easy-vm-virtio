@@ -4,7 +4,7 @@ Portable **no_std Rust** virtio core plus thin per-OS kernel shims.
 
 The goal is to write the virtio protocol logic (device state machine, feature negotiation,
 virtqueue, and the device-specific wire protocols) **once**, and only write a small platform
-shim for every target OS (Linux, FreeBSD, NetBSD, OpenBSD, DragonFly, illumos, Solaris,
+shim for every target OS (Linux, FreeBSD, NetBSD, OpenBSD, DragonFly, illumos,
 Windows, macOS DriverKit).
 
 ## Layout

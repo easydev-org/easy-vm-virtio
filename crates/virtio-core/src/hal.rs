@@ -62,7 +62,7 @@ pub trait Hal {
     fn log(&self, level: u8, msg: &str);
 }
 
-/// C ABI view of the HAL for shims written in C (Solaris/BSD/Windows/Linux initramfs).
+/// C ABI view of the HAL for shims written in C (BSD/Windows/Linux initramfs).
 ///
 /// [`HalTableAdapter`] wraps a `HalTable` back into a [`Hal`], so the core is identical for Rust
 /// and C shims.
