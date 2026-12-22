@@ -1,0 +1,10 @@
+/evcore
+/evcore.o
+/kernel.so
+/kernel_stub.c
+/kernel_stub.o
+/kernel.ver
+/kernel_syms.txt
+/needed.txt
+/used.txt
+/virtio_core_kmod.o
