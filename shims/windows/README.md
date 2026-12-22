@@ -1,0 +1,70 @@
+# Windows NT WDM driver shim (`evcore.sys`, x86_64)
+
+A single-file Windows WDM kernel driver (`evcore_x86_64.sys`) that drives every
+virtio PCI function through the shared Rust core (`crates/virtio-core`, linked
+statically) via the C ABI in `shims/common/evcore_abi.h`.  Only 64-bit targets
+are supported: Windows x64 and ReactOS x64 (nightly; ReactOS has no 64-bit
+release yet, only experimental x64 builds).
+
+The shim implements `HalTable` with WDM primitives:
+
+- PCI enumeration/config space: `HalGetBusDataByOffset` / `HalSetBusDataByOffset`
+  with a legacy CF8h/CFCh fallback (ReactOS boot-start drivers run before the
+  PCI bus handler registers)
+- BAR MMIO: `MmMapIoSpace(MmNonCached)` / `MmUnmapIoSpace`; unassigned BARs of
+  hot-plugged devices are placed in a private high-MMIO window
+- DMA: `MmAllocateContiguousMemory` (< 4 GiB) + `MmGetPhysicalAddress`
+- time: `KeQueryPerformanceCounter` / `KeStallExecutionProcessor`
+- report: `\SystemRoot\evcore-report.txt` (or `X:\evcore-report.txt` on early
+  boot) plus a plain-text mirror on COM1 (`0x3F8`)
+
+On `DriverEntry()` it scans `1af4:1040..107f`, runs the shared self-tests
+(blk, rng, balloon, net, serial) and writes the report.  If the BARs are not
+assigned yet (ReactOS PnP assigns them asynchronously) it waits in a system
+thread first.
+
+## Build
+
+No WDK needed: mingw-w64 `x86_64-w64-mingw32-gcc` with its DDK headers
+(`ddk/wdm.h`, `libntoskrnl.a`, `libhal.a`) and the Rust core built by
+`build-rust.sh` (`x86_64-pc-windows-gnu`, `-Z build-std`).
+
+```sh
+./build.sh            # -> evcore_x86_64.sys
+EVSIGN_CERT=cert.pem EVSIGN_KEY=key.pem ./build.sh   # Authenticode-signed
+```
+
+Link flags: `--subsystem native --entry DriverEntry --image-base=0x400000`
+(FreeLoader truncates the image base to 32 bits, so the default 0x140000000 is
+not loadable by ReactOS; 0x400000 works on both Windows and ReactOS).  Only
+`ntoskrnl.exe` and `HAL.dll` are imported.
+
+`evcore.inf` is the optional INF for the standard `drvload`/`pnputil` install
+path (needs a signed catalog); a boot-start service registration or
+`CreateService` only needs the `.sys` file.  `evload.c` is a small WinPE helper
+used by the test to create/start the service (WinPE has no `sc.exe`).
+
+## Test
+
+- **Windows x64 (WinPE)**: `evcore_test.py` boots a remastered FileOS WinPE ISO
+  that registers `evcore.sys` as a boot-start service (SYSTEM hive edited with
+  `reged`, image signed with a self-signed cert and testsigning enabled in the
+  BCD), attaches virtio-blk/rng/balloon/net/serial and reads the report:
+
+```
+blk ... -> BLK_TEST PASS
+rng ... -> RNG_TEST PASS
+balloon ... -> BALLOON_TEST PASS
+net ... -> NET_TEST PASS
+serial ... -> SERIAL_TEST PASS
+```
+
+- **ReactOS x64**: `evcore_reactos_test.py` boots the ReactOS 0.4.17-dev x64
+  boot CD (Live image with `evcore.sys` boot-start in its SYSTEM hive).  Since
+  FreeLoader hangs on a virtio-blk disk at boot, rng/balloon/net/serial are
+  attached at boot and blk is hot-plugged over QMP after the kernel banner; the
+  report is read from COM1:
+
+```
+RNG_TEST PASS / BALLOON_TEST PASS / NET_TEST PASS / SERIAL_TEST PASS / BLK_TEST PASS
+```

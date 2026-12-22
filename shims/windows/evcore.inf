@@ -1,0 +1,42 @@
+; Windows NT WDM driver installation INF for evcore.sys
+;
+; Not a PnP function driver: the shuttle driver enumerates PCI itself and runs the
+; shared Rust virtio core self-tests on start.  Installed with `drvload evcore.inf`
+; (WinPE) or `pnputil /add-driver evcore.inf /install`.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%EVDEV%
+CatalogFile=evcore.cat
+DriverVer=12/22/2026,1.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[DefaultInstall]
+CopyFiles = EvcoreCopyFiles
+AddReg = EvcoreAddReg
+
+[DefaultInstall.Services]
+AddService = evcore,%SPSVCINST_ASSOCSERVICE%,EvcoreService
+
+[EvcoreCopyFiles]
+evcore.sys
+
+[EvcoreAddReg]
+HKR,,,,"evcore Windows NT WDM virtio shim"
+
+[EvcoreService]
+DisplayName = %EvcoreServiceName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\evcore.sys
+LoadOrderGroup = Extended Base
+
+[Strings]
+EVDEV="EasyDev"
+EvcoreServiceName="evcore virtio core shim"

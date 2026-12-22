@@ -1,4 +1,4 @@
-# 内核 shim（Linux / FreeBSD / NetBSD / OpenBSD / DragonFly / illumos / Haiku / Darwin）+ Redox 用户态驱动
+# 内核 shim（Linux / FreeBSD / NetBSD / OpenBSD / DragonFly / illumos / Haiku / Darwin / Windows x64 / ReactOS x64）+ Redox 用户态驱动
 
 `crates/virtio-core` 只用 `no_std` Rust 实现协议与队列逻辑；每个 OS 只需要提供一个薄薄的
 `HalTable` 适配层（C 代码），把平台原语映射进去：
@@ -11,7 +11,7 @@
 | 时间 | `clock_gettime` | `nanouptime` + `DELAY` | `getbinuptime` + `delay` | `getmicrouptime` + `DELAY` | `getmicrouptime` + `DELAY` | `gethrtime` + `drv_usecwait`/`delay` | `clock_gettime` | `system_time`/`snooze` | `clock_get_uptime`/`IODelay` |
 | 轮询线程 | 用户态循环 | `kproc_create`（16 页栈） | `kthread_create` | `kthread_create_deferred` + `kthread_create` | `kthread_create` | `ddi_taskq_create`（单 worker） | 用户态进程主循环 | `init_driver()` 内同步扫描+自测 | `start()` 内同步扫描+自测 |
 | RPC 文件操作 | POSIX | `kern_openat/preadv/pwritev/statat/getdirentries` | `vn_open/vn_rdwr/VOP_GETATTR/VOP_READDIR/vn_close` | `NDINIT+vn_open/vn_rdwr/vn_stat/VOP_READDIR/vn_close` | `fp_open/fp_pread/fp_pwrite/fp_stat/VOP_READDIR/fp_close` | `vn_openat/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | POSIX（用户态） | 设备节点 `/dev/evcore` 输出报告 | `IOLog` 输出报告 |
-| 加载方式 | 内建 initramfs | `kldload evcore.ko` | `modload evcore.kmod`（MISC 模块） | 内建进 `EASYFSMOD_MP` 内核（`evcore* at pci?`） | `kldload evcore.ko` | `add_drv -i '"pci1af4,1043"' evcore` | `evcore` 可执行文件 | legacy add-on（`drivers/bin/evcore` + `drivers/dev/evcore`） | IOKit kext（`kc-builder` 组装进 boot KC，`IOPCIPrimaryMatch` 匹配） |
+| 加载方式 | 内建 initramfs | `kldload evcore.ko` | `modload evcore.kmod`（MISC 模块） | 内建进 `EASYFSMOD_MP` 内核（`evcore* at pci?`） | `kldload evcore.ko` | `add_drv -i '"pci1af4,1043"' evcore` | `evcore` 可执行文件 | legacy add-on（`drivers/bin/evcore` + `drivers/dev/evcore`） | IOKit kext（`kc-builder` 组装进 boot KC，`IOPCIPrimaryMatch` 匹配） | WDM `.sys`（boot-start service / `CreateService` / 可选 INF） |
 
 Linux/BSD/illumos 内核 shim 用 `virtio_serial_init_pci()` 驱动 QEMU `virtio-serial-pci-non-transitional`（1af4:1043），
 通过 `virtio_rpc_init()` 挂上 EVRP 文件操作，并跑内核轮询循环；host 端直接用 EVRP 帧访问
@@ -199,6 +199,38 @@ OpenBSD 8.0 没有可加载模块机制，所以 shim 以普通 `evcore* at pci?
 sh shims/openbsd/build-in-openbsd.sh /tmp/virtio_core_kmod.o /tmp/evcore.c
 # -> /usr/obj/sys/arch/amd64/compile/EASYFSMOD_MP/bsd（替换 FileOS 盘的 /bsd）
 ```
+
+### Windows x64 / ReactOS x64（WDM 驱动 `evcore.sys`，仅 64 位）
+
+单个 PE32+ WDM 驱动 `evcore_x86_64.sys`（Rust core 静态链接，只 import `ntoskrnl.exe` 与
+`HAL.dll`）。`HalTable` 用 WDM 原语实现：PCI config 用 `HalGetBusDataByOffset`/
+`HalSetBusDataByOffset`（ReactOS 启动早期 PCI 总线 handler 未注册时回退到 CF8/CFC port I/O），
+BAR 用 `MmMapIoSpace(MmNonCached)`，DMA 用 `MmAllocateContiguousMemory` +
+`MmGetPhysicalAddress`（<4 GiB），时间用 `KeQueryPerformanceCounter`/
+`KeStallExecutionProcessor`。报告写到 `\SystemRoot\evcore-report.txt`（早期启动回退到
+`X:\evcore-report.txt`）并同步镜像到 COM1（0x3F8）。
+
+要点：
+- 链接 `--subsystem native --entry DriverEntry --image-base=0x400000`：FreeLoader 会把
+  image base 截断成 32 位，`0x140000000` 无法加载；`0x400000` 在 Windows 与 ReactOS 都可用。
+- ReactOS x64 的 PnP 在内核启动后异步分配 BAR；`DriverEntry` 若发现 BAR 未分配，用
+  `PsCreateSystemThread` 等待后再跑自测。热插拔设备未分配的 BAR 放在私有高地址 MMIO 窗口
+  （`0xfd000000 + slot*0x10000`），不依赖 BAR-size 探测写 config。
+- 不要用 `DbgPrint`/`ev_log`：ReactOS x64 调试内核在 COM1 上会递归进入 KD；报告直接写 COM1。
+
+```sh
+cd shims/windows && ./build.sh                    # -> evcore_x86_64.sys
+EVSIGN_CERT=cert.pem EVSIGN_KEY=key.pem ./build.sh  # Authenticode 签名（testsigning）
+```
+
+测试：
+- Windows x64（WinPE）：`shims/windows/evcore_test.py`（重制 WinPE ISO，SYSTEM hive 用 `reged`
+  注册 boot-start service，BCD 开 testsigning，自签名 `.sys`，挂 blk/rng/balloon/net/serial，
+  读报告）→ `WIN_EVCORE_TEST PASS`（五项自测全 PASS）。
+- ReactOS x64：`shims/windows/evcore_reactos_test.py`（ReactOS 0.4.17-dev x64 boot CD Live 镜像，
+  `evcore.sys` 作为 boot-start service；FreeLoader 不能带 virtio-blk 盘启动，所以 rng/balloon/
+  net/serial 开机直接挂，blk 在内核 banner 出现后用 QMP 热插拔；从 COM1 读报告）→
+  `REACTOS_EVCORE_TEST PASS`（`RNG/BALLOON/NET/SERIAL/BLK_TEST PASS`）。
 
 ### DragonFly kmod
 

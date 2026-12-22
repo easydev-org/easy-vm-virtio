@@ -1,0 +1,7 @@
+/evcore_x86_64.o
+/evcore_x86_64.sys
+/evcore_x86_64.signed.sys
+/virtio_core_x86_64.a
+/evload.exe
+__pycache__/
+*.pyc

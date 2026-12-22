@@ -8,6 +8,7 @@ use core::ffi::c_void;
 
 /// A DMA-capable buffer. `virt` is the CPU-visible pointer, `dma` the device-visible address
 /// (physical address or IOVA), `len` its size in bytes.
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DmaBuf {
     pub virt: *mut u8,
