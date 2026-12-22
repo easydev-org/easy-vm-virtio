@@ -44,6 +44,23 @@ __attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(org.easydev.driver.evc
 __private_extern__ kmod_start_func_t *_realmain = 0;
 __private_extern__ kmod_stop_func_t *_antimain = 0;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
+
+/* The C++ static initializer for OSMetaClass registration calls
+ * ___cxa_atexit; kexts are never unloaded, so accept and ignore it. */
+__attribute__((visibility("default"))) int __cxa_atexit(void (*fn)(void *), void *arg, void *dso)
+{
+	(void)fn; (void)arg; (void)dso;
+	return 0;
+}
+
+/* compiler_builtins in the Rust core references libm fma.  Kexts link
+ * against the kernel only (no libSystem), so implement it locally with the
+ * hardware FMA instruction.  fma(x, y, z) = x * y + z with one rounding. */
+__attribute__((visibility("default"), noinline)) double fma(double x, double y, double z)
+{
+	__asm__ volatile ("vfmadd213sd %2, %1, %0" : "+x"(x) : "x"(y), "x"(z));
+	return x;
+}
 EOF
 clang -target x86_64-apple-darwin -mmacosx-version-min="$MIN" -mno-red-zone \
 	-fno-stack-protector -fno-common -D__APPLE__ -DKERNEL -DTARGET_OS_OSX \
@@ -56,6 +73,13 @@ clang -target x86_64-apple-darwin -mmacosx-version-min="$MIN" -mno-red-zone \
 	-undefined dynamic_lookup -o evcore \
 	evcore.o kmod_info.o "$CORE_LIB" \
 	"$SDK/usr/lib/libkmod.a" -L"$SDK/usr/lib" -lSystem
+
+# ld64.lld only produces an MH_BUNDLE with dyld bind opcodes; real IOKit kexts
+# (and OpenCore's injector / kmutil) are MH_KEXT_BUNDLE with classic external
+# relocations.  macho2kext.py converts the bind streams into the
+# LC_DYSYMTAB external relocation table and strips the dyld/platform load
+# commands.
+python3 macho2kext.py evcore
 
 # Assemble the bundle.
 rm -rf evcore.kext

@@ -19,6 +19,7 @@
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -34,8 +35,16 @@ extern "C" {
 #include "evcore_abi.h"
 }
 
+static IOLock *ev_report_lock;
+
 #define super IOService
 OSDefineMetaClassAndStructors(Evcore, IOService)
+
+/* Allocate the report lock before any Evcore instance can start. */
+__attribute__((constructor)) static void evcore_ctor(void)
+{
+	ev_report_lock = IOLockAlloc();
+}
 
 struct EvDmaAlloc {
 	IOBufferMemoryDescriptor *desc;
@@ -174,14 +183,46 @@ static void ev_log(void *cookie, uint8_t level, const uint8_t *msg, size_t len)
 	IOLog("evcore[%u]: %s", (unsigned)level, buf);
 }
 
+/* Plain-text COM1 mirror of the report (0x3F8), so a headless test can read
+ * the self-test result from the QEMU serial log without logging in. */
+static void ev_com1_write_unlocked(const char *p, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		int guard = 100000;
+		unsigned char lsr;
+		unsigned short port;
+
+		do {
+			port = 0x3fd;
+			__asm__ volatile("inb %%dx, %%al" : "=a"(lsr) : "d"(port));
+		} while ((lsr & 0x20) == 0 && --guard > 0);
+		port = 0x3f8;
+		__asm__ volatile("outb %%al, %%dx" : : "a"((unsigned char)p[i]), "d"(port));
+	}
+}
+
+static void ev_com1_write(const char *p, size_t n)
+{
+	if (ev_report_lock)
+		IOLockLock(ev_report_lock);
+	ev_com1_write_unlocked(p, n);
+	if (ev_report_lock)
+		IOLockUnlock(ev_report_lock);
+}
+
 static void ev_report(const char *fmt, ...)
 {
 	va_list ap;
 	char buf[512];
+	int n;
+
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 	IOLog("evcore: %s", buf);
+	n = (int)strlen(buf);
+	if (n > 0)
+		ev_com1_write(buf, (size_t)n);
 }
 
 static bool read_bar_size(IOPCIDevice *pci, UInt8 reg, uint64_t *outSize, bool *is64)
@@ -269,11 +310,26 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 			r.mac[3], r.mac[4], r.mac[5], r.link_up, r.tx_rc, r.rx_rc,
 			r.pass ? "PASS" : "FAIL");
 	} else if (type == 2) {
-		struct EvBlkTest r;
-		ev_blk_selftest(hal, &bars, "BLK-WRITE-TEST-DARWIN!", &r);
-		ev_report("blk id=%04x cap=%llu blksize=%u feats=0x%llx read0=%d write=%d flush=%d readback=%d data=%s -> BLK_TEST %s\n",
-			did, (unsigned long long)r.cap, r.blksize, (unsigned long long)r.feats,
-			r.rn, r.wn, r.fl, r.rn2, r.data, r.pass ? "PASS" : "FAIL");
+		/* The shared blk selftest writes sector 8.  Only run it on a small
+		 * scratch disk; never write to the OpenCore ESP or the macOS system
+		 * disk that macOS itself may have bound to this PCI function. */
+		if (virtio_blk_init_pci(hal, &bars) == 0) {
+			uint64_t cap = virtio_blk_capacity();
+			uint32_t bsz = virtio_blk_block_size();
+			virtio_blk_shutdown();
+			if (cap * (uint64_t)bsz <= 16ULL * 1024 * 1024) {
+				struct EvBlkTest r;
+				ev_blk_selftest(hal, &bars, "BLK-WRITE-TEST-DARWIN!", &r);
+				ev_report("blk id=%04x cap=%llu blksize=%u feats=0x%llx read0=%d write=%d flush=%d readback=%d data=%s -> BLK_TEST %s\n",
+					did, (unsigned long long)r.cap, r.blksize, (unsigned long long)r.feats,
+					r.rn, r.wn, r.fl, r.rn2, r.data, r.pass ? "PASS" : "FAIL");
+			} else {
+				ev_report("blk id=%04x cap=%llu blksize=%u -> BLK_TEST SKIP (not a scratch disk)\n",
+					did, (unsigned long long)cap, bsz);
+			}
+		} else {
+			ev_report("blk id=%04x init failed -> BLK_TEST FAIL\n", did);
+		}
 	} else if (type == 3) {
 		int32_t rc = virtio_serial_init_pci(hal, &bars);
 		int32_t port = -1;
@@ -349,8 +405,10 @@ bool Evcore::start(IOService *provider)
 	hal.log = ev_log;
 
 	uint32_t id = (pci->configRead32(0) >> 16) & 0xffff;
+	ev_com1_write("EVCORE_REPORT_BEGIN\r\n", 21);
 	ev_report("start device id=%04x\n", (unsigned)id);
 	ev_run_device(c, &hal, (uint16_t)id);
+	ev_com1_write("EVCORE_REPORT_END\r\n", 19);
 
 	for (int i = 0; i < 6; i++) {
 		if (c->maps[i])

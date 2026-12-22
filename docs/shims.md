@@ -133,22 +133,37 @@ PureDarwin 没有 DriverKit 运行时（镜像里只有 91 个 `.kext`，没有 
 - 时间：`clock_get_uptime()` / `IODelay()`。
 
 `start()` 中按设备类型调用共享 core 的 `virtio_{blk,rng,balloon,net,serial}_init_pci` 并跑统一自测，
-结果用 `IOLog()` 输出（`evcore: ... -> BLK_TEST PASS` 等）。
+结果用 `IOLog()` 输出（`evcore: ... -> BLK_TEST PASS` 等），同时镜像到 COM1
+（`EVCORE_REPORT_BEGIN..END`）；COM1 写入由 `IOLockAlloc()` 分配的锁串行化。
 
-构建不需要 Xcode：用 `clang++ -target x86_64-apple-darwin -fapple-kext` 和 `ld64.lld` 链接
-`MH_BUNDLE`（与 PureDarwin 自己的 `cmake/kext.cmake` 一致）；Rust core 用自定义
-`x86_64-apple-macosx` target spec（`shims/darwin/darwin-kernel.json`）+ `-Z build-std` 编译。
-kext 通过 `kc-builder`（`github.com/PureDarwin/kc-tools`）以 `-kext` 参数加入 boot kernel
-collection，替换 ESP 上的 `/EFI/BOOT/kernel`，同时把 bundle 放到
-`/System/Library/Extensions/evcore.kext`。
+构建不需要 Xcode：用 `clang++ -target x86_64-apple-darwin -fapple-kext` 编译 shim，
+`ld64.lld` 链接，再由 `macho2kext.py` 转换成真实 IOKit kext 的 Mach-O 格式
+（`MH_KEXT_BUNDLE`，`LC_DYSYMTAB` 的 external/local relocation 表；把 lld 的
+bind/rebase opcode 流翻译成经典重定位，去掉 `LC_DYLD_INFO_ONLY`/`LC_BUILD_VERSION`/
+`LC_FUNCTION_STARTS`/`LC_DATA_IN_CODE`/`LC_LOAD_DYLIB`、lazy stub 的 indirect symbol
+table 和未绑定的未定义符号如 `dyld_stub_binder`）。`kmod_info.c` 里提供 kext 不能链接的
+两个 libSystem 符号：空操作 `___cxa_atexit` 和用 `vfmadd213sd` 实现的 `fma`。
+Rust core 用自定义 `x86_64-apple-macosx` target spec（`shims/darwin/darwin-kernel.json`）
++ `-Z build-std` 编译。
 
 ```sh
 cd shims/darwin && DARWIN_SDK=/path/to/MacOSX.sdk ./build.sh   # -> ./evcore.kext
 ```
 
-验证（PureDarwin 盘走 AHCI 启动，另挂 virtio-blk/rng/balloon/net/serial 五个 modern
-non-transitional 设备，agent 读 `dmesg`）：`BLK_TEST PASS`、`RNG_TEST PASS`、
-`BALLOON_TEST PASS`、`NET_TEST PASS`、`SERIAL_TEST PASS`。
+加载方式：PureDarwin 用 `kc-builder`（`github.com/PureDarwin/kc-tools`）以 `-kext` 加入
+boot kernel collection（或把 bundle 放到 `/System/Library/Extensions/evcore.kext`）；真实
+macOS 14 由 OpenCore 的 `Kernel/Add` 注入 boot KC（SIP 开启时 `kmutil load -p` 未签名 kext
+会返回 `KMErrorDomain Code=27`，需要用户批准）。kext 的 personality 使用独立的
+`IOMatchCategory`，避免和同样匹配 `1af4:1040..107f` 的 `AppleVirtIO` 冲突；
+`IOPCIPrimaryMatch` 只匹配 modern ID `0x1040..0x107f`，transitional 设备留给系统驱动。
+blk 自测写第 8 扇区，只对 ≤16 MiB 的 scratch 盘执行（更大的盘输出 `BLK_TEST SKIP`）。
+报告同时镜像到 COM1（`EVCORE_REPORT_BEGIN..END`）。
+
+验证（真实 macOS 14 + OpenCore 注入，另挂 virtio-blk/rng/balloon/net/serial 五个 modern
+non-transitional scratch 设备，关闭 kernel verbose serial 后读 COM1）：
+`BLK_TEST PASS`、`RNG_TEST PASS`、`BALLOON_TEST PASS`、`NET_TEST PASS`、
+`SERIAL_TEST PASS`（`shims/darwin/evcore_test_real.py`）。PureDarwin 盘走 AHCI 启动的
+旧测试脚本 `evcore_test.py` 仍保留。
 
 ## 构建
 
