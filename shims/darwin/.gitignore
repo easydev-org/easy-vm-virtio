@@ -1,0 +1,5 @@
+/evcore
+/evcore.o
+/kmod_info.c
+/kmod_info.o
+/evcore.kext/

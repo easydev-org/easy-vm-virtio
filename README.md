@@ -23,6 +23,8 @@ Hurd, Haiku, Darwin).
   - `serial_rpc.rs` / `rpc_server.rs` — in-kernel EVRP RPC server (files + jobs)
   - `vsock.rs` — virtio-vsock wire protocol (header, credits, stream state machine)
   - `rpc.rs` — private "extra" host↔guest frame protocol (EVRP, replaces the userspace agent)
+- `shims/haiku/` — Haiku kernel add-on shim (legacy driver + shared core selftests)
+- `shims/darwin/` — Darwin/PureDarwin IOKit kext shim (shared core selftests)
 - `shims/redox/` — Redox userspace driver shim (`evcore`, Rust binary linking the shared core)
 - `shims/linux-initramfs/` — Phase-1 Linux shim: static musl `init` + QEMU microvm/q35 tests
   (`qemu_test.py` for the raw port, `rpc_test.py` for the private RPC protocol; `PCI=1` selects

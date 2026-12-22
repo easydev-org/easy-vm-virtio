@@ -1,22 +1,21 @@
-# 内核 shim（Linux / FreeBSD / NetBSD / OpenBSD / DragonFly / illumos / Haiku）+ Redox 用户态驱动
+# 内核 shim（Linux / FreeBSD / NetBSD / OpenBSD / DragonFly / illumos / Haiku / Darwin）+ Redox 用户态驱动
 
 `crates/virtio-core` 只用 `no_std` Rust 实现协议与队列逻辑；每个 OS 只需要提供一个薄薄的
 `HalTable` 适配层（C 代码），把平台原语映射进去：
 
-| HAL 原语 | Linux (`shims/linux-initramfs`) | FreeBSD (`shims/freebsd`) | NetBSD (`shims/netbsd`) | OpenBSD (`shims/openbsd`) | DragonFly (`shims/dragonfly`) | illumos (`shims/illumos`) | Redox (`shims/redox`, 用户态) | Haiku (`shims/haiku`) |
-|---|---|---|---|---|---|---|---|---|---|---|
-| PCI config | `/sys`/`/proc` 或 port I/O | `pci_read_config`/`pci_write_config` | `pci_conf_read`/`pci_conf_write` | `pci_conf_read`/`pci_conf_write` | `pci_read_config`/`pci_write_config` | `pci_config_setup` + get/put | 用户态 `mmap`/`SYS_IOPL` | `bus_managers/pci/v1` (`get_nth_pci_info`/`read_pci_config`/`write_pci_config`) |
-| BAR 映射 | `mmap`/port I/O | `bus_alloc_resource_any` + `pmap_mapdev` | `x86_mem_add_mapping` | `_bus_space_map` | `bus_alloc_resource_any(RF_ACTIVE)` + `rman_get_virtual` | `ddi_regs_map_setup` | `/scheme/memory/physical@uc` | `map_physical_memory` (`B_ANY_KERNEL_ADDRESS`) |
-| DMA | `mmap`/virtio-mmio | `contigmalloc` + `pmap_kextract` | `bus_dmamem_alloc/map/load` | `bus_dmamem_alloc/map/load` | `bus_dmamem_coherent_any` | `ddi_dma_alloc_handle` + `ddi_dma_mem_alloc` + `ddi_dma_addr_bind_handle` | `zeroed@wb?phys_contiguous` + `SYS_VIRTTOPHYS` | `create_area(B_CONTIGUOUS)` + `get_memory_map` |
-| 时间 | `clock_gettime` | `nanouptime` + `DELAY` | `getbinuptime` + `delay` | `getmicrouptime` + `DELAY` | `getmicrouptime` + `DELAY` | `gethrtime` + `drv_usecwait`/`delay` | `clock_gettime` | `system_time`/`snooze` |
-| 轮询线程 | 用户态循环 | `kproc_create`（16 页栈） | `kthread_create` | `kthread_create_deferred` + `kthread_create` | `kthread_create` | `ddi_taskq_create`（单 worker） | 用户态进程主循环 | `init_driver()` 内同步扫描+自测 |
-| RPC 文件操作 | POSIX | `kern_openat/preadv/pwritev/statat/getdirentries` | `vn_open/vn_rdwr/VOP_GETATTR/VOP_READDIR/vn_close` | `NDINIT+vn_open/vn_rdwr/vn_stat/VOP_READDIR/vn_close` | `fp_open/fp_pread/fp_pwrite/fp_stat/VOP_READDIR/fp_close` | `vn_openat/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | `vn_open/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | POSIX（用户态） | 设备节点 `/dev/evcore` 输出报告 |
-| 加载方式 | 内建 initramfs | `kldload evcore.ko` | `modload evcore.kmod`（MISC 模块） | 内建进 `EASYFSMOD_MP` 内核（`evcore* at pci?`） | `kldload evcore.ko` | `add_drv -i '"pci1af4,1043"' evcore` | `evcore` 可执行文件 | legacy add-on（`drivers/bin/evcore` + `drivers/dev/evcore`） |
+| HAL 原语 | Linux (`shims/linux-initramfs`) | FreeBSD (`shims/freebsd`) | NetBSD (`shims/netbsd`) | OpenBSD (`shims/openbsd`) | DragonFly (`shims/dragonfly`) | illumos (`shims/illumos`) | Redox (`shims/redox`, 用户态) | Haiku (`shims/haiku`) | Darwin (`shims/darwin`, IOKit kext) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| PCI config | `/sys`/`/proc` 或 port I/O | `pci_read_config`/`pci_write_config` | `pci_conf_read`/`pci_conf_write` | `pci_conf_read`/`pci_conf_write` | `pci_read_config`/`pci_write_config` | `pci_config_setup` + get/put | 用户态 `mmap`/`SYS_IOPL` | `bus_managers/pci/v1` (`get_nth_pci_info`/`read_pci_config`/`write_pci_config`) | `IOPCIDevice::configRead/Write8/16/32` |
+| BAR 映射 | `mmap`/port I/O | `bus_alloc_resource_any` + `pmap_mapdev` | `x86_mem_add_mapping` | `_bus_space_map` | `bus_alloc_resource_any(RF_ACTIVE)` + `rman_get_virtual` | `ddi_regs_map_setup` | `/scheme/memory/physical@uc` | `map_physical_memory` (`B_ANY_KERNEL_ADDRESS`) | `getDeviceMemoryWithRegister()->map()` / `IOMemoryDescriptor::withPhysicalAddress()` |
+| DMA | `mmap`/virtio-mmio | `contigmalloc` + `pmap_kextract` | `bus_dmamem_alloc/map/load` | `bus_dmamem_alloc/map/load` | `bus_dmamem_coherent_any` | `ddi_dma_alloc_handle` + `ddi_dma_mem_alloc` + `ddi_dma_addr_bind_handle` | `zeroed@wb?phys_contiguous` + `SYS_VIRTTOPHYS` | `create_area(B_CONTIGUOUS)` + `get_memory_map` | `IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIOMemoryPhysicallyContiguous)` |
+| 时间 | `clock_gettime` | `nanouptime` + `DELAY` | `getbinuptime` + `delay` | `getmicrouptime` + `DELAY` | `getmicrouptime` + `DELAY` | `gethrtime` + `drv_usecwait`/`delay` | `clock_gettime` | `system_time`/`snooze` | `clock_get_uptime`/`IODelay` |
+| 轮询线程 | 用户态循环 | `kproc_create`（16 页栈） | `kthread_create` | `kthread_create_deferred` + `kthread_create` | `kthread_create` | `ddi_taskq_create`（单 worker） | 用户态进程主循环 | `init_driver()` 内同步扫描+自测 | `start()` 内同步扫描+自测 |
+| RPC 文件操作 | POSIX | `kern_openat/preadv/pwritev/statat/getdirentries` | `vn_open/vn_rdwr/VOP_GETATTR/VOP_READDIR/vn_close` | `NDINIT+vn_open/vn_rdwr/vn_stat/VOP_READDIR/vn_close` | `fp_open/fp_pread/fp_pwrite/fp_stat/VOP_READDIR/fp_close` | `vn_openat/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | `vn_open/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | POSIX（用户态） | 设备节点 `/dev/evcore` 输出报告 | `IOLog` 输出报告 |
+| 加载方式 | 内建 initramfs | `kldload evcore.ko` | `modload evcore.kmod`（MISC 模块） | 内建进 `EASYFSMOD_MP` 内核（`evcore* at pci?`） | `kldload evcore.ko` | `add_drv -i '"pci1af4,1043"' evcore` | `evcore` 可执行文件 | legacy add-on（`drivers/bin/evcore` + `drivers/dev/evcore`） | IOKit kext（`kc-builder` 组装进 boot KC，`IOPCIPrimaryMatch` 匹配） |
 
 Linux/BSD/illumos 内核 shim 用 `virtio_serial_init_pci()` 驱动 QEMU `virtio-serial-pci-non-transitional`（1af4:1043），
 通过 `virtio_rpc_init()` 挂上 EVRP 文件操作，并跑内核轮询循环；host 端直接用 EVRP 帧访问
-guest 文件系统，无需任何用户态 agent。Haiku 与 Redox 的 shim 目前只跑共享自测（blk/rng/
-balloon/net/serial），不挂 EVRP。
+guest 文件系统，无需任何用户态 agent。Haiku、Darwin 与 Redox 的 shim 目前只跑共享自测（blk/rng/balloon/net/serial），不挂 EVRP。
 
 ### 共享 C 头文件 `shims/common/evcore_abi.h`
 
@@ -118,6 +117,38 @@ cd shims/haiku && HAIKU_HEADERS=/path/to/haiku/headers ./build.sh   # -> ./evcor
 
 验证（Haiku scratch 盘 + virtio-blk/rng/balloon/net/serial 五个设备，agent 内 `cat /dev/evcore`）：
 `BLK_TEST PASS`、`RNG_TEST PASS`、`BALLOON_TEST PASS`、`NET_TEST PASS`、`SERIAL_TEST PASS`。
+
+### Darwin / PureDarwin IOKit kext shim（`shims/darwin`）
+
+PureDarwin 没有 DriverKit 运行时（镜像里只有 91 个 `.kext`，没有 `.dext`、没有
+`SystemExtensions.framework`，`DriverKit.framework` 只有非 Apple-ABI 的头文件），所以 Darwin 侧是
+一个绑定 `IOPCIDevice` 的 IOKit kext（`org.easydev.driver.evcore`，`IOPCIPrimaryMatch`
+`1af4:1040..107f`，`IOProbeScore 9000`）：
+
+- PCI 配置空间：`IOPCIDevice::configRead/Write8/16/32`；
+- BAR MMIO：`getDeviceMemoryWithRegister()->map()`，失败时探测 BAR 大小后用
+  `IOMemoryDescriptor::withPhysicalAddress()` 映射；
+- DMA：`IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+  kIODirectionInOut | kIOMemoryPhysicallyContiguous, ...)` + `getPhysicalAddress()`；
+- 时间：`clock_get_uptime()` / `IODelay()`。
+
+`start()` 中按设备类型调用共享 core 的 `virtio_{blk,rng,balloon,net,serial}_init_pci` 并跑统一自测，
+结果用 `IOLog()` 输出（`evcore: ... -> BLK_TEST PASS` 等）。
+
+构建不需要 Xcode：用 `clang++ -target x86_64-apple-darwin -fapple-kext` 和 `ld64.lld` 链接
+`MH_BUNDLE`（与 PureDarwin 自己的 `cmake/kext.cmake` 一致）；Rust core 用自定义
+`x86_64-apple-macosx` target spec（`shims/darwin/darwin-kernel.json`）+ `-Z build-std` 编译。
+kext 通过 `kc-builder`（`github.com/PureDarwin/kc-tools`）以 `-kext` 参数加入 boot kernel
+collection，替换 ESP 上的 `/EFI/BOOT/kernel`，同时把 bundle 放到
+`/System/Library/Extensions/evcore.kext`。
+
+```sh
+cd shims/darwin && DARWIN_SDK=/path/to/MacOSX.sdk ./build.sh   # -> ./evcore.kext
+```
+
+验证（PureDarwin 盘走 AHCI 启动，另挂 virtio-blk/rng/balloon/net/serial 五个 modern
+non-transitional 设备，agent 读 `dmesg`）：`BLK_TEST PASS`、`RNG_TEST PASS`、
+`BALLOON_TEST PASS`、`NET_TEST PASS`、`SERIAL_TEST PASS`。
 
 ## 构建
 
