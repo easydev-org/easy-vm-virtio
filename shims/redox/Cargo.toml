@@ -1,0 +1,22 @@
+[package]
+name = "evcore-redox"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "evcore"
+path = "src/main.rs"
+
+[dependencies]
+virtio-core = { path = "../../crates/virtio-core", default-features = false, features = ["std"] }
+libc = "0.2"
+redox_syscall = { version = "0.9", features = ["userspace"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace]

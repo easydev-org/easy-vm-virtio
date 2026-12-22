@@ -4,8 +4,8 @@ Portable **no_std Rust** virtio core plus thin per-OS kernel shims.
 
 The goal is to write the virtio protocol logic (device state machine, feature negotiation,
 virtqueue, and the device-specific wire protocols) **once**, and only write a small platform
-shim for every target OS (Linux, FreeBSD, NetBSD, OpenBSD, DragonFly, illumos,
-Windows, macOS DriverKit).
+shim for every target OS (Linux, FreeBSD, NetBSD, OpenBSD, DragonFly, illumos, Redox,
+Hurd, Haiku, Darwin).
 
 ## Layout
 
@@ -23,6 +23,7 @@ Windows, macOS DriverKit).
   - `serial_rpc.rs` / `rpc_server.rs` — in-kernel EVRP RPC server (files + jobs)
   - `vsock.rs` — virtio-vsock wire protocol (header, credits, stream state machine)
   - `rpc.rs` — private "extra" host↔guest frame protocol (EVRP, replaces the userspace agent)
+- `shims/redox/` — Redox userspace driver shim (`evcore`, Rust binary linking the shared core)
 - `shims/linux-initramfs/` — Phase-1 Linux shim: static musl `init` + QEMU microvm/q35 tests
   (`qemu_test.py` for the raw port, `rpc_test.py` for the private RPC protocol; `PCI=1` selects
   the virtio-pci modern transport on q35).

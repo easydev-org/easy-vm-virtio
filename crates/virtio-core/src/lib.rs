@@ -19,7 +19,7 @@
 #[no_mangle]
 pub extern "C" fn rust_eh_personality() {}
 
-#[cfg(all(not(test), feature = "freestanding"))]
+#[cfg(all(not(test), feature = "freestanding", not(feature = "std")))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}

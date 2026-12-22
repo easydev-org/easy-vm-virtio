@@ -1,19 +1,19 @@
-# 内核 shim（Linux / FreeBSD / NetBSD / OpenBSD / DragonFly / illumos）
+# 内核 shim（Linux / FreeBSD / NetBSD / OpenBSD / DragonFly / illumos）+ Redox 用户态驱动
 
 `crates/virtio-core` 只用 `no_std` Rust 实现协议与队列逻辑；每个 OS 只需要提供一个薄薄的
 `HalTable` 适配层（C 代码），把平台原语映射进去：
 
-| HAL 原语 | Linux (`shims/linux-initramfs`) | FreeBSD (`shims/freebsd`) | NetBSD (`shims/netbsd`) | OpenBSD (`shims/openbsd`) | DragonFly (`shims/dragonfly`) | illumos (`shims/illumos`) |
-|---|---|---|---|---|---|---|
-| PCI config | `/sys`/`/proc` 或 port I/O | `pci_read_config`/`pci_write_config` | `pci_conf_read`/`pci_conf_write` | `pci_conf_read`/`pci_conf_write` | `pci_read_config`/`pci_write_config` | `pci_config_setup` + get/put | `pci_config_setup` + get/put |
-| BAR 映射 | `mmap`/port I/O | `bus_alloc_resource_any` + `pmap_mapdev` | `x86_mem_add_mapping` | `_bus_space_map` | `bus_alloc_resource_any(RF_ACTIVE)` + `rman_get_virtual` | `ddi_regs_map_setup` | `ddi_regs_map_setup` |
-| DMA | `mmap`/virtio-mmio | `contigmalloc` + `pmap_kextract` | `bus_dmamem_alloc/map/load` | `bus_dmamem_alloc/map/load` | `bus_dmamem_coherent_any` | `ddi_dma_alloc_handle` + `ddi_dma_mem_alloc` + `ddi_dma_addr_bind_handle` | 同 illumos |
-| 时间 | `clock_gettime` | `nanouptime` + `DELAY` | `getbinuptime` + `delay` | `getmicrouptime` + `DELAY` | `getmicrouptime` + `DELAY` | `gethrtime` + `drv_usecwait`/`delay` | 同 illumos |
-| 轮询线程 | 用户态循环 | `kproc_create`（16 页栈） | `kthread_create` | `kthread_create_deferred` + `kthread_create` | `kthread_create` | `ddi_taskq_create`（单 worker） | 同 illumos |
-| RPC 文件操作 | POSIX | `kern_openat/preadv/pwritev/statat/getdirentries` | `vn_open/vn_rdwr/VOP_GETATTR/VOP_READDIR/vn_close` | `NDINIT+vn_open/vn_rdwr/vn_stat/VOP_READDIR/vn_close` | `fp_open/fp_pread/fp_pwrite/fp_stat/VOP_READDIR/fp_close` | `vn_openat/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | `vn_open/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` |
-| 加载方式 | 内建 initramfs | `kldload evcore.ko` | `modload evcore.kmod`（MISC 模块） | 内建进 `EASYFSMOD_MP` 内核（`evcore* at pci?`） | `kldload evcore.ko` | `add_drv -i '"pci1af4,1043"' evcore` | `add_drv -i '"pci1af4,1043"' evcore` |
+| HAL 原语 | Linux (`shims/linux-initramfs`) | FreeBSD (`shims/freebsd`) | NetBSD (`shims/netbsd`) | OpenBSD (`shims/openbsd`) | DragonFly (`shims/dragonfly`) | illumos (`shims/illumos`) | Redox (`shims/redox`, 用户态) |
+|---|---|---|---|---|---|---|---|---|
+| PCI config | `/sys`/`/proc` 或 port I/O | `pci_read_config`/`pci_write_config` | `pci_conf_read`/`pci_conf_write` | `pci_conf_read`/`pci_conf_write` | `pci_read_config`/`pci_write_config` | `pci_config_setup` + get/put | `pci_config_setup` + get/put | 用户态 `mmap`/`SYS_IOPL` |
+| BAR 映射 | `mmap`/port I/O | `bus_alloc_resource_any` + `pmap_mapdev` | `x86_mem_add_mapping` | `_bus_space_map` | `bus_alloc_resource_any(RF_ACTIVE)` + `rman_get_virtual` | `ddi_regs_map_setup` | `ddi_regs_map_setup` | `/scheme/memory/physical@uc` |
+| DMA | `mmap`/virtio-mmio | `contigmalloc` + `pmap_kextract` | `bus_dmamem_alloc/map/load` | `bus_dmamem_alloc/map/load` | `bus_dmamem_coherent_any` | `ddi_dma_alloc_handle` + `ddi_dma_mem_alloc` + `ddi_dma_addr_bind_handle` | 同 illumos | `zeroed@wb?phys_contiguous` + `SYS_VIRTTOPHYS` |
+| 时间 | `clock_gettime` | `nanouptime` + `DELAY` | `getbinuptime` + `delay` | `getmicrouptime` + `DELAY` | `getmicrouptime` + `DELAY` | `gethrtime` + `drv_usecwait`/`delay` | 同 illumos | `clock_gettime` |
+| 轮询线程 | 用户态循环 | `kproc_create`（16 页栈） | `kthread_create` | `kthread_create_deferred` + `kthread_create` | `kthread_create` | `ddi_taskq_create`（单 worker） | 同 illumos | 用户态进程主循环 |
+| RPC 文件操作 | POSIX | `kern_openat/preadv/pwritev/statat/getdirentries` | `vn_open/vn_rdwr/VOP_GETATTR/VOP_READDIR/vn_close` | `NDINIT+vn_open/vn_rdwr/vn_stat/VOP_READDIR/vn_close` | `fp_open/fp_pread/fp_pwrite/fp_stat/VOP_READDIR/fp_close` | `vn_openat/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | `vn_open/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | POSIX（用户态） |
+| 加载方式 | 内建 initramfs | `kldload evcore.ko` | `modload evcore.kmod`（MISC 模块） | 内建进 `EASYFSMOD_MP` 内核（`evcore* at pci?`） | `kldload evcore.ko` | `add_drv -i '"pci1af4,1043"' evcore` | `add_drv -i '"pci1af4,1043"' evcore` | `evcore` 可执行文件 |
 
-所有 shim 都用 `virtio_serial_init_pci()` 驱动 QEMU `virtio-serial-pci-non-transitional`（1af4:1043），
+Linux/BSD/illumos 内核 shim 用 `virtio_serial_init_pci()` 驱动 QEMU `virtio-serial-pci-non-transitional`（1af4:1043），
 通过 `virtio_rpc_init()` 挂上 EVRP 文件操作，并跑内核轮询循环；host 端直接用 EVRP 帧访问
 guest 文件系统，无需任何用户态 agent。
 
@@ -76,6 +76,22 @@ virtio-net 测试（`virtio-net-pci-non-transitional`，1af4:1041；guest 读取
 - OpenBSD：`shims/openbsd/net_test.py` → `OPENBSD_NET_TEST PASS`
 - DragonFly：`shims/dragonfly/net_test.py` → `DRAGONFLY_NET_TEST PASS`
 - illumos：`shims/illumos/net_test.py` → `ILLUMOS_NET_TEST PASS`
+
+### Redox 用户态驱动 shim（`shims/redox`）
+
+Redox 的驱动是用户态进程，`shims/redox` 是一个链接共享 Rust core 的 Rust 可执行文件 `evcore`：
+
+- PCI 配置空间：`SYS_IOPL`（110，root）后用 0xCF8/0xCFC 端口 I/O 扫描并读写；
+- BAR 映射：`/scheme/memory/physical@uc` + `mmap(MAP_SHARED)`；
+- DMA：`/scheme/memory/zeroed@wb?phys_contiguous` + `mmap(MAP_PRIVATE)` + `SYS_VIRTTOPHYS`（949）；
+- 自动扫描 `1af4:1040..107f` 的所有 virtio PCI 设备，调用 core 的 `virtio_{blk,rng,balloon,net,serial}_init_pci` 并跑统一自测。
+
+```sh
+cd shims/redox && REDOXLIBS=/path/to/redoxlibs ./build.sh   # -> ./evcore
+```
+
+验证（Redox scratch 盘 + virtio-blk/rng/balloon/net/serial 五个设备，agent 上传后 root 运行）：
+`BLK_TEST PASS`、`RNG_TEST PASS`、`BALLOON_TEST PASS`、`NET_TEST PASS`、`SERIAL_TEST PASS`。
 
 ## 构建
 
