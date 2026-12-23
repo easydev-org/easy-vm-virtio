@@ -49,7 +49,7 @@ core 实现 11 个 virtio 1.0+ 设备驱动，均通过 C ABI 暴露给各 OS sh
 | virtio-scsi (id 8) | `scsi.rs` / `scsi_dev.rs` | `virtio_scsi_init[_pci]` / `features` / `command` / `test_unit_ready` / `inquiry` / `read_capacity` / `read10` / `write10` / `sync_cache` / `last_resp` / `shutdown` | **requestq 是队列 2**（0=controlq，1=eventq）；链顺序 data-out: `[req][data][resp]`，data-in: `[req][resp][data]`；LUN[0]=1；CDB/sense 默认 32/96；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
 | virtio-gpu 2D (id 16) | `gpu.rs` / `gpu_dev.rs` | `virtio_gpu_init[_pci]` / `display_info` / `framebuffer_init` / `width` / `height` / `stride` / `framebuffer` / `clear` / `fill_rect` / `flush` / `shutdown` | 纯软件线性 2D framebuffer（B8G8R8A8），无 3D/virgl；GET_DISPLAY_INFO + RESOURCE_CREATE_2D + ATTACH_BACKING + SET_SCANOUT + TRANSFER_TO_HOST_2D + RESOURCE_FLUSH；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
 | virtio-snd (id 25) | `snd.rs` / `snd_dev.rs` | `virtio_snd_init[_pci]` / `counts` / `pcm_info` / `pcm_setup` / `pcm_start` / `pcm_release` / `pcm_write` / `play_silence` / `shutdown` | controlq(0)+txq(2)；PCM_INFO/SET_PARAMS/PREPARE/START/STOP/RELEASE，txq 静音播放；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
-| virtio-vsock (id 19) | `vsock.rs` / `vsock_dev.rs` | `virtio_vsock_init[_pci]` / `features` / `guest_cid` / `state` / `connect` / `listen` / `poll` / `send` / `recv` / `wait` / `last_pkt` / `shutdown_stream` / `shutdown` | rxq(0)+txq(1)+eventq(2)；STREAM REQUEST/RESPONSE/RW/SHUTDOWN；容器无 `/dev/vhost-vsock`，测试用 `shims/linux-initramfs/vhost_user_vsock.py` 最小 vhost-user 后端 + QEMU `vhost-user-vsock-pci-non-transitional`（需要 `memory-backend-memfd,share=on`）；Linux 已验证 |
+| virtio-vsock (id 19) | `vsock.rs` / `vsock_dev.rs` | `virtio_vsock_init[_pci]` / `features` / `guest_cid` / `state` / `connect` / `listen` / `poll` / `send` / `recv` / `wait` / `last_pkt` / `shutdown_stream` / `shutdown` | rxq(0)+txq(1)+eventq(2)；STREAM REQUEST/RESPONSE/RW/SHUTDOWN；容器无 `/dev/vhost-vsock`，测试用 `shims/linux-initramfs/vhost_user_vsock.py` 最小 vhost-user 后端 + QEMU `vhost-user-vsock-pci-non-transitional`（需要 `memory-backend-memfd,share=on`）；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos/Redox 已验证 |
 
 virtio-blk 测试：
 - Linux：`shims/linux-initramfs/blk_test.py`（QEMU q35 + `virtio-blk-pci-non-transitional`，guest 自测容量/读/写/flush/回读）→ `LINUX_BLK_TEST PASS`
@@ -128,8 +128,11 @@ Haiku 驱动采用 legacy add-on 模型（`api_version` / `init_hardware` / `ini
 cd shims/haiku && HAIKU_HEADERS=/path/to/haiku/headers ./build.sh   # -> ./evcore
 ```
 
-验证（Haiku scratch 盘 + virtio-blk/rng/balloon/net/serial 五个设备，agent 内 `cat /dev/evcore`）：
-`BLK_TEST PASS`、`RNG_TEST PASS`、`BALLOON_TEST PASS`、`NET_TEST PASS`、`SERIAL_TEST PASS`。
+验证（Haiku scratch 盘 + virtio-blk/rng/balloon/net/serial/input/9p/scsi/gpu(2D)/snd，agent 内
+`cat /dev/evcore`）：`BLK/RNG/BALLOON/NET/SERIAL/INPUT/P9/SCSI/GPU/SND_TEST PASS`。
+注意镜像里 `add-ons/kernel/boot/virtio_scsi.disabled` 和 `busses/scsi/virtio_scsi.disabled`
+仍会被 boot 阶段加载并抢占 1af4:1048（表现为启动停在 Haiku logo 且 agent 不回来），
+测试前需要删除这两个文件（测试脚本已处理）。
 
 ### Darwin / PureDarwin IOKit kext shim（`shims/darwin`）
 
@@ -172,10 +175,14 @@ macOS 14 由 OpenCore 的 `Kernel/Add` 注入 boot KC（SIP 开启时 `kmutil lo
 blk 自测写第 8 扇区，只对 ≤16 MiB 的 scratch 盘执行（更大的盘输出 `BLK_TEST SKIP`）。
 报告同时镜像到 COM1（`EVCORE_REPORT_BEGIN..END`）。
 
-验证（真实 macOS 14 + OpenCore 注入，另挂 virtio-blk/rng/balloon/net/serial 五个 modern
-non-transitional scratch 设备，关闭 kernel verbose serial 后读 COM1）：
-`BLK_TEST PASS`、`RNG_TEST PASS`、`BALLOON_TEST PASS`、`NET_TEST PASS`、
-`SERIAL_TEST PASS`（`shims/darwin/evcore_test_real.py`）。PureDarwin 盘走 AHCI 启动的
+kext 链接：core 的 `-bundle` 链接使用新 `libvirtio_core.a`，并附一个极小的 `libkmod_stub.c`
+提供 `_start`/`_stop`/`OSKextGetCurrent*`（旧 kext 用 `-undefined dynamic_lookup` 链接，
+新驱动的符号会留成未解析，加载后首调用即崩溃）；`evcore_test_real.py` 支持
+`EVCORE_OLDONLY=1` 只挂旧五项，`EVCORE_EXTRA=input,p9,scsi,gpu,snd` 按需挑新设备。
+
+验证（真实 macOS 14 + OpenCore 注入，另挂全部 modern non-transitional scratch 设备，读 COM1）：
+`BLK/RNG/BALLOON/NET/SERIAL/INPUT/P9/SCSI/GPU/SND_TEST PASS`（逐项跑
+`shims/darwin/evcore_test_real.py` 的 `EVCORE_EXTRA`）。PureDarwin 盘走 AHCI 启动的
 旧测试脚本 `evcore_test.py` 仍保留。
 
 ## 构建
@@ -255,6 +262,8 @@ EVSIGN_CERT=cert.pem EVSIGN_KEY=key.pem ./build.sh  # Authenticode 签名（test
 - Windows x64（WinPE）：`shims/windows/evcore_test.py`（重制 WinPE ISO，SYSTEM hive 用 `reged`
   注册 boot-start service，BCD 开 testsigning，自签名 `.sys`，挂 blk/rng/balloon/net/serial，
   读报告）→ `WIN_EVCORE_TEST PASS`（五项自测全 PASS）。
+- Windows 11 x64 新驱动：`shims/windows/evcore_tiny11_test.py` 默认挂上 input/9p/scsi/gpu/snd
+  五个 modern scratch 设备，期望 `INPUT/P9/SCSI/GPU/SND_TEST PASS`（`EVCORE_OLDONLY=1` 可只跑旧五项）。
 - ReactOS x64：`shims/windows/evcore_reactos_test.py`（ReactOS 0.4.17-dev x64 boot CD Live 镜像，
   `evcore.sys` 作为 boot-start service；FreeLoader 不能带 virtio-blk 盘启动，所以 rng/balloon/
   net/serial 开机直接挂，blk 在内核 banner 出现后用 QMP 热插拔；从 COM1 读报告）→

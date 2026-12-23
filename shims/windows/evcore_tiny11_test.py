@@ -54,6 +54,13 @@ with open(blk, 'wb') as f:
     f.write(mbr)
     f.truncate(4 * 1024 * 1024)
 
+share = work / 'share'
+share.mkdir()
+(share / 'hello.txt').write_text('hello from 9p host\n')
+scsi = work / 'scsi.raw'
+with open(scsi, 'wb') as f:
+    f.truncate(4 * 1024 * 1024)
+
 vser = work / 'vser.sock'
 ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 ls.bind(str(vser))
@@ -86,6 +93,17 @@ cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off", "-cpu", "Sk
        "-chardev", "socket,id=vser0,path=%s,server=off" % vser,
        "-device", "virtio-serial-pci-non-transitional",
        "-device", "virtserialport,chardev=vser0,name=fileos",
+       *([] if os.environ.get('EVCORE_OLDONLY') == '1' else [
+       "-device", "virtio-keyboard-pci,disable-legacy=on",
+       "-fsdev", "local,path=%s,security_model=none,id=p9dev" % share,
+       "-device", "virtio-9p-pci-non-transitional,fsdev=p9dev,mount_tag=evtest",
+       "-device", "virtio-scsi-pci-non-transitional,id=scsi0",
+       "-drive", "file=%s,if=none,format=raw,id=sd0" % scsi,
+       "-device", "scsi-hd,drive=sd0,bus=scsi0.0",
+       "-device", "virtio-gpu-pci,disable-legacy=on",
+       "-audiodev", "none,id=a0",
+       "-device", "virtio-sound-pci,audiodev=a0,disable-legacy=on",
+       ]),
        "-netdev", "user,id=net0,net=172.30.0.0/24,host=172.30.0.1",
        "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:56:4d:01",
        "-chardev", "file,id=dbg,path=%s" % ser, "-device", "isa-serial,chardev=dbg"]
@@ -93,6 +111,8 @@ cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off", "-cpu", "Sk
 p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 srv = ReverseAgentServer(47590).start()
 KEYS = ['BLK_TEST PASS', 'RNG_TEST PASS', 'BALLOON_TEST PASS', 'NET_TEST PASS', 'SERIAL_TEST PASS']
+if os.environ.get('EVCORE_OLDONLY') != '1':
+    KEYS += ['INPUT_TEST PASS', 'P9_TEST PASS', 'SCSI_TEST PASS', 'GPU_TEST PASS', 'SND_TEST PASS']
 
 
 def wait_agent(timeout, prev=None):
