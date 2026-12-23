@@ -816,7 +816,7 @@ static inline void ev_vsock_selftest(const struct HalTable *hal, const struct Ba
 			hal->delay_us(hal->ctx, 1000);
 		}
 		if (r->state == 2) {
-			r->send_rc = virtio_vsock_send((const uint8_t *)msg, sizeof ("evcore-vsock-hello") - 1);
+			r->send_rc = virtio_vsock_send((const uint8_t *)msg, 19);
 			for (int i = 0; i < 100; i++) {
 				int n = virtio_vsock_poll();
 				r->poll_rc += n;
@@ -834,7 +834,7 @@ static inline void ev_vsock_selftest(const struct HalTable *hal, const struct Ba
 			r->shutdown_rc = virtio_vsock_shutdown_stream();
 		}
 	}
-	r->pass = (r->connect_rc == 0 && r->state == 2 && r->send_rc == 18 &&
+	r->pass = (r->connect_rc == 0 && r->state == 2 && r->send_rc == 19 &&
 	    r->got_response && r->recv_rc > 0);
 	virtio_vsock_shutdown();
 }
