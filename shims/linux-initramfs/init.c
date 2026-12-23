@@ -517,7 +517,72 @@ static int pump(int timeout_ms) {
     }
 }
 
-int main(void) {
+static int daemon_mode = 0;
+
+/* Userspace EVRP daemon: runs on a normal Linux root (Debian appliance) as root. It takes the
+ * virtio-serial-pci-non-transitional function from the kernel (unbind virtio-pci if bound), maps
+ * its BARs, starts the shared Rust RPC server and loops forever. No network / no agent. */
+static int run_daemon(void) {
+    mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
+    mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
+    if (mem_fd < 0) { console_write("evcore: cannot open /dev/mem\n"); return 1; }
+    memset(&HAL, 0, sizeof(HAL));
+    HAL.mmio_read8 = h_mmio_read8; HAL.mmio_write8 = h_mmio_write8;
+    HAL.mmio_read16 = h_mmio_read16; HAL.mmio_write16 = h_mmio_write16;
+    HAL.mmio_read32 = h_mmio_read32; HAL.mmio_write32 = h_mmio_write32;
+    HAL.pci_read_config = h_pci_read_config; HAL.pci_write_config = h_pci_write_config;
+    HAL.dma_alloc = h_dma_alloc; HAL.dma_free = h_dma_free;
+    HAL.dma_sync_for_device = h_dma_sync_for_device; HAL.dma_sync_for_cpu = h_dma_sync_for_cpu;
+    HAL.now_us = h_now_us; HAL.delay_us = h_delay_us; HAL.page_size = h_page_size; HAL.log = h_log;
+    /* find the virtio-serial modern function (0x1043), unbind any in-kernel driver, enable DMA */
+    for (int tries = 0; tries < 100; tries++) {
+        if (pci_open(0x1043) == 0) break;
+        usleep(100000);
+    }
+    if (pci_cfg_fd < 0) { console_write("evcore: no virtio-serial PCI function found\n"); return 1; }
+    {
+        const char *b = strrchr(pci_dir, '/');
+        if (b) { pci_unbind(b + 1); usleep(100000); }
+    }
+    {
+        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+    }
+    {
+        struct BarMap bars;
+        for (int i = 0; i < 6; i++) bars.bases[i] = pci_bar_base[i];
+        int rc = virtio_serial_init_pci(&HAL, &bars);
+        if (rc != 0) { console_write("evcore: virtio_serial_init_pci failed\n"); return 1; }
+    }
+    int port = -1;
+    for (int i = 0; i < 2000; i++) {
+        virtio_serial_poll();
+        port = virtio_serial_port();
+        if (port > 0) break;
+        usleep(5000);
+    }
+    if (port <= 0) { console_write("evcore: no named port opened\n"); return 1; }
+    virtio_rpc_init(&RPC_OPS, (const uint8_t *)"linux", (const uint8_t *)"fileos-linux-1");
+    for (;;) {
+        virtio_serial_poll();
+        (void)virtio_rpc_poll();
+        usleep(1000);
+        if (rpc_shutdown_mode >= 0) {
+            for (int i = 0; i < 300; i++) { virtio_serial_poll(); usleep(1000); }
+            sync();
+            if (rpc_shutdown_mode == 2) reboot(RB_AUTOBOOT);
+            else if (rpc_shutdown_mode == 1) reboot(RB_HALT_SYSTEM);
+            else reboot(RB_POWER_OFF);
+            /* If reboot is not permitted, fall through and exit. */
+            _exit(0);
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "daemon") == 0) {
+        return run_daemon();
+    }
     mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
     mount("proc", "/proc", "proc", 0, 0);
     mount("sysfs", "/sys", "sysfs", 0, 0);
