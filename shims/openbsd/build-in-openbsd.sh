@@ -4,7 +4,9 @@
 set -eu
 CORE="${1:-/tmp/virtio_core_kmod.o}"
 EVSRC="${2:-/tmp/evcore.c}"
+ABI="${3:-/tmp/evcore_abi.h}"
 cp "$EVSRC" /usr/src/sys/dev/pci/evcore.c
+cp "$ABI" /usr/src/sys/dev/pci/evcore_abi.h
 grep -q '^device evcore' /usr/src/sys/conf/files || echo 'device evcore {}' >> /usr/src/sys/conf/files
 grep -q 'attach.*evcore at pci' /usr/src/sys/dev/pci/files.pci || \
     printf '\nattach\tevcore at pci\nfile\tdev/pci/evcore.c\t\tevcore\n' >> /usr/src/sys/dev/pci/files.pci
