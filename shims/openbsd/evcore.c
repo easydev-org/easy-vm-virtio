@@ -807,10 +807,11 @@ evproc_child(void *arg)
 		p->p_fd->fd_cdir = rootvnode;
 		vref(p->p_fd->fd_cdir);
 	}
-	if (p->p_fd->fd_rdir == NULL) {
-		p->p_fd->fd_rdir = rootvnode;
-		vref(p->p_fd->fd_rdir);
-	}
+	/*
+	 * Keep fd_rdir NULL (like init and all normal OpenBSD processes):
+	 * namei() falls back to rootvnode when fd_rdir is NULL, while
+	 * domknodat() rejects mknod with EINVAL whenever fd_rdir is set.
+	 */
 
 	if (sa->shell != NULL) {
 		eargv[0] = "/bin/sh";
