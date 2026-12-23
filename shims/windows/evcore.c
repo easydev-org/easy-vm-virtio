@@ -58,6 +58,15 @@ static int ev_vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap)
 		int width = 0;
 		int zero = 0;
 		int lng = 0;
+		int prec = -1;
+		if (*fmt == '.') {
+			fmt++;
+			if (*fmt == '*') { prec = va_arg(ap, int); fmt++; }
+			else {
+				prec = 0;
+				while (*fmt >= '0' && *fmt <= '9') { prec = prec * 10 + (*fmt - '0'); fmt++; }
+			}
+		}
 		while (*fmt == '0' || (*fmt >= '1' && *fmt <= '9')) {
 			if (*fmt == '0' && width == 0 && fmt[1] != '\0')
 				zero = 1;
@@ -77,8 +86,9 @@ static int ev_vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap)
 			PUT('%');
 		} else if (c == 's') {
 			const char *s = va_arg(ap, const char *);
+			int sn = 0;
 			if (!s) s = "(null)";
-			while (*s) PUT(*s++);
+			while (*s && (prec < 0 || sn < prec)) { PUT(*s++); sn++; }
 		} else if (c == 'c') {
 			PUT((char)va_arg(ap, int));
 		} else if (c == 'u' || c == 'd' || c == 'x' || c == 'X') {

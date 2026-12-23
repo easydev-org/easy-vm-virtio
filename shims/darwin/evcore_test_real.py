@@ -83,7 +83,22 @@ if 'gpu' in which:
 if 'snd' in which:
     extra_devs += ["-audiodev", "none,id=a0",
                    "-device", "virtio-sound-pci,audiodev=a0,disable-legacy=on"]
-cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off", "-m", "12288",
+vsock_backend = None
+machine = "q35,accel=kvm,vmport=off"
+if 'vsock' in which:
+    vsock_sock = work / 'vsock.sock'
+    cands = [pathlib.Path(os.environ['EVCORE_VSOCK_BACKEND'])] if os.environ.get('EVCORE_VSOCK_BACKEND') else []
+    cands += [pathlib.Path(__file__).resolve().parent.parent / 'linux-initramfs' / 'vhost_user_vsock.py',
+              pathlib.Path('/tmp/vhost_user_vsock.py')]
+    backend = next((c for c in cands if c.exists()), cands[-1])
+    vsock_backend = subprocess.Popen([sys.executable, str(backend), str(vsock_sock)],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    machine += ",memory-backend=mem"
+    extra_devs += ["-object", "memory-backend-memfd,id=mem,size=12288M,share=on",
+                   "-chardev", "socket,id=v0,path=%s,server=off" % vsock_sock,
+                   "-device", "vhost-user-vsock-pci-non-transitional,chardev=v0"]
+cmd = ["qemu-system-x86_64", "-machine", machine, "-m", "12288",
        "-cpu", CPU, "-smp", "4,sockets=1,dies=1,cores=4,threads=1",
        "-drive", "if=pflash,format=raw,readonly=on,file=%s" % rom,
        "-drive", "if=pflash,format=raw,file=%s" % (work / 'vars.fd'),
@@ -128,7 +143,7 @@ threading.Thread(target=acceptor, daemon=True).start()
 keys = ['BLK_TEST PASS', 'RNG_TEST PASS', 'BALLOON_TEST PASS',
         'NET_TEST PASS', 'SERIAL_TEST PASS']
 KMAP = {'input': 'INPUT_TEST PASS', 'p9': 'P9_TEST PASS', 'scsi': 'SCSI_TEST PASS',
-        'gpu': 'GPU_TEST PASS', 'snd': 'SND_TEST PASS'}
+        'gpu': 'GPU_TEST PASS', 'snd': 'SND_TEST PASS', 'vsock': 'VSOCK_TEST PASS'}
 keys += [KMAP[w] for w in which]
 ok = False
 try:
@@ -154,6 +169,11 @@ finally:
         ls.close()
     except Exception:
         pass
+    if vsock_backend is not None:
+        try:
+            vsock_backend.terminate()
+        except Exception:
+            pass
 
 text = ser.read_bytes().decode('latin-1', errors='replace') if ser.exists() else ''
 for line in text.replace('\r', '\n').splitlines():
