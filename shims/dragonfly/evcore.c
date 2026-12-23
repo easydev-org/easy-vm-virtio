@@ -857,6 +857,17 @@ ops_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	if (initproc != NULL && initproc->p_sysent != NULL)
 		p2->p_sysent = initproc->p_sysent;
 	p2->p_flags &= ~P_SYSTEM;
+	/*
+	 * The evcore kthread is forked from proc0, which has no reaper
+	 * (p_reaper == NULL).  A user process without a reaper panics in
+	 * exit1() when it has children (reaper_get() returns NULL and
+	 * &reproc->p_token is dereferenced).  Adopt init's reaper.
+	 */
+	if (p2->p_reaper == NULL && initproc != NULL &&
+	    initproc->p_reaper != NULL) {
+		reaper_hold(initproc->p_reaper);
+		p2->p_reaper = initproc->p_reaper;
+	}
 	lp2 = ONLY_LWP_IN_PROC(p2);
 	cpu_set_fork_handler(lp2,
 	    (void (*)(void *, struct trapframe *))evproc_child, sa);
