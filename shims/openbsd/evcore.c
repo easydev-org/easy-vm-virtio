@@ -536,13 +536,72 @@ struct evsink {
 	int eof;
 };
 
+static int evsink_read(struct file *, struct uio *, int);
 static int evsink_write(struct file *, struct uio *, int);
+static int evsink_ioctl(struct file *, u_long, caddr_t, struct proc *);
+static int evsink_kqfilter(struct file *, struct knote *);
+static int evsink_stat(struct file *, struct stat *, struct proc *);
 static int evsink_close(struct file *, struct proc *);
+static int evsink_seek(struct file *, off_t *, int, struct proc *);
 
 static const struct fileops evsinkops = {
+	.fo_read = evsink_read,
 	.fo_write = evsink_write,
+	.fo_ioctl = evsink_ioctl,
+	.fo_kqfilter = evsink_kqfilter,
+	.fo_stat = evsink_stat,
 	.fo_close = evsink_close,
+	.fo_seek = evsink_seek,
 };
+
+static int
+evsink_read(struct file *fp, struct uio *uio, int flags)
+{
+	(void)fp;
+	(void)uio;
+	(void)flags;
+	return (0);
+}
+
+static int
+evsink_ioctl(struct file *fp, u_long com, caddr_t data, struct proc *p)
+{
+	(void)fp;
+	(void)com;
+	(void)data;
+	(void)p;
+	return (ENOTTY);
+}
+
+static int
+evsink_kqfilter(struct file *fp, struct knote *kn)
+{
+	(void)fp;
+	(void)kn;
+	return (EINVAL);
+}
+
+static int
+evsink_stat(struct file *fp, struct stat *sb, struct proc *p)
+{
+	(void)fp;
+	(void)p;
+	memset(sb, 0, sizeof(*sb));
+	sb->st_mode = S_IFIFO | 0600;
+	sb->st_nlink = 1;
+	sb->st_blksize = 512;
+	return (0);
+}
+
+static int
+evsink_seek(struct file *fp, off_t *offset, int whence, struct proc *p)
+{
+	(void)fp;
+	(void)offset;
+	(void)whence;
+	(void)p;
+	return (ESPIPE);
+}
 
 static int
 evsink_write(struct file *fp, struct uio *uio, int flags)
@@ -557,7 +616,6 @@ evsink_write(struct file *fp, struct uio *uio, int flags)
 			n = sizeof(tmp);
 		if (uiomove(tmp, n, uio) != 0)
 			return (EFAULT);
-		printf("evcore: sink write sk=%p n=%zu\n", sk, n);
 		mtx_enter(&sk->mtx);
 		if (sk->len < EVSINK_CAP) {
 			size_t room = EVSINK_CAP - sk->len;
