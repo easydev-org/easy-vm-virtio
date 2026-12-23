@@ -51,6 +51,34 @@ core 实现 11 个 virtio 1.0+ 设备驱动，均通过 C ABI 暴露给各 OS sh
 | virtio-snd (id 25) | `snd.rs` / `snd_dev.rs` | `virtio_snd_init[_pci]` / `counts` / `pcm_info` / `pcm_setup` / `pcm_start` / `pcm_release` / `pcm_write` / `play_silence` / `shutdown` | controlq(0)+txq(2)；PCM_INFO/SET_PARAMS/PREPARE/START/STOP/RELEASE，txq 静音播放；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
 | virtio-vsock (id 19) | `vsock.rs` / `vsock_dev.rs` | `virtio_vsock_init[_pci]` / `features` / `guest_cid` / `state` / `connect` / `listen` / `poll` / `send` / `recv` / `wait` / `last_pkt` / `shutdown_stream` / `shutdown` | rxq(0)+txq(1)+eventq(2)；STREAM REQUEST/RESPONSE/RW/SHUTDOWN；容器无 `/dev/vhost-vsock`，测试用 `shims/linux-initramfs/vhost_user_vsock.py` 最小 vhost-user 后端 + QEMU `vhost-user-vsock-pci-non-transitional`（需要 `memory-backend-memfd,share=on`）；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos/Redox 已验证 |
 
+### 新增驱动验证矩阵（10 OS × 7 驱动）
+
+`INPUT/P9/SCSI/GPU(2D)/SND` 为 guest 内自测；`VSOCK` 用 `shims/linux-initramfs/vhost_user_vsock.py`
+最小后端 + QEMU `vhost-user-vsock-pci-non-transitional`（`memory-backend-memfd,share=on`）：
+
+| OS | input | 9p | scsi | gpu(2D) | snd | vsock |
+|---|---|---|---|---|---|---|
+| Linux (initramfs) | PASS | PASS | PASS | PASS | PASS | PASS |
+| FreeBSD | PASS | PASS | PASS | PASS | PASS | PASS |
+| NetBSD | PASS | PASS | PASS | PASS | PASS | PASS |
+| OpenBSD | PASS | PASS | PASS | PASS | PASS | PASS |
+| DragonFly | PASS | PASS | PASS | PASS | PASS | PASS |
+| illumos | PASS | PASS | PASS | PASS | PASS | PASS |
+| Redox (userspace) | PASS | PASS | PASS | PASS | PASS | PASS |
+| Haiku | PASS | PASS | PASS | PASS | PASS | PASS |
+| Darwin (macOS 14 kext) | PASS | PASS | PASS | PASS | PASS | PASS |
+| Windows 11 (tiny11core) | PASS | PASS | PASS | PASS | PASS | PASS |
+
+共享测试脚本：
+- Linux：`shims/linux-initramfs/new_drivers_test.py`（`input=1` 等内核参数）与 `vsock_test.py`
+- FreeBSD/NetBSD/OpenBSD/DragonFly/illumos：各自的 `new_drivers_test.py`、`vsock_test.py`
+  （`vsock_test.py` 共用 `shims/linux-initramfs/vsock_bsd_il_test.py` 的 `run_os()`）
+- Haiku：`shims/haiku/new_drivers_test.py`、`vsock_test.py`（会先删掉镜像里的两个
+  `virtio_scsi.disabled`，它们会被 boot 阶段加载并抢设备）
+- Darwin：`shims/darwin/evcore_test_real.py`（`EVCORE_EXTRA` / `EVCORE_OLDONLY` / `EVCORE_VSOCK_BACKEND`）
+- Windows：`shims/windows/evcore_tiny11_test.py`（同上环境变量）
+- Redox：`evcore selftest <dev>`，见下节。
+
 virtio-blk 测试：
 - Linux：`shims/linux-initramfs/blk_test.py`（QEMU q35 + `virtio-blk-pci-non-transitional`，guest 自测容量/读/写/flush/回读）→ `LINUX_BLK_TEST PASS`
 - FreeBSD：`shims/freebsd/blk_test.py`（FileOS FreeBSD 盘 + 额外 virtio-blk 盘，`kldload evcore.ko` 后 dmesg 出现 `BLK_TEST PASS`）→ `FREEBSD_BLK_TEST PASS`
