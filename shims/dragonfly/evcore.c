@@ -459,15 +459,49 @@ struct evsink {
 
 static int evsink_read(struct file *, struct uio *, struct ucred *, int);
 static int evsink_write(struct file *, struct uio *, struct ucred *, int);
+static int evsink_ioctl(struct file *, u_long, caddr_t, struct ucred *, struct sysmsg *);
+static int evsink_kqfilter(struct file *, struct knote *);
 static int evsink_stat(struct file *, struct stat *, struct ucred *);
 static int evsink_close(struct file *);
+static int evsink_shutdown(struct file *, int);
 
 static struct fileops evsinkops = {
 	.fo_read = evsink_read,
 	.fo_write = evsink_write,
+	.fo_ioctl = evsink_ioctl,
+	.fo_kqfilter = evsink_kqfilter,
 	.fo_stat = evsink_stat,
 	.fo_close = evsink_close,
+	.fo_shutdown = evsink_shutdown,
 };
+
+static int
+evsink_ioctl(struct file *fp, u_long com, caddr_t data, struct ucred *cred,
+    struct sysmsg *msg)
+{
+	(void)fp;
+	(void)com;
+	(void)data;
+	(void)cred;
+	(void)msg;
+	return (ENOTTY);
+}
+
+static int
+evsink_kqfilter(struct file *fp, struct knote *kn)
+{
+	(void)fp;
+	(void)kn;
+	return (EINVAL);
+}
+
+static int
+evsink_shutdown(struct file *fp, int how)
+{
+	(void)fp;
+	(void)how;
+	return (0);
+}
 
 static int
 evsink_read(struct file *fp, struct uio *uio, struct ucred *cred, int flags)
@@ -476,18 +510,6 @@ evsink_read(struct file *fp, struct uio *uio, struct ucred *cred, int flags)
 	(void)uio;
 	(void)cred;
 	(void)flags;
-	return (0);
-}
-
-static int
-evsink_stat(struct file *fp, struct stat *sb, struct ucred *cred)
-{
-	(void)fp;
-	(void)cred;
-	bzero(sb, sizeof(*sb));
-	sb->st_mode = S_IFIFO | 0600;
-	sb->st_nlink = 1;
-	sb->st_blksize = 512;
 	return (0);
 }
 
@@ -530,6 +552,18 @@ evsink_close(struct file *fp)
 	}
 	fp->f_ops = NULL;
 	fp->f_data = NULL;
+	return (0);
+}
+
+static int
+evsink_stat(struct file *fp, struct stat *sb, struct ucred *cred)
+{
+	(void)fp;
+	(void)cred;
+	bzero(sb, sizeof(*sb));
+	sb->st_mode = S_IFIFO | 0600;
+	sb->st_nlink = 1;
+	sb->st_blksize = 512;
 	return (0);
 }
 
