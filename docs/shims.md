@@ -3,7 +3,7 @@
 `crates/virtio-core` 只用 `no_std` Rust 实现协议与队列逻辑；每个 OS 只需要提供一个薄薄的
 `HalTable` 适配层（C 代码），把平台原语映射进去：
 
-| HAL 原语 | Linux (`shims/linux-initramfs`) | FreeBSD (`shims/freebsd`) | NetBSD (`shims/netbsd`) | OpenBSD (`shims/openbsd`) | DragonFly (`shims/dragonfly`) | illumos (`shims/illumos`) | Redox (`shims/redox`, 用户态) | Haiku (`shims/haiku`) | Darwin (`shims/darwin`, IOKit kext) |
+| HAL 原语 | Linux (`shims/linux` kmod / `shims/linux-initramfs` 测试) | FreeBSD (`shims/freebsd`) | NetBSD (`shims/netbsd`) | OpenBSD (`shims/openbsd`) | DragonFly (`shims/dragonfly`) | illumos (`shims/illumos`) | Redox (`shims/redox`, 用户态) | Haiku (`shims/haiku`) | Darwin (`shims/darwin`, IOKit kext) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | PCI config | `/sys`/`/proc` 或 port I/O | `pci_read_config`/`pci_write_config` | `pci_conf_read`/`pci_conf_write` | `pci_conf_read`/`pci_conf_write` | `pci_read_config`/`pci_write_config` | `pci_config_setup` + get/put | 用户态 `mmap`/`SYS_IOPL` | `bus_managers/pci/v1` (`get_nth_pci_info`/`read_pci_config`/`write_pci_config`) | `IOPCIDevice::configRead/Write8/16/32` |
 | BAR 映射 | `mmap`/port I/O | `bus_alloc_resource_any` + `pmap_mapdev` | `x86_mem_add_mapping` | `_bus_space_map` | `bus_alloc_resource_any(RF_ACTIVE)` + `rman_get_virtual` | `ddi_regs_map_setup` | `/scheme/memory/physical@uc` | `map_physical_memory` (`B_ANY_KERNEL_ADDRESS`) | `getDeviceMemoryWithRegister()->map()` / `IOMemoryDescriptor::withPhysicalAddress()` |
@@ -11,7 +11,7 @@
 | 时间 | `clock_gettime` | `nanouptime` + `DELAY` | `getbinuptime` + `delay` | `getmicrouptime` + `DELAY` | `getmicrouptime` + `DELAY` | `gethrtime` + `drv_usecwait`/`delay` | `clock_gettime` | `system_time`/`snooze` | `clock_get_uptime`/`IODelay` |
 | 轮询线程 | 用户态循环 | `kproc_create`（16 页栈） | `kthread_create` | `kthread_create_deferred` + `kthread_create` | `kthread_create` | `ddi_taskq_create`（单 worker） | 用户态进程主循环 | `init_driver()` 内同步扫描+自测 | `start()` 内同步扫描+自测 |
 | RPC 文件操作 | POSIX | `kern_openat/preadv/pwritev/statat/getdirentries` | `vn_open/vn_rdwr/VOP_GETATTR/VOP_READDIR/vn_close` | `NDINIT+vn_open/vn_rdwr/vn_stat/VOP_READDIR/vn_close` | `fp_open/fp_pread/fp_pwrite/fp_stat/VOP_READDIR/fp_close` | `vn_openat/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | POSIX（用户态） | 设备节点 `/dev/evcore` 输出报告 | `IOLog` 输出报告 |
-| 加载方式 | 内建 initramfs | `kldload evcore.ko` | `modload evcore.kmod`（MISC 模块） | 内建进 `EASYFSMOD_MP` 内核（`evcore* at pci?`） | `kldload evcore.ko` | `add_drv -i '"pci1af4,1043"' evcore` | `evcore` 可执行文件 | legacy add-on（`drivers/bin/evcore` + `drivers/dev/evcore`） | IOKit kext（`kc-builder` 组装进 boot KC，`IOPCIPrimaryMatch` 匹配） | WDM `.sys`（boot-start service / `CreateService` / 可选 INF） |
+| 加载方式 | `insmod evcore.ko`（内核模块；`shims/linux/initramfs` 仍保留给 QEMU 自测） | `kldload evcore.ko` | `modload evcore.kmod`（MISC 模块） | 内建进 `EASYFSMOD_MP` 内核（`evcore* at pci?`） | `kldload evcore.ko` | `add_drv -i '"pci1af4,1043"' evcore` | `evcore` 可执行文件 | legacy add-on（`drivers/bin/evcore` + `drivers/dev/evcore`） | IOKit kext（`kc-builder` 组装进 boot KC，`IOPCIPrimaryMatch` 匹配） | WDM `.sys`（boot-start service / `CreateService` / 可选 INF） |
 
 Linux/BSD/illumos 内核 shim 用 `virtio_serial_init_pci()` 驱动 QEMU `virtio-serial-pci-non-transitional`（1af4:1043），
 通过 `virtio_rpc_init()` 挂上 EVRP 文件操作，并跑内核轮询循环；host 端直接用 EVRP 帧访问
