@@ -19,12 +19,18 @@
 #include <PCI.h>
 #include <OS.h>
 #include <SupportDefs.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "evcore_abi.h"
+
+extern void *malloc(size_t);
+extern void free(void *);
 
 #define EVCORE_DEVICE_NAME	"evcore"
 #define EVCORE_CONTROL_RERUN	0x1000
@@ -53,6 +59,462 @@ report(const char *fmt, ...)
 		sReportLen += (size_t)n;
 		sReport[sReportLen] = '\0';
 	}
+}
+
+
+/* ---- EVRP server over virtio-serial (same protocol as the other shims) ---- */
+
+extern int _kern_open(int fd, const char *path, int openMode, int perms);
+extern ssize_t _kern_read(int fd, off_t pos, void *buffer, size_t bufferSize);
+extern ssize_t _kern_write(int fd, off_t pos, const void *buffer, size_t bufferSize);
+extern status_t _kern_close(int fd);
+extern int _kern_open_dir(int fd, const char *path);
+extern ssize_t _kern_read_dir(int fd, struct dirent *buffer, size_t bufferSize, uint32 maxCount);
+extern status_t _kern_read_stat(int fd, const char *path, bool traverseLink, struct stat *stat, size_t statSize);
+extern status_t _kern_unlink(int fd, const char *path);
+extern status_t _kern_create_dir(int fd, const char *path, int perms);
+extern status_t _kern_remove_dir(int fd, const char *path);
+extern status_t _kern_fsync(int fd, bool dataOnly);
+extern thread_id load_image_etc(int32 argCount, const char *const *args,
+	const char *const *env, int32 priority, team_id parentID, uint32 flags);
+extern status_t wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout, status_t *returnCode);
+extern status_t kill_team(team_id team);
+extern status_t system_shutdown(bool reboot);
+extern thread_id spawn_kernel_thread(thread_func function, const char *name, int32 priority, void *arg);
+extern status_t resume_thread(thread_id thread);
+
+#define EVCORE_B_WAIT_TILL_LOADED 0x01
+
+static int32_t
+ops_read_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off,
+	uint8_t *buf, size_t len)
+{
+	char p[512];
+	int fd;
+	ssize_t n;
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -22;
+	fd = _kern_open(-1, p, O_RDONLY, 0);
+	if (fd < 0)
+		return -2;
+	n = _kern_read(fd, (off_t)off, buf, len);
+	_kern_close(fd);
+	return n < 0 ? -5 : (int32_t)n;
+}
+
+static int32_t
+ops_write_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off,
+	const uint8_t *data, size_t len)
+{
+	char p[512];
+	int fd;
+	ssize_t n;
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -22;
+	fd = _kern_open(-1, p, O_WRONLY | O_CREAT, 0644);
+	if (fd < 0)
+		return -2;
+	n = _kern_write(fd, (off_t)off, data, len);
+	(void)_kern_fsync(fd, false);
+	_kern_close(fd);
+	return n < 0 ? -5 : (int32_t)n;
+}
+
+static int32_t
+ops_stat_file(void *ctx, const uint8_t *path, size_t plen, uint64_t *size,
+	uint32_t *mode, uint64_t *mtime, uint8_t *is_dir, uint8_t *symlink)
+{
+	char p[512];
+	struct stat st;
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -22;
+	if (_kern_read_stat(-1, p, true, &st, sizeof(st)) != B_OK)
+		return -2;
+	*size = (uint64_t)st.st_size;
+	*mode = (uint32_t)st.st_mode;
+	*mtime = (uint64_t)st.st_mtim.tv_sec;
+	*is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+	*symlink = S_ISLNK(st.st_mode) ? 1 : 0;
+	return 0;
+}
+
+static int32_t
+ops_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out, size_t cap)
+{
+	char p[512];
+	int fd;
+	char dentbuf[1024];
+	size_t pos = 4;
+	uint32_t count = 0;
+	ssize_t n;
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -22;
+	if (cap < 4)
+		return -22;
+	fd = _kern_open_dir(-1, p);
+	if (fd < 0)
+		return -2;
+	for (;;) {
+		memset(dentbuf, 0, sizeof(dentbuf));
+		n = _kern_read_dir(fd, (struct dirent *)dentbuf, sizeof(dentbuf), 1);
+		if (n <= 0)
+			break;
+		const struct dirent *de = (const struct dirent *)dentbuf;
+		const char *name = de->d_name;
+		size_t nl = strlen(name);
+		if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || nl == 0)
+			continue;
+		if (pos + 4 + nl > cap)
+			break;
+		uint32_t l = (uint32_t)nl;
+		memcpy(out + pos, &l, 4);
+		pos += 4;
+		memcpy(out + pos, name, nl);
+		pos += nl;
+		count++;
+	}
+	_kern_close(fd);
+	memcpy(out, &count, 4);
+	return (int32_t)pos;
+}
+
+static int32_t
+ops_delete_file(void *ctx, const uint8_t *path, size_t plen, uint8_t recursive)
+{
+	char p[512];
+	int32_t rc;
+
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -22;
+	rc = _kern_unlink(-1, p);
+	if (rc == B_OK)
+		return 0;
+	if (recursive) {
+		/* enumerate and delete children first */
+		int fd = _kern_open_dir(-1, p);
+		if (fd >= 0) {
+			char dentbuf[1024];
+			while (_kern_read_dir(fd, (struct dirent *)dentbuf, sizeof(dentbuf), 1) > 0) {
+				const char *name = ((const struct dirent *)dentbuf)->d_name;
+				if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+					continue;
+				char sub[1024];
+				size_t a = strlen(p), b = strlen(name);
+				if (a + 1 + b + 1 > sizeof(sub))
+					continue;
+				memcpy(sub, p, a); sub[a] = '/'; memcpy(sub + a + 1, name, b + 1);
+				ops_delete_file(ctx, (const uint8_t *)sub, a + 1 + b, 1);
+			}
+			_kern_close(fd);
+		}
+		rc = _kern_remove_dir(-1, p);
+		if (rc == B_OK)
+			return 0;
+	}
+	return -2;
+}
+
+/* Process table: output is redirected by the shell into /tmp files so we do not depend on
+ * inherited file descriptors (the add-on runs in the kernel team). */
+#define EVPROC_MAX 16
+struct evproc {
+	int used;
+	thread_id thread;
+	team_id team;
+	uint64_t pid;
+	uint64_t off_out;
+	uint64_t off_err;
+	int reaped;
+	int32_t code;
+	int32_t sig;
+	char out_path[160];
+	char err_path[160];
+	char rc_path[160];
+};
+static struct evproc evprocs[EVPROC_MAX];
+static uint32_t evspawn_seq;
+static sem_id evproc_sem = -1;
+
+static struct evproc *
+evproc_find(uint64_t pid)
+{
+	for (int i = 0; i < EVPROC_MAX; i++)
+		if (evprocs[i].used && evprocs[i].pid == pid)
+			return &evprocs[i];
+	return NULL;
+}
+
+/* single-quote a string for /bin/sh */
+static size_t
+sh_quote(char *out, size_t cap, const char *in, size_t len)
+{
+	size_t o = 0;
+	if (o + 1 < cap) out[o++] = '\'';
+	for (size_t i = 0; i < len && o + 5 < cap; i++) {
+		if (in[i] == '\'') {
+			out[o++] = '\''; out[o++] = '\\'; out[o++] = '\''; out[o++] = '\'';
+		} else {
+			out[o++] = in[i];
+		}
+	}
+	if (o + 1 < cap) out[o++] = '\'';
+	out[o < cap ? o : cap - 1] = '\0';
+	return o;
+}
+
+static int32_t
+ops_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
+	const struct EvrpStr *argv, size_t argc, const uint8_t *cwd, size_t cwd_len,
+	const struct EvrpStr *env, size_t envc, uint32_t timeout_sec, uint64_t *out_pid)
+{
+	char script[2048];
+	size_t slen = 0;
+	int slot = -1;
+	char out_path[160], err_path[160], rc_path[160], script_path[160];
+	static char shbin[16] = "/bin/sh";
+	char *args[4];
+
+	(void)ctx; (void)timeout_sec;
+	if (evproc_sem < 0)
+		evproc_sem = create_sem(1, "evproc");
+	if (evproc_sem >= 0)
+		acquire_sem(evproc_sem);
+	for (int i = 0; i < EVPROC_MAX; i++)
+		if (!evprocs[i].used) { slot = i; break; }
+	if (slot < 0) {
+		if (evproc_sem >= 0) release_sem(evproc_sem);
+		return -12;
+	}
+	uint32_t seq = ++evspawn_seq;
+	evprocs[slot].used = 1;
+	evprocs[slot].pid = 0;
+	if (evproc_sem >= 0) release_sem(evproc_sem);
+
+	snprintf(out_path, sizeof(out_path), "/tmp/evcore-out-%08x", seq);
+	snprintf(err_path, sizeof(err_path), "/tmp/evcore-err-%08x", seq);
+	snprintf(rc_path, sizeof(rc_path), "/tmp/evcore-rc-%08x", seq);
+	snprintf(script_path, sizeof(script_path), "/tmp/evcore-sh-%08x", seq);
+
+	slen += (size_t)snprintf(script + slen, sizeof(script) - slen, "#!/bin/sh\n");
+	if (cwd_len > 0 && cwd_len < 300) {
+		char q[400];
+		sh_quote(q, sizeof(q), (const char *)cwd, cwd_len);
+		slen += (size_t)snprintf(script + slen, sizeof(script) - slen,
+			"cd %s || exit 126\n", q);
+	}
+	if (shell_len > 0) {
+		if (slen + shell_len + 8 < sizeof(script)) {
+			memcpy(script + slen, shell, shell_len);
+			slen += shell_len;
+		}
+	} else if (argc > 0) {
+		for (size_t i = 0; i < argc && slen + 8 < sizeof(script); i++) {
+			size_t l = argv[i].len;
+			if (slen + 2 * l + 8 >= sizeof(script))
+				break;
+			script[slen++] = ' ';
+			slen += sh_quote(script + slen, sizeof(script) - slen,
+				(const char *)argv[i].p, l);
+		}
+	} else {
+		if (evproc_sem >= 0) acquire_sem(evproc_sem);
+		evprocs[slot].used = 0;
+		if (evproc_sem >= 0) release_sem(evproc_sem);
+		return -22;
+	}
+	slen += (size_t)snprintf(script + slen, sizeof(script) - slen,
+		" > %s 2>&1\n", out_path);
+	slen += (size_t)snprintf(script + slen, sizeof(script) - slen,
+		"echo $? > %s\n", rc_path);
+	script[slen < sizeof(script) ? slen : sizeof(script) - 1] = '\0';
+
+	int fd = _kern_open(-1, script_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	if (fd < 0) {
+		if (evproc_sem >= 0) acquire_sem(evproc_sem);
+		evprocs[slot].used = 0;
+		if (evproc_sem >= 0) release_sem(evproc_sem);
+		return -5;
+	}
+	_kern_write(fd, 0, script, slen);
+	_kern_close(fd);
+
+	args[0] = shbin;
+	args[1] = script_path;
+	args[2] = NULL;
+	char *envp[20];
+	int en = 0;
+	for (size_t i = 0; i < envc && en < 19; i++) {
+		char *e = (char *)malloc(env[i].len + 1);
+		if (!e) break;
+		memcpy(e, env[i].p, env[i].len);
+		e[env[i].len] = '\0';
+		envp[en++] = e;
+	}
+	envp[en] = NULL;
+
+	thread_id th = load_image_etc(2, (const char *const *)args,
+		en ? (const char *const *)envp : NULL, B_NORMAL_PRIORITY, B_CURRENT_TEAM,
+		EVCORE_B_WAIT_TILL_LOADED);
+	for (int i = 0; i < en; i++)
+		free(envp[i]);
+	if (th < B_OK) {
+		if (evproc_sem >= 0) acquire_sem(evproc_sem);
+		evprocs[slot].used = 0;
+		if (evproc_sem >= 0) release_sem(evproc_sem);
+		return -5;
+	}
+	thread_info ti;
+	team_id team = (team_id)th;
+	if (_get_thread_info(th, &ti, sizeof(ti)) == B_OK)
+		team = ti.team;
+	resume_thread(th);
+
+	if (evproc_sem >= 0) acquire_sem(evproc_sem);
+	evprocs[slot].used = 1;
+	evprocs[slot].thread = th;
+	evprocs[slot].team = team;
+	evprocs[slot].pid = (uint64_t)th;
+	evprocs[slot].off_out = 0;
+	evprocs[slot].off_err = 0;
+	evprocs[slot].reaped = 0;
+	evprocs[slot].code = 0;
+	evprocs[slot].sig = 0;
+	strcpy(evprocs[slot].out_path, out_path);
+	strcpy(evprocs[slot].err_path, err_path);
+	strcpy(evprocs[slot].rc_path, rc_path);
+	if (evproc_sem >= 0) release_sem(evproc_sem);
+	*out_pid = (uint64_t)th;
+	return 0;
+}
+
+static ssize_t
+evproc_read_new(const char *path, uint64_t *off, uint8_t *buf, size_t cap)
+{
+	int fd = _kern_open(-1, path, O_RDONLY, 0);
+	if (fd < 0)
+		return 0;
+	ssize_t n = _kern_read(fd, (off_t)*off, buf, cap);
+	_kern_close(fd);
+	if (n > 0)
+		*off += (uint64_t)n;
+	return n > 0 ? n : 0;
+}
+
+static int32_t
+ops_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outlen,
+	uint8_t *err, size_t errcap, size_t *errlen, uint8_t *exited,
+	int32_t *code, int32_t *sig)
+{
+	struct evproc *p;
+
+	(void)ctx;
+	if (evproc_sem >= 0) acquire_sem(evproc_sem);
+	p = evproc_find(pid);
+	if (!p) {
+		if (evproc_sem >= 0) release_sem(evproc_sem);
+		return -3;
+	}
+	*outlen = (size_t)evproc_read_new(p->out_path, &p->off_out, out, outcap);
+	*errlen = (size_t)evproc_read_new(p->err_path, &p->off_err, err, errcap);
+	if (!p->reaped && p->rc_path[0]) {
+		int rfd = _kern_open(-1, p->rc_path, O_RDONLY, 0);
+		if (rfd >= 0) {
+			char rb[32];
+			ssize_t rn = _kern_read(rfd, 0, rb, sizeof(rb) - 1);
+			_kern_close(rfd);
+			if (rn > 0) {
+				rb[rn] = '\0';
+				int32_t code = 0;
+				for (char *q = rb; *q >= '0' && *q <= '9'; q++)
+					code = code * 10 + (*q - '0');
+				p->reaped = 1;
+				p->code = code;
+				p->sig = 0;
+			}
+		}
+	}
+	if (p->reaped) {
+		*outlen += (size_t)evproc_read_new(p->out_path, &p->off_out,
+			out + *outlen, outcap - *outlen);
+		*errlen += (size_t)evproc_read_new(p->err_path, &p->off_err,
+			err + *errlen, errcap - *errlen);
+	}
+	*exited = (uint8_t)p->reaped;
+	*code = p->code;
+	*sig = p->sig;
+	if (evproc_sem >= 0) release_sem(evproc_sem);
+	return 0;
+}
+
+static int32_t
+ops_proc_kill(void *ctx, uint64_t pid)
+{
+	struct evproc *p;
+
+	(void)ctx;
+	if (evproc_sem >= 0) acquire_sem(evproc_sem);
+	p = evproc_find(pid);
+	if (!p) {
+		if (evproc_sem >= 0) release_sem(evproc_sem);
+		return -3;
+	}
+	int32_t rc = kill_team(p->team);
+	if (evproc_sem >= 0) release_sem(evproc_sem);
+	return rc >= B_OK || rc == B_BAD_TEAM_ID ? 0 : -3;
+}
+
+static volatile int sShutdownMode = -1;
+
+static int32_t
+ops_shutdown(void *ctx, uint8_t mode)
+{
+	(void)ctx;
+	sShutdownMode = (int)mode;
+	return 0;
+}
+
+static struct FileOpsTable sRpcOps = {
+	.ctx = NULL,
+	.read_file = ops_read_file,
+	.write_file = ops_write_file,
+	.stat_file = ops_stat_file,
+	.list_dir = ops_list_dir,
+	.delete_file = ops_delete_file,
+	.proc_spawn = ops_proc_spawn,
+	.proc_poll = ops_proc_poll,
+	.proc_kill = ops_proc_kill,
+	.shutdown = ops_shutdown,
+};
+
+static struct BarMap sSerialBars;
+static struct HalTable sSerialHal;
+static volatile bool sSerialActive;
+static int sSerialPort = -1;
+
+static status_t
+evcore_rpc_thread(void *arg)
+{
+	(void)arg;
+	while (sSerialActive) {
+		virtio_serial_poll();
+		virtio_rpc_poll();
+		if (sShutdownMode >= 0) {
+			snooze(150000);
+			int mode = sShutdownMode;
+			sShutdownMode = -1;
+			system_shutdown(mode == 2);
+		}
+		snooze(2000);
+	}
+	return B_OK;
 }
 
 /* ---- HalTable glue ---- */
@@ -218,6 +680,10 @@ run_device(struct HalCtx *c, const pci_info *info)
 	c->pci->write_pci_config(c->bus, c->dev, c->func, 0x04, 2, cmd);
 
 	uint32 type = info->device_id - 0x1040;
+	if (type == 3 && sSerialActive) {
+		report("serial already serving EVRP on port %d\n", sSerialPort);
+		return;
+	}
 	if (type == 1) {
 		struct EvNetTest r;
 		ev_net_selftest(&sHal, &bars, &r);
@@ -242,7 +708,26 @@ run_device(struct HalCtx *c, const pci_info *info)
 					break;
 				snooze(1000);
 			}
-			virtio_serial_shutdown();
+			if (port > 0) {
+				rc = virtio_rpc_init(&sRpcOps, (const uint8_t *)"haiku",
+					(const uint8_t *)"fileos-haiku-1");
+				if (rc == 0) {
+					sSerialBars = bars;
+					sSerialHal = sHal;
+					sSerialPort = port;
+					sSerialActive = true;
+					thread_id th = spawn_kernel_thread(evcore_rpc_thread,
+						"evcore-rpc", B_NORMAL_PRIORITY, NULL);
+					if (th >= B_OK)
+						resume_thread(th);
+					else
+						sSerialActive = false;
+					report("RPC server running on virtio-serial port %d (thread %d)\n",
+						(int)port, (int)th);
+				} else {
+					report("virtio_rpc_init failed rc=%d\n", (int)rc);
+				}
+			}
 		}
 		report("serial init=%d port=%d -> SERIAL_TEST %s\n", (int)rc, (int)port,
 			(rc == 0 && port > 0) ? "PASS" : "FAIL");

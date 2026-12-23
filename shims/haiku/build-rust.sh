@@ -19,6 +19,7 @@ SYMS=(
     virtio_serial_init virtio_serial_init_pci virtio_serial_poll virtio_serial_poll_control
     virtio_serial_avail virtio_serial_read virtio_serial_write virtio_serial_port
     virtio_serial_shutdown
+    virtio_rpc_init virtio_rpc_poll virtio_rpc_set_token
     virtio_blk_init_pci virtio_blk_init virtio_blk_capacity virtio_blk_block_size
     virtio_blk_features virtio_blk_read virtio_blk_write virtio_blk_flush
     virtio_blk_last_status virtio_blk_shutdown

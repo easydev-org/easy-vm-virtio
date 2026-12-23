@@ -14,10 +14,17 @@ Haiku kernel primitives and driving every virtio PCI function through
 - time: `system_time()` / `snooze()`
 
 At `init_driver()` it scans `1af4:1040..107f`, initialises each device with
-`virtio_{blk,rng,balloon,net,serial}_init_pci` from the shared Rust core, runs
-the shared self-tests and writes the report to `sReport`. The report is both
-logged with `dprintf()` and exposed as the character device `/dev/evcore`
-(`cat /dev/evcore`; writing ioctl `0x1000` reruns the tests).
+`virtio_{blk,rng,balloon,net,serial,input,p9,scsi,gpu,snd,vsock}_init_pci` from
+the shared Rust core, runs the shared self-tests and writes the report to
+`sReport`. The report is both logged with `dprintf()` and exposed as the
+character device `/dev/evcore` (`cat /dev/evcore`; writing ioctl `0x1000` reruns
+the tests).
+
+When a virtio-serial function with an opened named port is found, `evcore` also
+starts the shared EVRP RPC server on it (`virtio_rpc_init` + a kernel thread
+calling `virtio_serial_poll`/`virtio_rpc_poll`), so the host can drive the
+guest's filesystem/exec/power directly over the virtio-serial port with no
+userspace agent (`evrp_test.py`).
 
 `evcore` is installed at `/boot/system/add-ons/kernel/drivers/bin/evcore` with a
 symlink in `add-ons/kernel/drivers/dev/evcore` so the devfs driver scanner loads
