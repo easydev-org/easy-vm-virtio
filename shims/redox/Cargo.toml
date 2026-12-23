@@ -1,6 +1,6 @@
 [package]
 name = "evcore-redox"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -12,6 +12,8 @@ path = "src/main.rs"
 virtio-core = { path = "../../crates/virtio-core", default-features = false, features = ["std"] }
 libc = "0.2"
 redox_syscall = { version = "0.9", features = ["userspace"] }
+redox-scheme = { version = "0.12", default-features = false, features = ["std"] }
+libredox = { version = "0.1.25", default-features = false, features = ["call", "redox_syscall"] }
 
 [profile.release]
 opt-level = "z"

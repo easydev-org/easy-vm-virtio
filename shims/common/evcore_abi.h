@@ -161,6 +161,7 @@ extern int32_t virtio_gpu_init(const struct HalTable *hal, size_t base);
 extern uint64_t virtio_gpu_features(void);
 extern int32_t virtio_gpu_display_info(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h);
 extern int32_t virtio_gpu_framebuffer_init(uint32_t width, uint32_t height);
+extern int32_t virtio_gpu_framebuffer_init_noscanout(uint32_t width, uint32_t height);
 extern uint32_t virtio_gpu_width(void);
 extern uint32_t virtio_gpu_height(void);
 extern uint32_t virtio_gpu_stride(void);

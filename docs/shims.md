@@ -15,7 +15,7 @@
 
 Linux/BSD/illumos 内核 shim 用 `virtio_serial_init_pci()` 驱动 QEMU `virtio-serial-pci-non-transitional`（1af4:1043），
 通过 `virtio_rpc_init()` 挂上 EVRP 文件操作，并跑内核轮询循环；host 端直接用 EVRP 帧访问
-guest 文件系统，无需任何用户态 agent。Haiku、Darwin 与 Redox 的 shim 目前只跑共享自测（blk/rng/balloon/net/serial），不挂 EVRP。
+guest 文件系统，无需任何用户态 agent。Haiku 与 Darwin 的 shim 目前只跑共享自测，不挂 EVRP；Redox 的 `evcore` 通过 `/scheme/evcore/evrp` 可以按需挂上 EVRP。
 
 ### 共享 C 头文件 `shims/common/evcore_abi.h`
 
@@ -90,14 +90,21 @@ Redox 的驱动是用户态进程，`shims/redox` 是一个链接共享 Rust cor
 - PCI 配置空间：`SYS_IOPL`（110，root）后用 0xCF8/0xCFC 端口 I/O 扫描并读写；
 - BAR 映射：`/scheme/memory/physical@uc` + `mmap(MAP_SHARED)`；
 - DMA：`/scheme/memory/zeroed@wb?phys_contiguous` + `mmap(MAP_PRIVATE)` + `SYS_VIRTTOPHYS`（949）；
-- 自动扫描 `1af4:1040..107f` 的所有 virtio PCI 设备，调用 core 的 `virtio_{blk,rng,balloon,net,serial}_init_pci` 并跑统一自测。
+- `evcore` 既可作为 scheme 服务运行（`Socket::create()` + 通过 `INIT_NOTIFY` 把 root capability
+  交给 init，按 unit 的 `type = { scheme = "evcore" }` 注册到 namespace），也可从 shell 直接
+  `evcore` 或 `evcore selftest [blk|rng|balloon|net|serial|input|p9|scsi|gpu|snd|vsock]` 运行自测；
+- 自动扫描 `1af4:1040..107f` 的所有 virtio PCI 设备，调用 core 的
+  `virtio_{blk,rng,balloon,net,serial,input,p9,scsi,gpu,snd,vsock}_init_pci` 并跑统一自测。
 
 ```sh
 cd shims/redox && REDOXLIBS=/path/to/redoxlibs ./build.sh   # -> ./evcore
 ```
 
-验证（Redox scratch 盘 + virtio-blk/rng/balloon/net/serial 五个设备，agent 上传后 root 运行）：
-`BLK_TEST PASS`、`RNG_TEST PASS`、`BALLOON_TEST PASS`、`NET_TEST PASS`、`SERIAL_TEST PASS`。
+验证（最新 Redox server 镜像 + virtio-blk/net/serial/input/9p/scsi/gpu(2D)/snd/vsock 设备，
+root 运行 `evcore selftest <dev>`）：`BLK_TEST PASS`、`RNG_TEST PASS`、`BALLOON_TEST PASS`、
+`NET_TEST PASS`、`SERIAL_TEST PASS`、`INPUT_TEST PASS`、`P9_TEST PASS`、`SCSI_TEST PASS`、
+`GPU_TEST PASS`（`virtio_gpu_framebuffer_init_noscanout` 避免抢占 Redox 自己的显示）、
+`SND_TEST PASS`、`VSOCK_TEST PASS`（用 `shims/linux-initramfs/vhost_user_vsock.py` 后端）。
 
 ### Haiku 内核驱动 shim（`shims/haiku`）
 

@@ -140,7 +140,8 @@ impl GpuState {
                 return n as i32;
             }
             spins += 1;
-            if spins > 5_000_000 {
+            if spins > 200_000 {
+                self.hal.log(0, "gpu: controlq timeout");
                 return -5;
             }
             self.hal.delay_us(50);
@@ -169,7 +170,7 @@ impl GpuState {
         gpu::decode_display_info(&resp[..n as usize], modes)
     }
 
-    fn setup_fb(&mut self, width: u32, height: u32) -> i32 {
+    fn setup_fb(&mut self, width: u32, height: u32, scanout: bool) -> i32 {
         let stride = width * 4;
         let size = (stride as usize) * (height as usize);
         let Some(fb) = (unsafe { self.hal.dma_alloc(size, 4096) }) else {
@@ -209,13 +210,16 @@ impl GpuState {
         if self.ctrl(cmd_len + MEM_ENTRY_LEN, core::ptr::null_mut(), 0) < 0 {
             return -5;
         }
-        // SET_SCANOUT
-        let mut c = CmdBuf::new(cmd::SET_SCANOUT);
-        c.rect(0, 0, width, height);
-        c.u32(0); // scanout id
-        c.u32(rid);
-        if self.send_cmd(&c) < 0 {
-            return -5;
+        // SET_SCANOUT (optional: a shim that has its own console display can keep the
+        // framebuffer off-screen and still exercise the 2D transfer/flush path)
+        if scanout {
+            let mut c = CmdBuf::new(cmd::SET_SCANOUT);
+            c.rect(0, 0, width, height);
+            c.u32(0); // scanout id
+            c.u32(rid);
+            if self.send_cmd(&c) < 0 {
+                return -5;
+            }
         }
         self.ready = true;
         self.flush();
@@ -350,7 +354,17 @@ pub unsafe extern "C" fn virtio_gpu_framebuffer_init(width: u32, height: u32) ->
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return -22;
     }
-    with_dev(|d| d.setup_fb(width, height)).unwrap_or(-1)
+    with_dev(|d| d.setup_fb(width, height, true)).unwrap_or(-1)
+}
+
+/// C ABI: like `virtio_gpu_framebuffer_init` but does not bind the resource to a scanout
+/// (for hosts/shim consoles that already own the display).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_framebuffer_init_noscanout(width: u32, height: u32) -> i32 {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return -22;
+    }
+    with_dev(|d| d.setup_fb(width, height, false)).unwrap_or(-1)
 }
 
 #[no_mangle]
