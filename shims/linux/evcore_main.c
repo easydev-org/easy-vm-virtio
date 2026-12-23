@@ -349,7 +349,7 @@ static int evcore_rm(const char *p)
 	struct delegated_inode di = { };
 	int err;
 
-	err = kern_path(p, LOOKUP_FOLLOW, &kp);
+	err = kern_path(p, 0, &kp);
 	if (err)
 		return err;
 	parent = dget_parent(kp.dentry);
@@ -379,7 +379,7 @@ static int evcore_delete(const char *p, int recursive)
 
 	if (!recursive)
 		return evcore_rm(p);
-	f = filp_open(p, O_RDONLY | O_DIRECTORY, 0);
+	f = filp_open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
 	if (IS_ERR(f))
 		return evcore_rm(p);
 	buf = kmalloc(8192, GFP_KERNEL);
