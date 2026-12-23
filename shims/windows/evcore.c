@@ -18,9 +18,17 @@
  * (WinPE startnet.cmd, ReactOS smoke) read the result without a debugger.
  */
 #include <ntddk.h>
+#include <ntifs.h>
+#include <ntimage.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stddef.h>
+#ifndef BYTE
+#define BYTE unsigned char
+#endif
+#ifndef SEC_IMAGE
+#define SEC_IMAGE 0x1000000
+#endif
 
 #ifndef NULL
 #define NULL ((void *)0)
@@ -44,7 +52,7 @@ static size_t sReportLen;
 static ULONG64 sPerfFreq;
 
 /* Minimal kernel-safe formatter (no libc): %s %u %d %x %llx %llu %02x %% */
-static int ev_vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap)
+static int ev_vwfmt(char *buf, size_t cap, const char *fmt, va_list ap)
 {
 	size_t o = 0;
 
@@ -155,7 +163,7 @@ static void ev_report(const char *fmt, ...)
 	int n;
 
 	va_start(ap, fmt);
-	n = ev_vsnprintf(buf, sizeof(buf), fmt, ap);
+	n = ev_vwfmt(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 	if (n < 0)
 		return;
@@ -499,6 +507,782 @@ static void unmap_bars(struct HalCtx *c)
 	}
 }
 
+
+/* ================= EVRP over virtio-serial (files + exec + shutdown) =================
+ *
+ * A minimal host-side EVRP client can then drive files/commands/power without a userspace
+ * agent.  Exec uses the NT native process APIs resolved through the SSDT (NtCreateUserProcess
+ * is not exported from ntoskrnl.exe) as NtCreateUserProcess with suspended initial thread;
+ * output is redirected by cmd.exe to temp files. */
+
+typedef struct _RTL_USER_PROCESS_PARAMETERS0 {
+	ULONG MaximumLength;
+	ULONG Length;
+	ULONG Flags;
+	ULONG DebugFlags;
+	HANDLE ConsoleHandle;
+	ULONG ConsoleFlags;
+	HANDLE StandardInput;
+	HANDLE StandardOutput;
+	HANDLE StandardError;
+	struct { UNICODE_STRING DosPath; HANDLE Handle; } CurrentDirectory;
+	UNICODE_STRING DllPath;
+	UNICODE_STRING ImagePathName;
+	UNICODE_STRING CommandLine;
+	PVOID Environment;
+	ULONG StartingX;
+	ULONG StartingY;
+	ULONG CountX;
+	ULONG CountY;
+	ULONG CountCharsX;
+	ULONG CountCharsY;
+	ULONG FillAttribute;
+	ULONG WindowFlags;
+	ULONG ShowWindowFlags;
+	UNICODE_STRING WindowTitle;
+	UNICODE_STRING DesktopInfo;
+	UNICODE_STRING ShellInfo;
+	UNICODE_STRING RuntimeData;
+	BYTE CurrentDirectories[32 * (sizeof(UNICODE_STRING) + 2 * sizeof(USHORT) + sizeof(ULONG))];
+	ULONG_PTR EnvironmentSize;
+	ULONG_PTR EnvironmentVersion;
+	PVOID PackageDependencyData;
+	ULONG ProcessGroupId;
+	ULONG LoaderThreads;
+} RTL_USER_PROCESS_PARAMETERS0;
+
+typedef struct _PS_ATTRIBUTE_X {
+	ULONG_PTR Attribute;
+	SIZE_T Size;
+	union { ULONG_PTR Value; PVOID ValuePtr; };
+	SIZE_T *ReturnLength;
+} PS_ATTRIBUTE_X;
+
+typedef struct _PS_ATTRIBUTE_LIST_X {
+	SIZE_T TotalLength;
+	PS_ATTRIBUTE_X Attributes[2];
+} PS_ATTRIBUTE_LIST_X;
+
+typedef struct _PS_CREATE_INFO_X {
+	SIZE_T Size;
+	ULONG State;
+	union {
+		struct { ULONG InitFlags; ACCESS_MASK AdditionalFileAccess; } Init;
+		struct { HANDLE FileHandle; } FailSection;
+		struct { USHORT DllCharacteristics; } ExeFormat;
+		struct { HANDLE IFEOKey; } ExeName;
+		struct {
+			ULONG OutputFlags;
+			HANDLE FileHandle;
+			HANDLE SectionHandle;
+			ULONGLONG UserProcessParametersNative;
+			ULONG UserProcessParametersWow64;
+			ULONG CurrentParameterFlags;
+			ULONGLONG PebAddressNative;
+			ULONG PebAddressWow64;
+			ULONGLONG ManifestAddress;
+			ULONG ManifestSize;
+		} Success;
+	};
+} PS_CREATE_INFO_X;
+
+typedef struct _PROCESS_BASIC_INFORMATION_X {
+	PVOID Reserved1;
+	PVOID PebBaseAddress;
+	PVOID Reserved2[2];
+	ULONG_PTR UniqueProcessId;
+	PVOID Reserved3;
+} PROCESS_BASIC_INFORMATION_X;
+
+typedef struct _SDT_X {
+	ULONG *ServiceTable;
+	ULONG *Count;
+	ULONG Limit;
+	ULONG *ArgumentTable;
+} SDT_X;
+
+typedef struct _PEB_X {
+	UCHAR InheritedAddressSpace;
+	UCHAR ReadImageFileExecOptions;
+	UCHAR BeingDebugged;
+	UCHAR BitField;
+	PVOID Mutant;
+	PVOID ImageBaseAddress;
+	PVOID Ldr;
+	PVOID ProcessParameters;
+	PVOID SubSystemData;
+	PVOID ProcessHeap;
+	PVOID FastPebLock;
+} PEB_X;
+
+static NTSTATUS (*gNtCreateUserProcess)(HANDLE *, HANDLE *, ACCESS_MASK, ACCESS_MASK,
+	PVOID, PVOID, ULONG, ULONG, RTL_USER_PROCESS_PARAMETERS0 *, PS_CREATE_INFO_X *,
+	PS_ATTRIBUTE_LIST_X *);
+static NTSTATUS (*gNtResumeThread)(HANDLE, ULONG *);
+static NTSTATUS (*gNtQueryInformationProcess)(HANDLE, ULONG, PVOID, ULONG, ULONG *);
+static NTSTATUS (*gNtReadVirtualMemory)(HANDLE, PVOID, PVOID, SIZE_T, SIZE_T *);
+static NTSTATUS (*gNtTerminateProcess)(HANDLE, NTSTATUS);
+static NTSTATUS (*gNtShutdownSystem)(ULONG);
+static int gNtReady;
+
+/* tiny snprintf for the EVRP paths (no libc in the WDM shim) */
+static int wfmt(char *out, size_t cap, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	int n = ev_vwfmt(out, cap, fmt, ap);
+	va_end(ap);
+	return n;
+}
+
+static int gSsdtInit;
+static SDT_X *gSsdt;
+static PVOID gNtdllBase;
+static SIZE_T gNtdllSize;
+static HANDLE gNtdllSection;
+
+static ULONG
+win_get_ssdt(void)
+{
+	ULONGLONG lstar = __readmsr(0xc0000082);
+	if (!lstar)
+		return 0;
+	for (int i = 0; i < 4096 - 8; i++) {
+		UCHAR *p = (UCHAR *)(ULONG_PTR)(lstar + i);
+		if (p[0] == 0x4c && p[1] == 0x8d && p[2] == 0x15) {
+			INT32 disp = *(INT32 *)(p + 3);
+			return (ULONG)(ULONG_PTR)(p + 7 + disp);
+		}
+	}
+	return 0;
+}
+
+static PVOID
+win_get_export(PVOID base, const char *name)
+{
+	PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
+	if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+		return NULL;
+	PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)((PUCHAR)base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE)
+		return NULL;
+	ULONG rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+	if (!rva)
+		return NULL;
+	PIMAGE_EXPORT_DIRECTORY exp = (PIMAGE_EXPORT_DIRECTORY)((PUCHAR)base + rva);
+	ULONG *names = (ULONG *)((PUCHAR)base + exp->AddressOfNames);
+	USHORT *ords = (USHORT *)((PUCHAR)base + exp->AddressOfNameOrdinals);
+	ULONG *funcs = (ULONG *)((PUCHAR)base + exp->AddressOfFunctions);
+	for (ULONG i = 0; i < exp->NumberOfNames; i++) {
+		const char *n = (const char *)((PUCHAR)base + names[i]);
+		if (strcmp(n, name) == 0)
+			return (PVOID)((PUCHAR)base + funcs[ords[i]]);
+	}
+	return NULL;
+}
+
+static ULONG
+win_syscall_index(PVOID stub)
+{
+	PUCHAR p = (PUCHAR)stub;
+	for (ULONG i = 0; i + 5 < 32; i++) {
+		if (p[i] == 0xb8) {
+			ULONG idx = *(ULONG *)(p + i + 1);
+			if (idx < 0x2000)
+				return idx;
+		}
+		if ((p[i] == 0x0f && p[i + 1] == 0x05) || p[i] == 0xc3)
+			break;
+	}
+	return 0xffffffff;
+}
+
+static PVOID
+win_ssdt_func(const char *name)
+{
+	if (!gSsdt)
+		return NULL;
+	PVOID stub = win_get_export(gNtdllBase, name);
+	if (!stub)
+		return NULL;
+	ULONG idx = win_syscall_index(stub);
+	if (idx == 0xffffffff || idx >= gSsdt->Limit)
+		return NULL;
+	ULONG entry = gSsdt->ServiceTable[idx];
+	return (PVOID)((PUCHAR)gSsdt->ServiceTable + (entry >> 4));
+}
+
+static void
+win_nt_init(void)
+{
+	if (gSsdtInit)
+		return;
+	gSsdtInit = 1;
+	PVOID table = (PVOID)(ULONG_PTR)win_get_ssdt();
+	if (!table)
+		return;
+	/* locate the SDT structure from the service table pointer: scan the 32-bit
+	 * word that equals our table address in the PRCB/kernel data is not reliable;
+	 * instead decode entries relative to the table base and validate via known
+	 * syscall index bounds later.  We use the table address directly. */
+	UNICODE_STRING path;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE fh = NULL;
+	RtlInitUnicodeString(&path, L"\\SystemRoot\\System32\\ntdll.dll");
+	InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	if (!NT_SUCCESS(ZwOpenFile(&fh, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, FILE_SHARE_READ,
+		FILE_SYNCHRONOUS_IO_NONALERT)))
+		return;
+	InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+	if (!NT_SUCCESS(ZwCreateSection(&gNtdllSection, SECTION_MAP_READ, &oa, NULL, PAGE_READONLY,
+		SEC_IMAGE, fh))) {
+		ZwClose(fh);
+		return;
+	}
+	ZwClose(fh);
+	if (!NT_SUCCESS(ZwMapViewOfSection(gNtdllSection, ZwCurrentProcess(), &gNtdllBase, 0, 0,
+		NULL, &gNtdllSize, ViewUnmap, 0, PAGE_READONLY)))
+		return;
+	/* SDT layout: ServiceTable, Count, Limit, ArgumentTable.  The table pointer
+	 * was found by decoding KiSystemCall64's LEA; find the descriptor by probing
+	 * the four words at the lstar-derived address is not possible, so use the
+	 * well-known global KeServiceDescriptorTable directly where exported, else
+	 * treat the LEA target as the ServiceTable itself (decode offsets). */
+	extern void *KeServiceDescriptorTable;
+	gSsdt = (SDT_X *)(ULONG_PTR)table;
+	/* If the LEA target points at the table of ULONG entries, its first entry is a
+	 * relative offset; the SDT header precedes it only in some builds.  Detect by
+	 * checking whether reading ServiceTable[0] as some plausible index decodes
+	 * inside the kernel (>= 0xfffff80000000000). */
+	ULONG first = gSsdt->ServiceTable[0];
+	PVOID cand = (PVOID)((PUCHAR)gSsdt->ServiceTable + (first >> 4));
+	if ((ULONG_PTR)cand < 0xfffff80000000000ULL) {
+		/* the table was the SDT pointer itself: reinterpret */
+		SDT_X *sdt = (SDT_X *)(ULONG_PTR)table;
+		if ((ULONG_PTR)sdt->ServiceTable > 0xfffff80000000000ULL &&
+		    sdt->Limit > 100 && sdt->Limit < 0x1000) {
+			gSsdt = sdt;
+		} else {
+			gSsdt = NULL;
+			return;
+		}
+	}
+	gNtCreateUserProcess = (PVOID)win_ssdt_func("NtCreateUserProcess");
+	gNtResumeThread = (PVOID)win_ssdt_func("NtResumeThread");
+	gNtQueryInformationProcess = (PVOID)win_ssdt_func("NtQueryInformationProcess");
+	gNtReadVirtualMemory = (PVOID)win_ssdt_func("NtReadVirtualMemory");
+	gNtTerminateProcess = (PVOID)win_ssdt_func("NtTerminateProcess");
+	gNtShutdownSystem = (PVOID)win_ssdt_func("NtShutdownSystem");
+	if (gNtCreateUserProcess && gNtResumeThread && gNtQueryInformationProcess)
+		gNtReady = 1;
+}
+
+static int32_t
+w_read_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off, uint8_t *buf, size_t len)
+{
+	(void)ctx;
+	char p[512];
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -22;
+	UNICODE_STRING up;
+	ANSI_STRING as;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	RtlInitAnsiString(&as, p);
+	if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&up, &as, TRUE)))
+		return -12;
+	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	NTSTATUS st = ZwCreateFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+		FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+		FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+	RtlFreeUnicodeString(&up);
+	if (!NT_SUCCESS(st))
+		return -2;
+	LARGE_INTEGER offv;
+	offv.QuadPart = (LONGLONG)off;
+	st = ZwReadFile(h, NULL, NULL, NULL, &iosb, buf, (ULONG)len, &offv, NULL);
+	ZwClose(h);
+	if (!NT_SUCCESS(st))
+		return -5;
+	return (int32_t)iosb.Information;
+}
+
+static int32_t
+w_write_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off, const uint8_t *data, size_t len)
+{
+	(void)ctx;
+	char p[512];
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -22;
+	UNICODE_STRING up;
+	ANSI_STRING as;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	RtlInitAnsiString(&as, p);
+	if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&up, &as, TRUE)))
+		return -12;
+	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	NTSTATUS st = ZwCreateFile(&h, FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+		FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OVERWRITE_IF,
+		FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+	RtlFreeUnicodeString(&up);
+	if (!NT_SUCCESS(st))
+		return -2;
+	LARGE_INTEGER offv;
+	offv.QuadPart = (LONGLONG)off;
+	st = ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)data, (ULONG)len, &offv, NULL);
+	ZwClose(h);
+	if (!NT_SUCCESS(st))
+		return -5;
+	return (int32_t)iosb.Information;
+}
+
+static int32_t
+w_stat_file(void *ctx, const uint8_t *path, size_t plen, uint64_t *size, uint32_t *mode,
+	uint64_t *mtime, uint8_t *is_dir, uint8_t *symlink)
+{
+	(void)ctx;
+	char p[512];
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -22;
+	UNICODE_STRING up;
+	ANSI_STRING as;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	RtlInitAnsiString(&as, p);
+	if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&up, &as, TRUE)))
+		return -12;
+	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	NTSTATUS st = ZwCreateFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, NULL,
+		FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+	RtlFreeUnicodeString(&up);
+	if (!NT_SUCCESS(st))
+		return -2;
+	BYTE stdbuf[64];
+	BYTE basbuf[64];
+	st = ZwQueryInformationFile(h, &iosb, stdbuf, sizeof(stdbuf), FileStandardInformation);
+	if (!NT_SUCCESS(st)) { ZwClose(h); return -5; }
+	FILE_STANDARD_INFORMATION *si = (FILE_STANDARD_INFORMATION *)stdbuf;
+	*size = (uint64_t)si->EndOfFile.QuadPart;
+	*is_dir = si->Directory ? 1 : 0;
+	BYTE attrbuf[64];
+	if (NT_SUCCESS(ZwQueryInformationFile(h, &iosb, attrbuf, sizeof(attrbuf),
+		FileBasicInformation))) {
+		FILE_BASIC_INFORMATION *bi = (FILE_BASIC_INFORMATION *)attrbuf;
+		*mtime = (uint64_t)(bi->LastWriteTime.QuadPart / 10000000ULL) - 11644473600ULL;
+		*symlink = (bi->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? 1 : 0;
+	} else {
+		*mtime = 0;
+		*symlink = 0;
+	}
+	*mode = si->Directory ? 0040755 : 0100644;
+	ZwClose(h);
+	return 0;
+}
+
+static int32_t
+w_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out, size_t cap)
+{
+	(void)ctx;
+	char p[512];
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -22;
+	if (cap < 4)
+		return -22;
+	UNICODE_STRING up;
+	ANSI_STRING as;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	RtlInitAnsiString(&as, p + 0);
+	RtlInitAnsiString(&as, p);
+	if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&up, &as, TRUE)))
+		return -12;
+	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	NTSTATUS st = ZwCreateFile(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &iosb, NULL,
+		FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE, NULL, 0);
+	RtlFreeUnicodeString(&up);
+	if (!NT_SUCCESS(st))
+		return -2;
+	BYTE *dbuf = (BYTE *)ExAllocatePoolWithTag(NonPagedPool, 4096, 'PRVE');
+	if (!dbuf) { ZwClose(h); return -12; }
+	size_t pos = 4;
+	uint32_t count = 0;
+	BOOLEAN first = TRUE;
+	for (;;) {
+		RtlZeroMemory(dbuf, 4096);
+		st = ZwQueryDirectoryFile(h, NULL, NULL, NULL, &iosb, dbuf, 4096,
+			FileDirectoryInformation, FALSE, NULL, first);
+		first = FALSE;
+		if (!NT_SUCCESS(st) || iosb.Information == 0)
+			break;
+		BYTE *q = dbuf;
+		BOOLEAN more = TRUE;
+		while (more) {
+			FILE_DIRECTORY_INFORMATION *di = (FILE_DIRECTORY_INFORMATION *)q;
+			ULONG nl = di->FileNameLength / sizeof(WCHAR);
+			char name[260];
+			ULONG j;
+			for (j = 0; j < nl && j < sizeof(name) - 1; j++)
+				name[j] = (char)(di->FileName[j] & 0x7f);
+			name[j] = 0;
+			if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0 && j > 0) {
+				if (pos + 4 + j > cap) { more = FALSE; break; }
+				uint32_t l = (uint32_t)j;
+				memcpy(out + pos, &l, 4);
+				pos += 4;
+				memcpy(out + pos, name, j);
+				pos += j;
+				count++;
+			}
+			if (di->NextEntryOffset == 0)
+				more = FALSE;
+			else
+				q += di->NextEntryOffset;
+		}
+	}
+	ExFreePoolWithTag(dbuf, 'PRVE');
+	ZwClose(h);
+	memcpy(out, &count, 4);
+	return (int32_t)pos;
+}
+
+static int32_t w_delete_file(void *ctx, const uint8_t *path, size_t plen, uint8_t recursive);
+
+static int32_t
+w_delete_one(const char *p)
+{
+	UNICODE_STRING up;
+	ANSI_STRING as;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	RtlInitAnsiString(&as, p);
+	if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&up, &as, TRUE)))
+		return -12;
+	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	NTSTATUS st = ZwCreateFile(&h, DELETE | SYNCHRONIZE, &oa, &iosb, NULL,
+		FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+	RtlFreeUnicodeString(&up);
+	if (!NT_SUCCESS(st))
+		return -2;
+	BYTE disp[16];
+	memset(disp, 0, sizeof(disp));
+	FILE_DISPOSITION_INFORMATION *di = (FILE_DISPOSITION_INFORMATION *)disp;
+	di->DeleteFile = TRUE;
+	st = ZwSetInformationFile(h, &iosb, disp, sizeof(FILE_DISPOSITION_INFORMATION),
+		FileDispositionInformation);
+	ZwClose(h);
+	return NT_SUCCESS(st) ? 0 : -5;
+}
+
+static int32_t
+w_delete_file(void *ctx, const uint8_t *path, size_t plen, uint8_t recursive)
+{
+	char p[512];
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -22;
+	int32_t rc = w_delete_one(p);
+	if (rc == 0 || !recursive)
+		return rc;
+	/* list then recurse */
+	char *list = (char *)ExAllocatePoolWithTag(NonPagedPool, 4096, 'PRVE');
+	if (!list)
+		return -12;
+	uint8_t names[4096];
+	int32_t n = w_list_dir(ctx, path, plen, names, sizeof(names));
+	if (n > 4) {
+		uint32_t cnt;
+		memcpy(&cnt, names, 4);
+		size_t off = 4;
+		for (uint32_t i = 0; i < cnt && off + 4 < (size_t)n; i++) {
+			uint32_t l;
+			memcpy(&l, names + off, 4);
+			off += 4;
+			if (off + l > (size_t)n)
+				break;
+			char sub[768];
+			size_t a = strlen(p);
+			if (a + 1 + l + 1 >= sizeof(sub)) { off += l; continue; }
+			memcpy(sub, p, a); sub[a] = '\\';
+			memcpy(sub + a + 1, names + off, l);
+			sub[a + 1 + l] = 0;
+			w_delete_file(ctx, (const uint8_t *)sub, a + 1 + l, 1);
+			off += l;
+		}
+	}
+	ExFreePoolWithTag(list, 'PRVE');
+	rc = w_delete_one(p);
+	return rc;
+}
+
+static int32_t
+w_shutdown(void *ctx, uint8_t mode)
+{
+	(void)ctx;
+	if (!gNtShutdownSystem)
+		return -38;
+	/* 0 = powerdown (ShutdownActionShutdown), 1 = halt, 2 = reboot (ShutdownActionRestart) */
+	gNtShutdownSystem((mode == 2) ? 2 : 0);
+	return 0;
+}
+
+#define EVPROC_MAX 16
+typedef struct {
+	int used;
+	uint64_t pid;
+	uint64_t off_out;
+	uint64_t off_err;
+	int reaped;
+	int32_t code;
+	int32_t sig;
+	void *handle;
+	char out_path[200];
+	char err_path[200];
+} WPROC;
+static WPROC wprocs[EVPROC_MAX];
+static uint32_t wseq;
+
+static void
+win_utf8_to_utf16(const char *s, WCHAR *out, size_t capw)
+{
+	size_t o = 0;
+	while (*s && o + 1 < capw) {
+		unsigned char c = (unsigned char)*s++;
+		if (c < 0x80) {
+			out[o++] = (WCHAR)c;
+		} else if ((c & 0xe0) == 0xc0 && *s) {
+			out[o++] = (WCHAR)(((c & 0x1f) << 6) | ((unsigned char)*s++ & 0x3f));
+		} else if ((c & 0xf0) == 0xe0 && s[0] && s[1]) {
+			out[o++] = (WCHAR)(((c & 0x0f) << 12) | (((unsigned char)s[0] & 0x3f) << 6) |
+				((unsigned char)s[1] & 0x3f));
+			s += 2;
+		} else {
+			out[o++] = '?';
+		}
+	}
+	out[o] = 0;
+}
+
+static int32_t
+w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
+	const struct EvrpStr *argv, size_t argc, const uint8_t *cwd, size_t cwd_len,
+	const struct EvrpStr *env, size_t envc, uint32_t timeout_sec, uint64_t *out_pid)
+{
+	(void)ctx; (void)timeout_sec;
+	if (!gNtReady || !gNtCreateUserProcess || !gNtResumeThread)
+		return -38;
+	int slot = -1;
+	for (int i = 0; i < EVPROC_MAX; i++)
+		if (!wprocs[i].used) { slot = i; break; }
+	if (slot < 0)
+		return -12;
+	uint32_t seq = ++wseq;
+	char out_path[200], err_path[200];
+	wfmt(out_path, sizeof(out_path), "\\??\\C:\\Windows\\Temp\\evcore-out-%08x.txt", seq);
+	wfmt(err_path, sizeof(err_path), "\\??\\C:\\Windows\\Temp\\evcore-err-%08x.txt", seq);
+	/* Build a command line for cmd.exe /c that redirects output.  Use the short
+	 * path form; in the oz environment C:\Windows\Temp exists. */
+	char cmd[900];
+	size_t cl = 0;
+	cl += (size_t)wfmt(cmd + cl, sizeof(cmd) - cl, "cmd.exe /c ");
+	if (cwd_len > 0 && cwd_len < 260) {
+		char cd[300];
+		size_t k = cwd_len < sizeof(cd) - 1 ? cwd_len : sizeof(cd) - 1;
+		memcpy(cd, cwd, k); cd[k] = 0;
+		cl += (size_t)wfmt(cmd + cl, sizeof(cmd) - cl, "cd /d \"%s\" & ", cd);
+	}
+	if (shell_len > 0) {
+		size_t k = shell_len < 600 ? shell_len : 600;
+		if (cl + k + 160 < sizeof(cmd)) {
+			memcpy(cmd + cl, shell, k);
+			cl += k;
+		}
+	} else if (argc > 0) {
+		for (size_t i = 0; i < argc && cl + 8 < sizeof(cmd); i++) {
+			if (cl + argv[i].len + 8 >= sizeof(cmd))
+				break;
+			memcpy(cmd + cl, argv[i].p, argv[i].len);
+			cl += argv[i].len;
+			cmd[cl++] = ' ';
+		}
+	} else {
+		return -22;
+	}
+	/* redirect to the DOS path */
+	char dos_out[200], dos_err[200];
+	wfmt(dos_out, sizeof(dos_out), "C:\\Windows\\Temp\\evcore-out-%08x.txt", seq);
+	wfmt(dos_err, sizeof(dos_err), "C:\\Windows\\Temp\\evcore-err-%08x.txt", seq);
+	cl += (size_t)wfmt(cmd + cl, sizeof(cmd) - cl, " > %s 2> %s", dos_out, dos_err);
+	cmd[cl < sizeof(cmd) ? cl : sizeof(cmd) - 1] = 0;
+
+	WCHAR image[64], cmdl[1200];
+	win_utf8_to_utf16("\\??\\C:\\Windows\\System32\\cmd.exe", image, 64);
+	WCHAR wtmp[1200];
+	win_utf8_to_utf16(cmd, wtmp, 1200);
+	(void)cmdl;
+	UNICODE_STRING uimage, ucmd, ucur, udesktop, uempty;
+	RtlInitUnicodeString(&uimage, image);
+	RtlInitUnicodeString(&ucmd, wtmp);
+	RtlInitUnicodeString(&ucur, L"C:\\Windows\\System32");
+	RtlInitUnicodeString(&udesktop, L"WinSta0\\Default");
+	RtlInitUnicodeString(&uempty, L"");
+	RTL_USER_PROCESS_PARAMETERS0 *params = NULL;
+	ULONG header = (ULONG)((sizeof(RTL_USER_PROCESS_PARAMETERS0) + 7) & ~7u);
+	ULONG total = header + 512 + (ULONG)((uimage.Length + 2 + 7) & ~7u) +
+		(ULONG)((ucmd.Length + 2 + 7) & ~7u) + (ULONG)((ucur.Length + 2 + 7) & ~7u) +
+		(ULONG)((udesktop.Length + 2 + 7) & ~7u);
+	params = (RTL_USER_PROCESS_PARAMETERS0 *)ExAllocatePoolWithTag(PagedPool, total, 'PRVE');
+	if (!params)
+		return -12;
+	memset(params, 0, total);
+	params->MaximumLength = total;
+	params->Length = total;
+	params->Flags = 1; /* RTL_USER_PROC_PARAMS_NORMALIZED */
+	BYTE *bp = (BYTE *)params + header;
+	/* copy helper */
+	#define COPY_US(dst, src) do { \
+		(dst).Length = (src).Length; \
+		(dst).MaximumLength = (src).Length + 2; \
+		(dst).Buffer = (PWSTR)bp; \
+		memcpy(bp, (src).Buffer, (src).Length + 2); \
+		bp += ((src).Length + 2 + 7) & ~7u; \
+	} while (0)
+	COPY_US(params->ImagePathName, uimage);
+	COPY_US(params->CommandLine, ucmd);
+	COPY_US(params->CurrentDirectory.DosPath, ucur);
+	COPY_US(params->DesktopInfo, udesktop);
+	#undef COPY_US
+	(void)uempty;
+
+	PS_CREATE_INFO_X ci;
+	memset(&ci, 0, sizeof(ci));
+	ci.Size = sizeof(ci);
+	ci.State = 0;
+	PS_ATTRIBUTE_LIST_X al;
+	memset(&al, 0, sizeof(al));
+	al.TotalLength = sizeof(al);
+	/* PS_ATTRIBUTE_IMAGE_NAME = 5 | 0x20000 */
+	al.Attributes[0].Attribute = 0x00020005;
+	al.Attributes[0].Size = uimage.Length;
+	al.Attributes[0].ValuePtr = uimage.Buffer;
+
+	HANDLE hp = NULL, ht = NULL;
+	NTSTATUS st = gNtCreateUserProcess(&hp, &ht, 0x1fffff, 0x1fffff, NULL, NULL, 0, 1,
+		params, &ci, &al);
+	ExFreePoolWithTag(params, 'PRVE');
+	if (!NT_SUCCESS(st)) {
+		ev_report("evrp exec: NtCreateUserProcess failed 0x%08x\n", (unsigned)st);
+		return -5;
+	}
+	gNtResumeThread(ht, NULL);
+	ZwClose(ht);
+	/* process handle must stay open to poll exit; store its pid */
+	uint64_t pid = seq;
+	{
+		PROCESS_BASIC_INFORMATION_X pbi;
+		ULONG ret = 0;
+		memset(&pbi, 0, sizeof(pbi));
+		if (NT_SUCCESS(gNtQueryInformationProcess(hp, 0, &pbi, sizeof(pbi), &ret)))
+			pid = (uint64_t)(ULONG_PTR)pbi.UniqueProcessId;
+	}
+	wprocs[slot].used = 1;
+	wprocs[slot].pid = seq;
+	wprocs[slot].off_out = 0;
+	wprocs[slot].off_err = 0;
+	wprocs[slot].reaped = 0;
+	wprocs[slot].code = 0;
+	wprocs[slot].sig = 0;
+	wprocs[slot].handle = hp;
+	strcpy(wprocs[slot].out_path, out_path);
+	strcpy(wprocs[slot].err_path, err_path);
+	/* store process handle in high bits? keep simple: we leak handle, leak is bounded */
+	*out_pid = seq;
+	return 0;
+}
+
+static ssize_t
+w_read_new(const char *path, uint64_t *off, uint8_t *buf, size_t cap)
+{
+	int32_t n = w_read_file(NULL, (const uint8_t *)path, strlen(path), *off, buf, cap);
+	if (n <= 0)
+		return 0;
+	*off += (uint64_t)n;
+	return n;
+}
+
+static int32_t
+w_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outlen,
+	uint8_t *err, size_t errcap, size_t *errlen, uint8_t *exited, int32_t *code, int32_t *sig)
+{
+	(void)ctx;
+	WPROC *p = NULL;
+	for (int i = 0; i < EVPROC_MAX; i++)
+		if (wprocs[i].used && wprocs[i].pid == pid) { p = &wprocs[i]; break; }
+	if (!p)
+		return -3;
+	*outlen = (size_t)w_read_new(p->out_path, &p->off_out, out, outcap);
+	*errlen = (size_t)w_read_new(p->err_path, &p->off_err, err, errcap);
+	if (!p->reaped && p->handle) {
+		LARGE_INTEGER zero;
+		zero.QuadPart = 0;
+		NTSTATUS st = ZwWaitForSingleObject((HANDLE)p->handle, FALSE, &zero);
+		if (st != STATUS_TIMEOUT) {
+			p->reaped = 1;
+			p->code = NT_SUCCESS(st) ? 0 : -1;
+			/* final drain */
+			*outlen += (size_t)w_read_new(p->out_path, &p->off_out, out + *outlen,
+				outcap - *outlen);
+			*errlen += (size_t)w_read_new(p->err_path, &p->off_err, err + *errlen,
+				errcap - *errlen);
+			ZwClose((HANDLE)p->handle);
+			p->handle = NULL;
+		}
+	}
+	*exited = (uint8_t)p->reaped;
+	*code = p->code;
+	*sig = p->sig;
+	return 0;
+}
+
+static int32_t
+w_proc_kill(void *ctx, uint64_t pid)
+{
+	(void)ctx;
+	(void)pid;
+	return -38;
+}
+
+static struct FileOpsTable sEvrpOps = {
+	NULL,
+	w_read_file, w_write_file, w_stat_file, w_list_dir, w_delete_file,
+	w_proc_spawn, w_proc_poll, w_proc_kill, w_shutdown,
+};
+
+static int sEvrpStarted = 0;
+
+static VOID NTAPI
+ev_rpc_thread(PVOID ctx)
+{
+	(void)ctx;
+	for (;;) {
+		virtio_serial_poll();
+		virtio_rpc_poll();
+		{
+			LARGE_INTEGER due;
+			due.QuadPart = -20000LL; /* 2 ms */
+			KeDelayExecutionThread(KernelMode, FALSE, &due);
+		}
+	}
+}
+
 static void run_device(struct HalCtx *c, u16 did)
 {
 	struct BarMap bars;
@@ -542,7 +1326,25 @@ static void run_device(struct HalCtx *c, u16 did)
 					break;
 				h_delay_us(c, 1000);
 			}
-			virtio_serial_shutdown();
+			if (port > 0 && !sEvrpStarted) {
+				win_nt_init();
+				if (virtio_rpc_init(&sEvrpOps, (const uint8_t *)"windows",
+					(const uint8_t *)"fileos-windows-1") == 0) {
+					HANDLE th = NULL;
+					if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
+						NULL, NULL, ev_rpc_thread, NULL))) {
+						ZwClose(th);
+						sEvrpStarted = 1;
+						ev_report("rpc server running on port %d\n", (int)port);
+					}
+				} else {
+					ev_report("virtio_rpc_init failed\n");
+				}
+			} else if (port > 0) {
+				ev_report("serial already serving EVRP on port %d\n", (int)port);
+			} else {
+				virtio_serial_shutdown();
+			}
 		}
 		ev_report("serial id=%04x init=%d port=%d -> SERIAL_TEST %s\n",
 			(unsigned)did, (int)rc, (int)port,
