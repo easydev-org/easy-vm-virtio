@@ -221,6 +221,9 @@ static mut TOKEN: [u8; 256] = [0; 256];
 static mut TOKEN_LEN: usize = 0;
 static mut RX: [u8; MAX_RESPONSE] = [0; MAX_RESPONSE];
 static mut TX: [u8; MAX_RESPONSE] = [0; MAX_RESPONSE];
+static mut PEND: [u8; MAX_RESPONSE] = [0; MAX_RESPONSE];
+static mut PEND_LEN: usize = 0;
+static mut PEND_OFF: usize = 0;
 
 /// C ABI: set the shared secret required by AUTH (NUL-terminated; empty disables auth).
 #[no_mangle]
@@ -286,38 +289,47 @@ pub unsafe extern "C" fn virtio_rpc_poll() -> i32 {
         }
         server.feed(&rx[..n as usize]);
     }
+    let pend = &mut *core::ptr::addr_of_mut!(PEND);
+    let pend_len = &mut *core::ptr::addr_of_mut!(PEND_LEN);
+    let pend_off = &mut *core::ptr::addr_of_mut!(PEND_OFF);
     loop {
-        let n = server.next_response(tx);
-        if n == 0 {
-            break;
-        }
-        let mut off = 0usize;
-        while off < n {
-            // The port TX buffer is 4096 bytes: split larger responses across writes (the
-            // port is a byte stream, so the host reassembles the EVRP frame).
-            let chunk = core::cmp::min(n - off, 4096);
-            let w = serial_dev::virtio_serial_write(tx[off..].as_ptr(), chunk);
-            if w > 0 {
-                off += w as usize;
-                continue;
-            }
-            // Transmit buffer is still in flight: poll until the device has consumed it.
-            serial_dev::virtio_serial_poll();
-            let mut spins = 0u32;
-            while spins < 50_000 {
-                let w2 = serial_dev::virtio_serial_write(tx[off..].as_ptr(), chunk);
-                if w2 > 0 {
-                    off += w2 as usize;
-                    break;
-                }
-                serial_dev::virtio_serial_poll();
-                spins += 1;
-            }
-            if spins >= 50_000 {
+        if *pend_len == 0 {
+            let n = server.next_response(tx);
+            if n == 0 {
                 break;
             }
+            pend[..n].copy_from_slice(&tx[..n]);
+            *pend_len = n;
+            *pend_off = 0;
         }
-        sent += 1;
+        // The port TX buffer is 4096 bytes: split larger responses across writes (the port
+        // is a byte stream, so the host reassembles the EVRP frame).  A chunk that cannot be
+        // queued because the previous descriptor is still in flight stays pending and is
+        // retried by the next poll instead of being dropped.
+        let chunk = core::cmp::min(*pend_len - *pend_off, 4096);
+        let w = serial_dev::virtio_serial_write(pend[*pend_off..].as_ptr(), chunk);
+        if w > 0 {
+            *pend_off += w as usize;
+            if *pend_off >= *pend_len {
+                *pend_len = 0;
+                *pend_off = 0;
+                sent += 1;
+            }
+            continue;
+        }
+        serial_dev::virtio_serial_poll();
+        let w2 = serial_dev::virtio_serial_write(pend[*pend_off..].as_ptr(), chunk);
+        if w2 > 0 {
+            *pend_off += w2 as usize;
+            if *pend_off >= *pend_len {
+                *pend_len = 0;
+                *pend_off = 0;
+                sent += 1;
+            }
+            continue;
+        }
+        // Device still owns the previous TX buffer: return and retry on the next poll.
+        break;
     }
     sent
 }
