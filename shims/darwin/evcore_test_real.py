@@ -48,6 +48,13 @@ with open(blk, 'wb') as f:
     f.write(mbr)
     f.truncate(4 * 1024 * 1024)
 
+share = work / 'share'
+share.mkdir()
+(share / 'hello.txt').write_text('hello from 9p host\n')
+scsi = work / 'scsi.raw'
+with open(scsi, 'wb') as f:
+    f.truncate(4 * 1024 * 1024)
+
 # Host end of the virtio-serial port: QEMU only sends PORT_OPEN after a client
 # connects, which the kext waits for (port > 0).
 vser = work / 'vser.sock'
@@ -72,6 +79,15 @@ cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off", "-m", "1228
        "-chardev", "socket,id=vser0,path=%s,server=off" % vser,
        "-device", "virtio-serial-pci-non-transitional",
        "-device", "virtserialport,chardev=vser0,name=fileos",
+       "-device", "virtio-keyboard-pci,disable-legacy=on",
+       "-fsdev", "local,path=%s,security_model=none,id=p9dev" % share,
+       "-device", "virtio-9p-pci-non-transitional,fsdev=p9dev,mount_tag=evtest",
+       "-device", "virtio-scsi-pci-non-transitional,id=scsi0",
+       "-drive", "file=%s,if=none,format=raw,id=sd0" % scsi,
+       "-device", "scsi-hd,drive=sd0,bus=scsi0.0",
+       "-device", "virtio-gpu-pci,disable-legacy=on",
+       "-audiodev", "none,id=a0",
+       "-device", "virtio-sound-pci,audiodev=a0,disable-legacy=on",
        # OpenCore ESP and macOS disk stay transitional so the kext ignores them
        "-drive", "file=%s,format=raw,if=none,id=oc" % boot,
        "-device", "virtio-blk-pci,drive=oc,bootindex=0",
@@ -100,7 +116,9 @@ def acceptor():
 threading.Thread(target=acceptor, daemon=True).start()
 
 keys = ['BLK_TEST PASS', 'RNG_TEST PASS', 'BALLOON_TEST PASS',
-        'NET_TEST PASS', 'SERIAL_TEST PASS']
+        'NET_TEST PASS', 'SERIAL_TEST PASS',
+        'INPUT_TEST PASS', 'P9_TEST PASS', 'SCSI_TEST PASS',
+        'GPU_TEST PASS', 'SND_TEST PASS']
 ok = False
 try:
     deadline = time.time() + seconds
