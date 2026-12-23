@@ -627,10 +627,18 @@ static int32_t ops_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 			if (strncmp(j->envp[i], "HOME=", 5) == 0)
 				have_home = 1;
 		}
-		if (!have_path && j->envc < 19)
-			j->envp[j->envc++] = kstrdup("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", GFP_KERNEL);
-		if (!have_home && j->envc < 19)
-			j->envp[j->envc++] = kstrdup("HOME=/root", GFP_KERNEL);
+		/* argv/envp array is 20 entries: the trailing NULL needs one slot, so the
+		 * defaults may only be appended when there is room for them + NULL. */
+		if (!have_path && j->envc < 18) {
+			j->envp[j->envc] = kstrdup("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", GFP_KERNEL);
+			if (!j->envp[j->envc]) { ret = -ENOMEM; goto fail; }
+			j->envc++;
+		}
+		if (!have_home && j->envc < 19) {
+			j->envp[j->envc] = kstrdup("HOME=/root", GFP_KERNEL);
+			if (!j->envp[j->envc]) { ret = -ENOMEM; goto fail; }
+			j->envc++;
+		}
 		j->envp[j->envc] = NULL;
 	}
 

@@ -639,6 +639,11 @@ fn dispatch_inner(
             e.blob(&job_err[idx][..st.err_len])?;
             e.u8(st.out_truncated as u8)?;
             e.u8(st.err_truncated as u8)?;
+            // A finished job is consumed by EXEC_STATUS: release its slot so long-lived
+            // appliances do not exhaust the small static job table.
+            if st.exited {
+                jobs[idx] = Job::empty();
+            }
             Some(e.len())
         }
         rpc::kind::JOB => {
@@ -659,6 +664,11 @@ fn dispatch_inner(
             e.blob(&job_err[idx][..st.err_len])?;
             e.u8(st.out_truncated as u8)?;
             e.u8(st.err_truncated as u8)?;
+            // A finished job is consumed by JOB (the result has been encoded above):
+            // release its slot so long-lived appliances do not exhaust the job table.
+            if st.exited {
+                jobs[idx] = Job::empty();
+            }
             Some(e.len())
         }
         rpc::kind::KILL => {
