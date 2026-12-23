@@ -111,6 +111,7 @@ def main():
     vmwork = WORK / "vm"
     shutil.rmtree(vmwork, ignore_errors=True)
     vmwork.mkdir(parents=True)
+    boot_evrp = os.environ.get("BOOT_EVRP", "0") == "1"
     a = Appliance(
         vmwork, kernel=None, appliance_disk=DISK, target=None,
         machine="q35,accel=kvm,vmport=off", boot_mode="firmware",
@@ -125,10 +126,11 @@ def main():
     try:
         a.start(agent_timeout=180)
         print("guest booted", flush=True)
-        a.agent().write("/tmp/evcore.ko", pathlib.Path(KO).read_bytes())
-        rc, out = a.agent().exec("kldload -v /tmp/evcore.ko; echo KLD_RC=$?; dmesg | tail -5", timeout=60)
-        print(out[-800:], flush=True)
-        assert "KLD_RC=0" in out, out
+        if not boot_evrp:
+            a.agent().write("/tmp/evcore.ko", pathlib.Path(KO).read_bytes())
+            rc, out = a.agent().exec("kldload -v /tmp/evcore.ko; echo KLD_RC=$?; dmesg | tail -5", timeout=60)
+            print(out[-800:], flush=True)
+            assert "KLD_RC=0" in out, out
 
         srv.settimeout(30)
         conn, _ = srv.accept()
