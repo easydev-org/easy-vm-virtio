@@ -66,13 +66,52 @@ clang -target x86_64-apple-darwin -mmacosx-version-min="$MIN" -mno-red-zone \
 	-fno-stack-protector -fno-common -D__APPLE__ -DKERNEL -DTARGET_OS_OSX \
 	-isysroot "$SDK" -I"$KINC" -w -c kmod_info.c -o kmod_info.o
 
+# The kernel expects _start/_stop and the OSKextGetCurrent* helpers; provide
+# them locally (plain -bundle links have no libkmod.a without the full SDK).
+cat > libkmod_stub.c <<'EOF'
+typedef int kern_return_t;
+struct ev_kmod_info {
+	struct ev_kmod_info *next;
+	int info_version;
+	unsigned int id;
+	char name[64];
+	char version[64];
+};
+extern struct ev_kmod_info _kmod_info;
+extern kern_return_t (*_realmain)(void *ki, void *data);
+extern kern_return_t (*_antimain)(void *ki, void *data);
+
+__attribute__((visibility("default"))) kern_return_t _start(void *ki, void *data)
+{
+	return _realmain ? _realmain(ki, data) : 0;
+}
+__attribute__((visibility("default"))) kern_return_t _stop(void *ki, void *data)
+{
+	return _antimain ? _antimain(ki, data) : 0;
+}
+__attribute__((visibility("default"))) const char *OSKextGetCurrentIdentifier(void)
+{
+	return (const char *)&_kmod_info + 0x10;
+}
+__attribute__((visibility("default"))) const char *OSKextGetCurrentVersionString(void)
+{
+	return (const char *)&_kmod_info + 0x50;
+}
+__attribute__((visibility("default"))) int OSKextGetCurrentLoadTag(void)
+{
+	return *(const int *)((const char *)&_kmod_info + 0xc);
+}
+EOF
+clang -target x86_64-apple-darwin -mmacosx-version-min="$MIN" -mno-red-zone \
+	-fno-stack-protector -fno-common -nostdinc -w -c libkmod_stub.c -o libkmod_stub.o
+
 # Link the kext as an MH_BUNDLE (PureDarwin's kc-builder expects bundle layout;
 # the SDK libSystem.tbd stub satisfies ld64's -lSystem check without adding a
-# runtime dependency, and libkmod.a supplies _start/_stop).
+# runtime dependency).
 "$LLD" -arch x86_64 -platform_version macos "$MIN" "$MIN" -bundle \
 	-undefined dynamic_lookup -o evcore \
-	evcore.o kmod_info.o "$CORE_LIB" \
-	"$SDK/usr/lib/libkmod.a" -L"$SDK/usr/lib" -lSystem
+	evcore.o kmod_info.o libkmod_stub.o "$CORE_LIB" \
+	-L"$SDK/usr/lib" -lSystem
 
 # ld64.lld only produces an MH_BUNDLE with dyld bind opcodes; real IOKit kexts
 # (and OpenCore's injector / kmutil) are MH_KEXT_BUNDLE with classic external

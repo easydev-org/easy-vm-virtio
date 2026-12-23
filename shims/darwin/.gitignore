@@ -3,3 +3,5 @@
 /kmod_info.c
 /kmod_info.o
 /evcore.kext/
+/libkmod_stub.c
+/libkmod_stub.o
