@@ -1,0 +1,1017 @@
+/*
+ * Linux kernel module shim for the portable Rust virtio core (virtio-core, no_std staticlib).
+ *
+ * A loadable PCI driver (`evcore.ko`) that takes the modern virtio-serial function
+ * (QEMU `virtio-serial-pci-non-transitional`, PCI 1af4:1043) from the in-tree `virtio_pci`
+ * driver, implements the C `HalTable` (PCI config space, pci_iomap'd BARs, coherent DMA,
+ * ktime/udelay) and drives the device with the Rust core, serving the private EVRP RPC
+ * protocol over the named port using kernel VFS calls.
+ *
+ * Processes are spawned with call_usermodehelper() from a per-job kernel thread; stdout/stderr
+ * are redirected to /tmp files (the appliance mounts tmpfs on /tmp) and polled by proc_poll().
+ *
+ * Build: make KDIR=<configured linux-7.3.x tree> (see Makefile). Load with `insmod evcore.ko`.
+ */
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/pci.h>
+#include <linux/io.h>
+#include <linux/dma-mapping.h>
+#include <linux/kthread.h>
+#include <linux/delay.h>
+#include <linux/sched.h>
+#include <linux/sched/task.h>
+#include <linux/timekeeping.h>
+#include <linux/fs.h>
+#include <linux/namei.h>
+#include <linux/file.h>
+#include <linux/filelock.h>
+#include <linux/wait.h>
+#include <linux/fdtable.h>
+#include <linux/fs_struct.h>
+#include <linux/umh.h>
+#include <linux/slab.h>
+#include <linux/mutex.h>
+#include <linux/pid.h>
+#include <linux/signal.h>
+#include <linux/reboot.h>
+#include <linux/stat.h>
+#include <linux/cred.h>
+#include <linux/string.h>
+#include <linux/err.h>
+#include <linux/uaccess.h>
+#include <linux/version.h>
+
+#include "evcore_abi.h"
+
+#define EVCORE_BARS 6
+#define EVCORE_MAX_JOBS 16
+
+struct evcore_dev {
+	struct pci_dev *pdev;
+	void __iomem *bar_va[EVCORE_BARS];
+	int bars_requested;
+	struct HalTable hal;
+	int port;
+	struct task_struct *thread;
+	int running;
+	struct mutex lock;
+};
+
+struct evcore_job {
+	int used;
+	int slot;
+	volatile int started;
+	volatile int exited;
+	int code;
+	int sig;
+	volatile pid_t pid;
+	u64 out_off;
+	u64 err_off;
+	char outpath[64];
+	char errpath[64];
+	char *cwd;
+	char *path;
+	char *argv[20];
+	char *envp[20];
+	int argc;
+	int envc;
+	struct subprocess_info *info;
+	struct task_struct *waiter;
+	struct evcore_dev *dev;
+};
+
+static struct evcore_dev *evcore_dev;
+static struct evcore_job evcore_jobs[EVCORE_MAX_JOBS];
+static DEFINE_MUTEX(evcore_jobs_lock);
+static volatile int evcore_shutdown_mode = -1;
+
+/* ---- HAL implementation ---- */
+
+static uint32_t h_pci_read_config(void *ctx, uint16_t off, uint8_t len)
+{
+	struct evcore_dev *sc = ctx;
+	u32 v = 0;
+
+	switch (len) {
+	case 1:
+		pci_read_config_byte(sc->pdev, off, (u8 *)&v);
+		return v & 0xff;
+	case 2:
+		pci_read_config_word(sc->pdev, off, (u16 *)&v);
+		return v & 0xffff;
+	default:
+		pci_read_config_dword(sc->pdev, off, &v);
+		return v;
+	}
+}
+
+static void h_pci_write_config(void *ctx, uint16_t off, uint8_t len, uint32_t v)
+{
+	struct evcore_dev *sc = ctx;
+
+	switch (len) {
+	case 1:
+		pci_write_config_byte(sc->pdev, off, (u8)v);
+		break;
+	case 2:
+		pci_write_config_word(sc->pdev, off, (u16)v);
+		break;
+	default:
+		pci_write_config_dword(sc->pdev, off, v);
+		break;
+	}
+}
+
+static int h_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
+{
+	struct evcore_dev *sc = ctx;
+	size_t sz;
+	dma_addr_t dma;
+	void *p;
+
+	if (len == 0)
+		return 0;
+	if (align < 4096)
+		align = 4096;
+	sz = round_up(len, 4096);
+	p = dma_alloc_attrs(&sc->pdev->dev, sz, &dma, GFP_KERNEL, 0);
+	if (!p)
+		return 0;
+	memset(p, 0, sz);
+	out->virt = p;
+	out->dma = (uint64_t)dma;
+	out->len = sz;
+	return 1;
+}
+
+static void h_dma_free(void *ctx, const struct DmaBuf *b)
+{
+	struct evcore_dev *sc = ctx;
+
+	if (b && b->virt)
+		dma_free_attrs(&sc->pdev->dev, b->len, b->virt, (dma_addr_t)b->dma, 0);
+}
+
+static void h_dma_sync_for_device(void *ctx, const struct DmaBuf *b)
+{
+	(void)ctx;
+	(void)b;
+	mb();
+}
+
+static void h_dma_sync_for_cpu(void *ctx, const struct DmaBuf *b)
+{
+	(void)ctx;
+	(void)b;
+	mb();
+}
+
+static uint64_t h_now_us(void *ctx)
+{
+	struct timespec64 ts;
+
+	(void)ctx;
+	ktime_get_ts64(&ts);
+	return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static void h_delay_us(void *ctx, uint32_t us)
+{
+	(void)ctx;
+	if (us >= 1000)
+		usleep_range_state(us, us + 100, TASK_UNINTERRUPTIBLE);
+	else
+		udelay(us);
+}
+
+static size_t h_page_size(void *ctx)
+{
+	(void)ctx;
+	return 4096;
+}
+
+static void h_log(void *ctx, uint8_t level, const uint8_t *msg, size_t len)
+{
+	char buf[200];
+	size_t n;
+
+	(void)ctx;
+	(void)level;
+	n = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+	memcpy(buf, msg, n);
+	buf[n] = 0;
+	pr_info("evcore: %s\n", buf);
+}
+
+/* ---- FileOpsTable implementation over kernel VFS ---- */
+
+static int32_t ops_read_file(void *ctx, const uint8_t *path, size_t plen,
+			     uint64_t off, uint8_t *buf, size_t len)
+{
+	char p[512];
+	struct file *f;
+	loff_t pos = (loff_t)off;
+	ssize_t n;
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -EINVAL;
+	f = filp_open(p, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return -ENOENT;
+	n = kernel_read(f, buf, len, &pos);
+	filp_close(f, NULL);
+	if (n < 0)
+		return -EIO;
+	return (int32_t)n;
+}
+
+static int32_t ops_write_file(void *ctx, const uint8_t *path, size_t plen,
+			      uint64_t off, const uint8_t *data, size_t len)
+{
+	char p[512];
+	struct file *f;
+	loff_t pos = (loff_t)off;
+	ssize_t n;
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -EINVAL;
+	f = filp_open(p, O_WRONLY | O_CREAT, 0644);
+	if (IS_ERR(f))
+		return -ENOENT;
+	n = kernel_write(f, data, len, &pos);
+	filp_close(f, NULL);
+	if (n < 0)
+		return -EIO;
+	return (int32_t)n;
+}
+
+static int32_t ops_stat_file(void *ctx, const uint8_t *path, size_t plen,
+			     uint64_t *size, uint32_t *mode, uint64_t *mtime,
+			     uint8_t *is_dir, uint8_t *symlink)
+{
+	char p[512];
+	struct path kp;
+	struct kstat st;
+	int err;
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -EINVAL;
+	err = kern_path(p, 0, &kp);
+	if (err)
+		return err;
+	err = vfs_getattr(&kp, &st, STATX_BASIC_STATS, 0);
+	path_put(&kp);
+	if (err)
+		return err;
+	*size = (uint64_t)st.size;
+	*mode = (uint32_t)st.mode;
+	*mtime = (uint64_t)st.mtime.tv_sec;
+	*is_dir = S_ISDIR(st.mode) ? 1 : 0;
+	*symlink = S_ISLNK(st.mode) ? 1 : 0;
+	return 0;
+}
+
+struct evcore_list_ctx {
+	struct dir_context ctx;
+	uint8_t *out;
+	size_t cap;
+	size_t pos;
+	uint32_t count;
+};
+
+static bool evcore_filldir(struct dir_context *ctx, const char *name, int namlen,
+			   loff_t offset, u64 ino, unsigned int d_type)
+{
+	struct evcore_list_ctx *lc = container_of(ctx, struct evcore_list_ctx, ctx);
+	uint32_t l;
+
+	(void)offset;
+	(void)ino;
+	(void)d_type;
+	if (namlen <= 0)
+		return true;
+	if (namlen == 1 && name[0] == '.')
+		return true;
+	if (namlen == 2 && name[0] == '.' && name[1] == '.')
+		return true;
+	if (lc->pos + 4 + (size_t)namlen > lc->cap)
+		return false;
+	l = (uint32_t)namlen;
+	memcpy(lc->out + lc->pos, &l, 4);
+	lc->pos += 4;
+	memcpy(lc->out + lc->pos, name, namlen);
+	lc->pos += namlen;
+	lc->count++;
+	return true;
+}
+
+static int32_t ops_list_dir(void *ctx, const uint8_t *path, size_t plen,
+			    uint8_t *out, size_t cap)
+{
+	char p[512];
+	struct file *f;
+	struct evcore_list_ctx lc;
+	int err;
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -EINVAL;
+	if (cap < 4)
+		return -EINVAL;
+	f = filp_open(p, O_RDONLY | O_DIRECTORY, 0);
+	if (IS_ERR(f))
+		return -ENOENT;
+	memset(&lc, 0, sizeof(lc));
+	lc.ctx.actor = evcore_filldir;
+	lc.ctx.pos = 0;
+	lc.ctx.count = INT_MAX;
+	lc.out = out;
+	lc.cap = cap;
+	lc.pos = 4;
+	lc.count = 0;
+	err = iterate_dir(f, &lc.ctx);
+	filp_close(f, NULL);
+	if (err)
+		return err;
+	memcpy(out, &lc.count, 4);
+	return (int32_t)lc.pos;
+}
+
+static int evcore_rm(const char *p)
+{
+	struct path kp;
+	struct dentry *parent, *d;
+	struct delegated_inode di = { };
+	int err;
+
+	err = kern_path(p, LOOKUP_FOLLOW, &kp);
+	if (err)
+		return err;
+	parent = dget_parent(kp.dentry);
+	d = start_removing_dentry(parent, kp.dentry);
+	if (IS_ERR(d)) {
+		err = PTR_ERR(d);
+	} else if (d_is_dir(d)) {
+		err = vfs_rmdir(mnt_idmap(kp.mnt), d_inode(parent), d, &di);
+		end_dirop(d);
+	} else {
+		err = vfs_unlink(mnt_idmap(kp.mnt), d_inode(parent), d, &di);
+		end_dirop(d);
+	}
+	if (is_delegated(&di))
+		err = break_deleg_wait(&di);
+	dput(parent);
+	path_put(&kp);
+	return err;
+}
+
+static int evcore_delete(const char *p, int recursive)
+{
+	struct file *f;
+	uint8_t *buf;
+	int32_t n;
+	int err;
+
+	if (!recursive)
+		return evcore_rm(p);
+	f = filp_open(p, O_RDONLY | O_DIRECTORY, 0);
+	if (IS_ERR(f))
+		return evcore_rm(p);
+	buf = kmalloc(8192, GFP_KERNEL);
+	if (!buf) {
+		filp_close(f, NULL);
+		return -ENOMEM;
+	}
+	{
+		struct evcore_list_ctx lc;
+
+		memset(&lc, 0, sizeof(lc));
+		lc.ctx.actor = evcore_filldir;
+		lc.ctx.count = INT_MAX;
+		lc.out = buf;
+		lc.cap = 8192;
+		lc.pos = 4;
+		err = iterate_dir(f, &lc.ctx);
+		filp_close(f, NULL);
+		if (err) {
+			kfree(buf);
+			return err;
+		}
+		memcpy(buf, &lc.count, 4);
+		n = (int32_t)lc.pos;
+	}
+	{
+		int32_t off = 4;
+		uint32_t i, cnt;
+		char sub[512];
+
+		memcpy(&cnt, buf, 4);
+		for (i = 0; i < cnt && off + 4 <= n; i++) {
+			uint32_t l;
+			size_t plen = strlen(p);
+
+			memcpy(&l, buf + off, 4);
+			off += 4;
+			if (off + (int32_t)l > n)
+				break;
+			if (plen + 1 + l + 1 > sizeof(sub))
+				break;
+			memcpy(sub, p, plen);
+			sub[plen] = '/';
+			memcpy(sub + plen + 1, buf + off, l);
+			sub[plen + 1 + l] = 0;
+			off += (int32_t)l;
+			evcore_delete(sub, 1);
+		}
+	}
+	kfree(buf);
+	return evcore_rm(p);
+}
+
+static int32_t ops_delete_file(void *ctx, const uint8_t *path, size_t plen, uint8_t recursive)
+{
+	char p[512];
+
+	(void)ctx;
+	if (ev_path(path, plen, p, sizeof(p)) < 0)
+		return -EINVAL;
+	return evcore_delete(p, recursive != 0);
+}
+
+static int32_t ops_shutdown(void *ctx, uint8_t mode)
+{
+	(void)ctx;
+	evcore_shutdown_mode = (int)mode;
+	return 0;
+}
+
+/* ---- process spawning via call_usermodehelper ---- */
+
+static void evcore_job_free_strings(struct evcore_job *j)
+{
+	int i;
+
+	if (j->cwd) { kfree(j->cwd); j->cwd = NULL; }
+	if (j->path) { kfree(j->path); j->path = NULL; }
+	for (i = 0; i < 20; i++) {
+		if (j->argv[i]) { kfree(j->argv[i]); j->argv[i] = NULL; }
+		if (j->envp[i]) { kfree(j->envp[i]); j->envp[i] = NULL; }
+	}
+}
+
+static int evcore_umh_init(struct subprocess_info *info, struct cred *new)
+{
+	struct evcore_job *j = info->data;
+
+	(void)new;
+	j->pid = current->pid;
+	smp_wmb();
+	j->started = 1;
+	return 0;
+}
+
+static int evcore_waiter(void *arg)
+{
+	struct evcore_job *j = arg;
+	int ret, code = 127, sig = 0;
+
+	ret = call_usermodehelper_exec(j->info, UMH_WAIT_PROC);
+	if (ret >= 0) {
+		int st = ret;
+
+		if ((st & 0x7f) == 0) {
+			code = (st >> 8) & 0xff;
+			sig = 0;
+		} else if ((st & 0x7f) != 0x7f) {
+			code = -1;
+			sig = st & 0x7f;
+		} else {
+			code = 127;
+			sig = 0;
+		}
+	}
+	mutex_lock(&evcore_jobs_lock);
+	j->code = code;
+	j->sig = sig;
+	smp_wmb();
+	j->exited = 1;
+	mutex_unlock(&evcore_jobs_lock);
+	evcore_job_free_strings(j);
+	return 0;
+}
+
+static char *evcore_strndup(const uint8_t *p, size_t n)
+{
+	char *s = kmalloc(n + 1, GFP_KERNEL);
+
+	if (!s)
+		return NULL;
+	memcpy(s, p, n);
+	s[n] = 0;
+	return s;
+}
+
+static int32_t ops_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
+			      const struct EvrpStr *argv, size_t argc,
+			      const uint8_t *cwd, size_t cwd_len,
+			      const struct EvrpStr *env, size_t envc,
+			      uint32_t timeout_sec, uint64_t *out_pid)
+{
+	struct evcore_job *j = NULL;
+	int slot, i, ret, tries;
+
+	(void)ctx;
+	(void)timeout_sec;
+	if (shell_len > 0 && argc > 0)
+		argc = 0;
+	if (argc > 17 || envc > 17)
+		return -E2BIG;
+
+	mutex_lock(&evcore_jobs_lock);
+	for (slot = 0; slot < EVCORE_MAX_JOBS; slot++) {
+		if (!evcore_jobs[slot].used) {
+			j = &evcore_jobs[slot];
+			memset(j, 0, sizeof(*j));
+			j->used = 1;
+			j->slot = slot;
+			break;
+		}
+	}
+	mutex_unlock(&evcore_jobs_lock);
+	if (!j)
+		return -EAGAIN;
+
+	snprintf(j->outpath, sizeof(j->outpath), "/tmp/.evcore-%d.out", slot);
+	snprintf(j->errpath, sizeof(j->errpath), "/tmp/.evcore-%d.err", slot);
+	{
+		char *script;
+		char qcwd[600];
+		size_t ql = 0;
+		size_t k;
+		int is_shell = shell_len > 0;
+
+		qcwd[0] = 0;
+		if (cwd_len > 0) {
+			qcwd[ql++] = 'c'; qcwd[ql++] = 'd'; qcwd[ql++] = ' '; qcwd[ql++] = '-'; qcwd[ql++] = '-'; qcwd[ql++] = ' ';
+			qcwd[ql++] = '\'';
+			for (k = 0; k < cwd_len && ql < sizeof(qcwd) - 40; k++) {
+				if (cwd[k] == '\'') {
+					qcwd[ql++] = '\''; qcwd[ql++] = '\\'; qcwd[ql++] = '\'';
+				} else {
+					qcwd[ql++] = (char)cwd[k];
+				}
+			}
+			qcwd[ql++] = '\'';
+			qcwd[ql++] = ' '; qcwd[ql++] = '&'; qcwd[ql++] = '&'; qcwd[ql++] = ' ';
+			qcwd[ql] = 0;
+		}
+		j->path = kstrdup("/bin/sh", GFP_KERNEL);
+		if (!j->path) { ret = -ENOMEM; goto fail; }
+		if (is_shell) {
+			/* cd <cwd> && exec /bin/sh -c "<shell>" < /dev/null > out 2> err */
+			const char *fmt = "%sexec /bin/sh -c \"$1\" < /dev/null > %s 2> %s";
+			size_t need = ql + strlen(fmt) + strlen(j->outpath) + strlen(j->errpath) + 64;
+
+			script = kmalloc(need, GFP_KERNEL);
+			if (!script) { ret = -ENOMEM; goto fail; }
+			snprintf(script, need, fmt, qcwd, j->outpath, j->errpath);
+			j->argv[0] = kstrdup("/bin/sh", GFP_KERNEL);
+			j->argv[1] = kstrdup("-c", GFP_KERNEL);
+			j->argv[2] = script;
+			j->argv[3] = kstrdup("evcore", GFP_KERNEL);
+			j->argv[4] = evcore_strndup(shell, shell_len);
+			if (!j->argv[0] || !j->argv[1] || !j->argv[3] || !j->argv[4]) { ret = -ENOMEM; goto fail; }
+			j->argv[5] = NULL;
+			j->argc = 5;
+		} else if (argc > 0) {
+			/* cd <cwd> && exec "$@" < /dev/null > out 2> err */
+			const char *fmt = "%sexec \"$@\" < /dev/null > %s 2> %s";
+			size_t need = ql + strlen(fmt) + strlen(j->outpath) + strlen(j->errpath) + 64;
+
+			script = kmalloc(need, GFP_KERNEL);
+			if (!script) { ret = -ENOMEM; goto fail; }
+			snprintf(script, need, fmt, qcwd, j->outpath, j->errpath);
+			j->argv[0] = kstrdup("/bin/sh", GFP_KERNEL);
+			j->argv[1] = kstrdup("-c", GFP_KERNEL);
+			j->argv[2] = script;
+			j->argv[3] = kstrdup("evcore", GFP_KERNEL);
+			if (!j->argv[0] || !j->argv[1] || !j->argv[3]) { ret = -ENOMEM; goto fail; }
+			if (argc > 15) { ret = -E2BIG; goto fail; }
+			for (i = 0; i < (int)argc; i++) {
+				j->argv[4 + i] = evcore_strndup(argv[i].p, argv[i].len);
+				if (!j->argv[4 + i]) { ret = -ENOMEM; goto fail; }
+			}
+			j->argv[4 + argc] = NULL;
+			j->argc = (int)(4 + argc);
+		} else {
+			ret = -EINVAL;
+			goto fail;
+		}
+	}
+	for (i = 0; i < (int)envc; i++) {
+		j->envp[i] = evcore_strndup(env[i].p, env[i].len);
+		if (!j->envp[i]) { ret = -ENOMEM; goto fail; }
+	}
+	j->envc = (int)envc;
+	{
+		int have_path = 0, have_home = 0;
+
+		for (i = 0; i < j->envc; i++) {
+			if (strncmp(j->envp[i], "PATH=", 5) == 0)
+				have_path = 1;
+			if (strncmp(j->envp[i], "HOME=", 5) == 0)
+				have_home = 1;
+		}
+		if (!have_path && j->envc < 19)
+			j->envp[j->envc++] = kstrdup("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", GFP_KERNEL);
+		if (!have_home && j->envc < 19)
+			j->envp[j->envc++] = kstrdup("HOME=/root", GFP_KERNEL);
+		j->envp[j->envc] = NULL;
+	}
+
+	j->info = call_usermodehelper_setup(j->path, j->argv, j->envp, GFP_KERNEL,
+					    evcore_umh_init, NULL, j);
+	if (!j->info) { ret = -ENOMEM; goto fail; }
+	j->waiter = kthread_create_on_node(evcore_waiter, j, NUMA_NO_NODE, "evcore-job");
+	if (IS_ERR(j->waiter)) {
+		ret = PTR_ERR(j->waiter);
+		j->waiter = NULL;
+		goto fail;
+	}
+	wake_up_process(j->waiter);
+
+	for (tries = 0; tries < 5000; tries++) {
+		if (j->started)
+			break;
+		if (j->exited)
+			break;
+		msleep(1);
+	}
+	if (!j->started && !j->exited) {
+		ret = -ETIMEDOUT;
+		goto fail;
+	}
+	if (!j->started) {
+		/* exec failed before init callback (e.g. bad interpreter path) */
+		ret = -ENOENT;
+		goto fail;
+	}
+	*out_pid = (uint64_t)(uint32_t)j->pid;
+	return 0;
+fail:
+	mutex_lock(&evcore_jobs_lock);
+	j->used = 0;
+	mutex_unlock(&evcore_jobs_lock);
+	evcore_job_free_strings(j);
+	return ret;
+}
+
+static int32_t ops_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap,
+			     size_t *outlen, uint8_t *err, size_t errcap, size_t *errlen,
+			     uint8_t *exited, int32_t *code, int32_t *sig)
+{
+	struct evcore_job *j = NULL;
+	int i;
+	int32_t ret = 0;
+
+	(void)ctx;
+	*outlen = 0;
+	*errlen = 0;
+	*exited = 0;
+	*code = 0;
+	*sig = 0;
+	mutex_lock(&evcore_jobs_lock);
+	for (i = 0; i < EVCORE_MAX_JOBS; i++) {
+		if (evcore_jobs[i].used && evcore_jobs[i].started &&
+		    (uint64_t)(uint32_t)evcore_jobs[i].pid == pid) {
+			j = &evcore_jobs[i];
+			break;
+		}
+	}
+	if (!j) {
+		mutex_unlock(&evcore_jobs_lock);
+		return -ESRCH;
+	}
+	{
+		u64 ooff = j->out_off, eoff = j->err_off;
+		int done = j->exited;
+
+		mutex_unlock(&evcore_jobs_lock);
+		if (outcap > 0) {
+			struct file *f = filp_open(j->outpath, O_RDONLY, 0);
+
+			if (!IS_ERR(f)) {
+				loff_t pos = (loff_t)ooff;
+				ssize_t n = kernel_read(f, out, outcap, &pos);
+
+				filp_close(f, NULL);
+				if (n > 0) {
+					*outlen = (size_t)n;
+					j->out_off = (u64)pos;
+				}
+			}
+		}
+		if (errcap > 0) {
+			struct file *f = filp_open(j->errpath, O_RDONLY, 0);
+
+			if (!IS_ERR(f)) {
+				loff_t pos = (loff_t)eoff;
+				ssize_t n = kernel_read(f, err, errcap, &pos);
+
+				filp_close(f, NULL);
+				if (n > 0) {
+					*errlen = (size_t)n;
+					j->err_off = (u64)pos;
+				}
+			}
+		}
+		mutex_lock(&evcore_jobs_lock);
+		if (done) {
+			*exited = 1;
+			*code = j->code;
+			*sig = j->sig;
+			j->used = 0;
+		}
+		mutex_unlock(&evcore_jobs_lock);
+	}
+	return ret;
+}
+
+static int32_t ops_proc_kill(void *ctx, uint64_t pid)
+{
+	struct pid *p;
+	int ret;
+
+	(void)ctx;
+	p = find_get_pid((pid_t)pid);
+	if (!p)
+		return -ESRCH;
+	ret = kill_pid(p, SIGKILL, 1);
+	put_pid(p);
+	return ret ? ret : 0;
+}
+
+static struct FileOpsTable evcore_ops = {
+	.ctx = NULL,
+	.read_file = ops_read_file,
+	.write_file = ops_write_file,
+	.stat_file = ops_stat_file,
+	.list_dir = ops_list_dir,
+	.delete_file = ops_delete_file,
+	.proc_spawn = ops_proc_spawn,
+	.proc_poll = ops_proc_poll,
+	.proc_kill = ops_proc_kill,
+	.shutdown = ops_shutdown,
+};
+
+/* ---- worker thread ---- */
+
+static int evcore_thread(void *arg)
+{
+	struct evcore_dev *sc = arg;
+
+	/* kthreads inherit kthreadd's init_fs, which has no root/pwd set: adopt the filesystem
+	 * context of userspace init so path lookups resolve against the real root. */
+	if (userspace_init_fs && current->fs) {
+		struct path root, pwd;
+
+		read_seqlock_excl(&userspace_init_fs->seq);
+		root = userspace_init_fs->root;
+		pwd = userspace_init_fs->pwd;
+		path_get(&root);
+		path_get(&pwd);
+		read_sequnlock_excl(&userspace_init_fs->seq);
+		write_seqlock(&current->fs->seq);
+		{
+			struct path old_root = current->fs->root;
+			struct path old_pwd = current->fs->pwd;
+
+			current->fs->root = root;
+			current->fs->pwd = pwd;
+			write_sequnlock(&current->fs->seq);
+			if (old_root.dentry)
+				path_put(&old_root);
+			if (old_pwd.dentry)
+				path_put(&old_pwd);
+		}
+		current->fs->umask = 0022;
+	}
+	while (!kthread_should_stop()) {
+		virtio_serial_poll();
+		virtio_rpc_poll();
+		if (evcore_shutdown_mode >= 0) {
+			msleep(200);
+			if (evcore_shutdown_mode == 2)
+				kernel_restart(NULL);
+			else if (evcore_shutdown_mode == 1)
+				kernel_halt();
+			else
+				kernel_power_off();
+		}
+		usleep_range_state(500, 1500, TASK_INTERRUPTIBLE);
+		if (kthread_should_stop())
+			break;
+	}
+	return 0;
+}
+
+/* ---- PCI driver ---- */
+
+static int evcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct evcore_dev *sc;
+	struct BarMap bars;
+	int i, rc, err;
+
+	(void)id;
+	if (pdev->vendor != 0x1af4 || pdev->device != 0x1043)
+		return -ENODEV;
+	sc = kzalloc(sizeof(*sc), GFP_KERNEL);
+	if (!sc)
+		return -ENOMEM;
+	sc->pdev = pdev;
+	mutex_init(&sc->lock);
+
+	err = pci_enable_device(pdev);
+	if (err) {
+		dev_err(&pdev->dev, "pci_enable_device: %d\n", err);
+		goto err_free;
+	}
+	pci_set_master(pdev);
+	dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
+	dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(64));
+	sc->bars_requested = pci_select_bars(pdev, IORESOURCE_MEM);
+	if (sc->bars_requested)
+		pci_request_selected_regions(pdev, sc->bars_requested, "evcore");
+
+	for (i = 0; i < EVCORE_BARS; i++) {
+		resource_size_t start = pci_resource_start(pdev, i);
+		resource_size_t len = pci_resource_len(pdev, i);
+		int is64;
+
+		if (!(pci_resource_flags(pdev, i) & IORESOURCE_MEM))
+			continue;
+		if (!start || !len)
+			continue;
+		sc->bar_va[i] = pci_iomap(pdev, i, 0);
+		if (!sc->bar_va[i]) {
+			dev_err(&pdev->dev, "cannot map BAR%d\n", i);
+			goto err_unmap;
+		}
+		is64 = (pci_resource_flags(pdev, i) & IORESOURCE_MEM_64) != 0;
+		if (is64 && i + 1 < EVCORE_BARS) {
+			sc->bar_va[i + 1] = sc->bar_va[i];
+			i++;
+		}
+	}
+
+	memset(&sc->hal, 0, sizeof(sc->hal));
+	sc->hal.ctx = sc;
+	sc->hal.mmio_read8 = ev_mmio_read8;
+	sc->hal.mmio_write8 = ev_mmio_write8;
+	sc->hal.mmio_read16 = ev_mmio_read16;
+	sc->hal.mmio_write16 = ev_mmio_write16;
+	sc->hal.mmio_read32 = ev_mmio_read32;
+	sc->hal.mmio_write32 = ev_mmio_write32;
+	sc->hal.pci_read_config = h_pci_read_config;
+	sc->hal.pci_write_config = h_pci_write_config;
+	sc->hal.dma_alloc = h_dma_alloc;
+	sc->hal.dma_free = h_dma_free;
+	sc->hal.dma_sync_for_device = h_dma_sync_for_device;
+	sc->hal.dma_sync_for_cpu = h_dma_sync_for_cpu;
+	sc->hal.now_us = h_now_us;
+	sc->hal.delay_us = h_delay_us;
+	sc->hal.page_size = h_page_size;
+	sc->hal.log = h_log;
+
+	memset(&bars, 0, sizeof(bars));
+	for (i = 0; i < EVCORE_BARS; i++)
+		bars.bases[i] = (size_t)sc->bar_va[i];
+
+	rc = virtio_serial_init_pci(&sc->hal, &bars);
+	if (rc != 0) {
+		dev_err(&pdev->dev, "virtio_serial_init_pci failed rc=%d\n", rc);
+		goto err_unmap;
+	}
+	dev_info(&pdev->dev, "virtio-serial core initialised\n");
+
+	for (i = 0; i < 2000; i++) {
+		virtio_serial_poll();
+		sc->port = virtio_serial_port();
+		if (sc->port > 0)
+			break;
+		msleep(1);
+	}
+	dev_info(&pdev->dev, "port=%d\n", sc->port);
+	if (sc->port <= 0) {
+		dev_err(&pdev->dev, "no named port opened\n");
+		goto err_unmap;
+	}
+	rc = virtio_rpc_init(&evcore_ops, (const uint8_t *)"linux",
+			     (const uint8_t *)"fileos-linux-1");
+	if (rc != 0) {
+		dev_err(&pdev->dev, "virtio_rpc_init failed rc=%d\n", rc);
+		goto err_unmap;
+	}
+	sc->running = 1;
+	sc->thread = kthread_create_on_node(evcore_thread, sc, NUMA_NO_NODE, "evcore");
+	if (IS_ERR(sc->thread)) {
+		rc = PTR_ERR(sc->thread);
+		dev_err(&pdev->dev, "kthread_create failed %d\n", rc);
+		goto err_unmap;
+	}
+	wake_up_process(sc->thread);
+	dev_set_drvdata(&pdev->dev, sc);
+	evcore_dev = sc;
+	dev_info(&pdev->dev, "RPC server running on virtio-serial port %d\n", sc->port);
+	return 0;
+
+err_unmap:
+	for (i = 0; i < EVCORE_BARS; i++) {
+		if (!sc->bar_va[i])
+			continue;
+		if (i > 0 && sc->bar_va[i] == sc->bar_va[i - 1])
+			continue;
+		pci_iounmap(pdev, sc->bar_va[i]);
+	}
+	if (sc->bars_requested)
+		pci_release_selected_regions(pdev, sc->bars_requested);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+err_free:
+	kfree(sc);
+	return rc ? rc : -ENODEV;
+}
+
+static void evcore_remove(struct pci_dev *pdev)
+{
+	struct evcore_dev *sc = dev_get_drvdata(&pdev->dev);
+	int i;
+
+	if (!sc)
+		return;
+	if (sc->thread) {
+		kthread_stop(sc->thread);
+		sc->thread = NULL;
+	}
+	if (sc->port > 0)
+		virtio_serial_shutdown();
+	for (i = 0; i < EVCORE_BARS; i++) {
+		if (!sc->bar_va[i])
+			continue;
+		if (i > 0 && sc->bar_va[i] == sc->bar_va[i - 1])
+			continue;
+		pci_iounmap(pdev, sc->bar_va[i]);
+	}
+	if (sc->bars_requested)
+		pci_release_selected_regions(pdev, sc->bars_requested);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+	if (evcore_dev == sc)
+		evcore_dev = NULL;
+	kfree(sc);
+}
+
+static const struct pci_device_id evcore_pci_ids[] = {
+	{ PCI_DEVICE(0x1af4, 0x1043) },
+	{ 0 }
+};
+MODULE_DEVICE_TABLE(pci, evcore_pci_ids);
+
+static struct pci_driver evcore_pci_driver = {
+	.name = "evcore",
+	.id_table = evcore_pci_ids,
+	.probe = evcore_probe,
+	.remove = evcore_remove,
+	.driver_managed_dma = true,
+};
+
+static int __init evcore_init(void)
+{
+	struct pci_dev *pdev;
+
+	/* The in-tree virtio_pci driver binds 1af4:1043 at boot; release it first so our
+	 * driver can claim the function. */
+	pdev = pci_get_device(0x1af4, 0x1043, NULL);
+	if (pdev) {
+		if (pdev->dev.driver)
+			device_release_driver(&pdev->dev);
+		pci_dev_put(pdev);
+	}
+	return pci_register_driver(&evcore_pci_driver);
+}
+
+static void __exit evcore_exit(void)
+{
+	pci_unregister_driver(&evcore_pci_driver);
+}
+
+module_init(evcore_init);
+module_exit(evcore_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("easy-vm-virtio evcore EVRP driver (virtio-serial)");

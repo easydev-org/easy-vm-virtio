@@ -17,3 +17,13 @@ __pycache__/
 /shims/openbsd/virtio_core_kmod.o
 /shims/openbsd/evcore.o
 /shims/openbsd/bsd
+/shims/linux/virtio_core_kmod.o
+/shims/linux/evcore_main.o
+/shims/linux/evcore.mod
+/shims/linux/evcore.mod.c
+/shims/linux/evcore.mod.o
+/shims/linux/evcore.o
+/shims/linux/evcore.ko
+/shims/linux/.evcore*.cmd
+/shims/linux/Module.symvers
+/shims/linux/modules.order
