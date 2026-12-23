@@ -457,13 +457,39 @@ struct evsink {
 	int eof;
 };
 
+static int evsink_read(struct file *, struct uio *, struct ucred *, int);
 static int evsink_write(struct file *, struct uio *, struct ucred *, int);
+static int evsink_stat(struct file *, struct stat *, struct ucred *);
 static int evsink_close(struct file *);
 
 static struct fileops evsinkops = {
+	.fo_read = evsink_read,
 	.fo_write = evsink_write,
+	.fo_stat = evsink_stat,
 	.fo_close = evsink_close,
 };
+
+static int
+evsink_read(struct file *fp, struct uio *uio, struct ucred *cred, int flags)
+{
+	(void)fp;
+	(void)uio;
+	(void)cred;
+	(void)flags;
+	return (0);
+}
+
+static int
+evsink_stat(struct file *fp, struct stat *sb, struct ucred *cred)
+{
+	(void)fp;
+	(void)cred;
+	bzero(sb, sizeof(*sb));
+	sb->st_mode = S_IFIFO | 0600;
+	sb->st_nlink = 1;
+	sb->st_blksize = 512;
+	return (0);
+}
 
 static int
 evsink_write(struct file *fp, struct uio *uio, struct ucred *cred, int flags)
@@ -787,6 +813,16 @@ ops_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 		evproc_free_args(sa);
 		return (-error);
 	}
+	/*
+	 * Children forked from a kernel thread inherit the parent's p_sysent
+	 * (null_sysvec).  kern_execve uses p_sysent->sv_fixup to build the ELF
+	 * auxv stack layout; without the native ELF sysentvec, sv_fixup is
+	 * skipped and the execed program starts with a broken stack (crashes at
+	 * rip 0).  Adopt the sysentvec of the first user process (init).
+	 */
+	if (initproc != NULL && initproc->p_sysent != NULL)
+		p2->p_sysent = initproc->p_sysent;
+	p2->p_flags &= ~P_SYSTEM;
 	lp2 = ONLY_LWP_IN_PROC(p2);
 	cpu_set_fork_handler(lp2,
 	    (void (*)(void *, struct trapframe *))evproc_child, sa);
