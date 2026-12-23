@@ -293,7 +293,10 @@ pub unsafe extern "C" fn virtio_rpc_poll() -> i32 {
         }
         let mut off = 0usize;
         while off < n {
-            let w = serial_dev::virtio_serial_write(tx[off..].as_ptr(), n - off);
+            // The port TX buffer is 4096 bytes: split larger responses across writes (the
+            // port is a byte stream, so the host reassembles the EVRP frame).
+            let chunk = core::cmp::min(n - off, 4096);
+            let w = serial_dev::virtio_serial_write(tx[off..].as_ptr(), chunk);
             if w > 0 {
                 off += w as usize;
                 continue;
@@ -302,7 +305,7 @@ pub unsafe extern "C" fn virtio_rpc_poll() -> i32 {
             serial_dev::virtio_serial_poll();
             let mut spins = 0u32;
             while spins < 50_000 {
-                let w2 = serial_dev::virtio_serial_write(tx[off..].as_ptr(), n - off);
+                let w2 = serial_dev::virtio_serial_write(tx[off..].as_ptr(), chunk);
                 if w2 > 0 {
                     off += w2 as usize;
                     break;
