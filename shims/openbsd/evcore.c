@@ -724,20 +724,25 @@ evproc_child(void *arg)
 	/* Make children waitable (kthread processes have SAS_NOCLDWAIT). */
 	p->p_p->ps_sigacts->ps_sigflags &= ~SAS_NOCLDWAIT;
 	/*
+	 * evcore attaches during autoconf, before mountroot() sets rootvnode, and
+	 * the host may already RPC (PING succeeds as soon as the port is up).
+	 * Wait until the root filesystem is mounted before doing any lookups.
+	 */
+	while (rootvnode == NULL)
+		tsleep(&rootvnode, 0, "evroot", MAX(1, hz / 10));
+	/*
 	 * Children forked from the evcore kthread inherit proc0's file descriptor
 	 * table.  proc0 was set up before mountroot() and its fd_cdir/fd_rdir are
 	 * still NULL, so namei() would dereference a NULL vnode for relative and
 	 * absolute lookups.  Give the child a real cwd/root (rootvnode).
 	 */
-	if (rootvnode != NULL) {
-		if (p->p_fd->fd_cdir == NULL) {
-			p->p_fd->fd_cdir = rootvnode;
-			vref(p->p_fd->fd_cdir);
-		}
-		if (p->p_fd->fd_rdir == NULL) {
-			p->p_fd->fd_rdir = rootvnode;
-			vref(p->p_fd->fd_rdir);
-		}
+	if (p->p_fd->fd_cdir == NULL) {
+		p->p_fd->fd_cdir = rootvnode;
+		vref(p->p_fd->fd_cdir);
+	}
+	if (p->p_fd->fd_rdir == NULL) {
+		p->p_fd->fd_rdir = rootvnode;
+		vref(p->p_fd->fd_rdir);
 	}
 
 	if (sa->shell != NULL) {
