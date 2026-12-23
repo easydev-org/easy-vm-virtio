@@ -789,6 +789,15 @@ evproc_child(void *arg)
 	while (rootvnode == NULL)
 		tsleep(&rootvnode, 0, "evroot", MAX(1, hz / 10));
 	/*
+	 * The root filesystem is mounted read-only during early boot (before
+	 * fsck and the rc scripts remount it read-write).  Wait for it to be
+	 * writable before spawning: mkfs/mount/MAKEDEV need a writable root.
+	 */
+	while (rootvnode->v_mount != NULL &&
+	    (rootvnode->v_mount->mnt_flag & MNT_RDONLY) != 0) {
+		tsleep(&rootvnode, 0, "evroot", MAX(1, hz / 10));
+	}
+	/*
 	 * Children forked from the evcore kthread inherit proc0's file descriptor
 	 * table.  proc0 was set up before mountroot() and its fd_cdir/fd_rdir are
 	 * still NULL, so namei() would dereference a NULL vnode for relative and
