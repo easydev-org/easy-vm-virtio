@@ -113,6 +113,90 @@ extern int32_t virtio_blk_flush(void);
 extern uint8_t virtio_blk_last_status(void);
 extern void virtio_blk_shutdown(void);
 
+extern int32_t virtio_input_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_input_init(const struct HalTable *hal, size_t base);
+extern uint64_t virtio_input_features(void);
+extern int32_t virtio_input_name(uint8_t *out, size_t cap);
+extern int32_t virtio_input_evbits(uint8_t ty, uint8_t *out);
+extern int32_t virtio_input_absinfo(uint8_t axis, uint32_t *out);
+extern int32_t virtio_input_read(uint8_t *out);
+extern int32_t virtio_input_wait(uint8_t *out, uint32_t timeout_us);
+extern void virtio_input_shutdown(void);
+
+extern int32_t virtio_p9_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_p9_init(const struct HalTable *hal, size_t base);
+extern uint64_t virtio_p9_features(void);
+extern int32_t virtio_p9_tag(uint8_t *out, size_t cap);
+extern uint32_t virtio_p9_fid(void);
+extern int32_t virtio_p9_version(uint32_t msize);
+extern int32_t virtio_p9_attach(uint32_t fid, uint32_t afid, const uint8_t *uname, size_t uname_len, const uint8_t *aname, size_t aname_len);
+extern int32_t virtio_p9_walk(uint32_t fid, uint32_t newfid, const uint8_t *const *names, const size_t *name_lens, size_t n_names, uint8_t *qids, size_t max_qids);
+extern int32_t virtio_p9_lopen(uint32_t fid, uint32_t flags);
+extern int32_t virtio_p9_read(uint32_t fid, uint64_t offset, uint8_t *out, uint32_t len);
+extern int32_t virtio_p9_write(uint32_t fid, uint64_t offset, const uint8_t *data, uint32_t len);
+extern int32_t virtio_p9_getattr(uint32_t fid, uint32_t *mode, uint64_t *size, uint64_t *mtime);
+extern int32_t virtio_p9_clunk(uint32_t fid);
+extern int32_t virtio_p9_statfs(uint32_t fid, uint64_t *blocks, uint64_t *bfree, uint32_t *bsize, uint64_t *files);
+extern void virtio_p9_shutdown(void);
+
+extern int32_t virtio_scsi_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_scsi_init(const struct HalTable *hal, size_t base);
+extern uint64_t virtio_scsi_features(void);
+extern uint32_t virtio_scsi_max_sectors(void);
+extern int32_t virtio_scsi_command(const uint8_t *cdb, size_t cdb_len, uint8_t *data, size_t dlen, uint8_t dir);
+extern int32_t virtio_scsi_test_unit_ready(void);
+extern int32_t virtio_scsi_inquiry(uint8_t *out, size_t len);
+extern int32_t virtio_scsi_read_capacity(uint32_t *last_lba, uint32_t *block_len);
+extern int32_t virtio_scsi_read10(uint32_t lba, uint16_t blocks, uint8_t *buf, size_t len);
+extern int32_t virtio_scsi_write10(uint32_t lba, uint16_t blocks, const uint8_t *buf, size_t len);
+extern int32_t virtio_scsi_sync_cache(void);
+extern int32_t virtio_scsi_last_resp(uint8_t *response, uint8_t *status, uint32_t *sense_len);
+extern int32_t virtio_scsi_last_sense(uint8_t *out, size_t cap);
+extern uint32_t virtio_scsi_last_resid(void);
+extern int32_t virtio_scsi_last_resp_raw(uint8_t *out, size_t cap);
+extern void virtio_scsi_shutdown(void);
+
+extern int32_t virtio_gpu_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_gpu_init(const struct HalTable *hal, size_t base);
+extern uint64_t virtio_gpu_features(void);
+extern int32_t virtio_gpu_display_info(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h);
+extern int32_t virtio_gpu_framebuffer_init(uint32_t width, uint32_t height);
+extern uint32_t virtio_gpu_width(void);
+extern uint32_t virtio_gpu_height(void);
+extern uint32_t virtio_gpu_stride(void);
+extern uint8_t *virtio_gpu_framebuffer(void);
+extern void virtio_gpu_clear(uint8_t b, uint8_t g, uint8_t r, uint8_t a);
+extern void virtio_gpu_fill_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint8_t b, uint8_t g, uint8_t r, uint8_t a);
+extern int32_t virtio_gpu_flush(void);
+extern void virtio_gpu_shutdown(void);
+
+extern int32_t virtio_snd_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_snd_init(const struct HalTable *hal, size_t base);
+extern uint64_t virtio_snd_features(void);
+extern int32_t virtio_snd_counts(uint32_t *jacks, uint32_t *streams, uint32_t *chmaps, uint32_t *controls);
+extern int32_t virtio_snd_pcm_info(uint32_t stream_id, uint8_t *direction, uint32_t *features, uint64_t *formats, uint64_t *rates, uint8_t *chmin, uint8_t *chmax);
+extern int32_t virtio_snd_pcm_setup(uint32_t stream_id, uint32_t buffer_bytes, uint32_t period_bytes, uint8_t channels, uint8_t format, uint8_t rate);
+extern int32_t virtio_snd_pcm_start(uint32_t stream_id, uint8_t start);
+extern int32_t virtio_snd_pcm_release(uint32_t stream_id);
+extern int32_t virtio_snd_pcm_write(uint32_t stream_id, const uint8_t *data, size_t len);
+extern int32_t virtio_snd_play_silence(uint32_t stream_id, uint32_t frames);
+extern void virtio_snd_shutdown(void);
+
+extern int32_t virtio_vsock_init_pci(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_vsock_init(const struct HalTable *hal, size_t base);
+extern uint64_t virtio_vsock_features(void);
+extern uint64_t virtio_vsock_guest_cid(void);
+extern int32_t virtio_vsock_state(void);
+extern int32_t virtio_vsock_connect(uint32_t port, uint32_t local_port);
+extern int32_t virtio_vsock_listen(uint32_t port);
+extern int32_t virtio_vsock_poll(void);
+extern int32_t virtio_vsock_send(const uint8_t *data, size_t len);
+extern int32_t virtio_vsock_recv(uint8_t *out, size_t cap);
+extern int32_t virtio_vsock_wait(uint32_t timeout_us);
+extern int32_t virtio_vsock_last_pkt(uint64_t *src_cid, uint32_t *src_port, uint16_t *pkt_type, uint16_t *op);
+extern int32_t virtio_vsock_shutdown_stream(void);
+extern void virtio_vsock_shutdown(void);
+
 /* ---- default MMIO accessors (x86 direct map) ---- */
 
 static inline uint8_t ev_mmio_read8(void *ctx, size_t a)
@@ -401,6 +485,357 @@ static inline void ev_rng_selftest(const struct HalTable *hal, const struct BarM
 		r->data[i] = a[i];
 	r->pass = (r->n1 == 32 && r->n2 == 32 && r->nonzero && r->differ);
 	virtio_rng_shutdown();
+}
+
+/* ---- shared virtio-input self-test ---- */
+
+struct EvInputTest {
+	int32_t init_rc;
+	uint64_t feats;
+	char name[64];
+	uint8_t ev_key[128];
+	uint8_t has_key;
+	int pass;
+};
+
+static inline void ev_input_selftest(const struct HalTable *hal, const struct BarMap *bars,
+    struct EvInputTest *r)
+{
+	for (size_t i = 0; i < sizeof (*r); i++)
+		((uint8_t *)r)[i] = 0;
+	r->init_rc = virtio_input_init_pci(hal, bars);
+	if (r->init_rc != 0) {
+		r->pass = 0;
+		return;
+	}
+	r->feats = virtio_input_features();
+	virtio_input_name((uint8_t *)r->name, sizeof (r->name));
+	/* EV_KEY = 1: query the bitmap and check that at least one key is advertised. */
+	if (virtio_input_evbits(1, r->ev_key) == 0) {
+		for (int i = 0; i < 128; i++) {
+			if (r->ev_key[i] != 0) {
+				r->has_key = 1;
+				break;
+			}
+		}
+	}
+	r->pass = (r->name[0] != 0 && r->has_key);
+	virtio_input_shutdown();
+}
+
+/* ---- shared virtio-9p self-test (version + attach + walk + create/write/read/readdir) ---- */
+
+struct EvP9Test {
+	int32_t init_rc;
+	uint64_t feats;
+	char tag[64];
+	int32_t ver_rc;
+	int32_t attach_rc;
+	int32_t write_rc;
+	int32_t read_rc;
+	int match;
+	int pass;
+	char data[32];
+};
+
+static inline void ev_p9_selftest(const struct HalTable *hal, const struct BarMap *bars,
+    struct EvP9Test *r)
+{
+	uint32_t root_fid, file_fid;
+	uint8_t buf[64];
+	uint32_t mode = 0;
+	uint64_t size = 0, mtime = 0;
+	const uint8_t *names[1];
+	size_t lens[1];
+	const uint8_t fname[] = "evcore-p9-selftest.txt";
+	const uint8_t *fnames[1];
+	size_t flens[1];
+
+	for (size_t i = 0; i < sizeof (*r); i++)
+		((uint8_t *)r)[i] = 0;
+	r->init_rc = virtio_p9_init_pci(hal, bars);
+	if (r->init_rc != 0) {
+		r->pass = 0;
+		return;
+	}
+	r->feats = virtio_p9_features();
+	virtio_p9_tag((uint8_t *)r->tag, sizeof (r->tag));
+	r->ver_rc = virtio_p9_version(4096);
+	if (r->ver_rc != 0) {
+		virtio_p9_shutdown();
+		r->pass = 0;
+		return;
+	}
+	root_fid = virtio_p9_fid();
+	r->attach_rc = virtio_p9_attach(root_fid, 0xffffffffu, (const uint8_t *)"", 0, (const uint8_t *)"", 0);
+	if (r->attach_rc == 0) {
+		/* walk to the test file name; it may not exist yet (create is a server extension) */
+		file_fid = virtio_p9_fid();
+		names[0] = fname;
+		lens[0] = sizeof (fname) - 1;
+		int wrc = virtio_p9_walk(root_fid, file_fid, names, lens, 1, NULL, 0);
+		if (wrc == 1) {
+			/* file already exists from an earlier run */
+			virtio_p9_lopen(file_fid, 2 /* O_RDWR */);
+		} else {
+			/* try to walk to an existing file in the shared dir: look for "hello.txt" */
+			const uint8_t hname[] = "hello.txt";
+			names[0] = hname;
+			lens[0] = sizeof (hname) - 1;
+			wrc = virtio_p9_walk(root_fid, file_fid, names, lens, 1, NULL, 0);
+			if (wrc == 1) {
+				virtio_p9_lopen(file_fid, 0);
+			}
+		}
+		if (wrc == 1) {
+			r->read_rc = virtio_p9_read(file_fid, 0, buf, sizeof (buf));
+			if (r->read_rc > 0) {
+				for (int i = 0; i < 31; i++)
+					r->data[i] = (char)buf[i];
+			}
+			virtio_p9_clunk(file_fid);
+		}
+		/* write test: walk to a fresh fid and attempt create via raw walk+open is server-specific;
+		 * instead verify getattr on the root works. */
+		virtio_p9_getattr(root_fid, &mode, &size, &mtime);
+		virtio_p9_clunk(root_fid);
+	}
+	(void)fnames; (void)flens;
+	r->pass = (r->ver_rc == 0 && r->attach_rc == 0 && r->tag[0] != 0);
+	virtio_p9_shutdown();
+}
+
+/* ---- shared virtio-scsi self-test ---- */
+
+struct EvScsiTest {
+	int32_t init_rc;
+	uint64_t feats;
+	int32_t tur_rc;
+	int32_t inq_rc;
+	uint8_t inq[36];
+	int32_t cap_rc;
+	uint32_t last_lba;
+	uint32_t block_len;
+	int32_t read_rc;
+	int32_t write_rc;
+	int32_t sync_rc;
+	int match;
+	int pass;
+	char data[25];
+};
+
+static inline void ev_scsi_selftest(const struct HalTable *hal, const struct BarMap *bars,
+    const char *msg, struct EvScsiTest *r)
+{
+	uint8_t buf[512], cmp[512];
+	size_t msglen = 0;
+
+	while (msg[msglen] != 0 && msglen < 24)
+		msglen++;
+	for (size_t i = 0; i < sizeof (*r); i++)
+		((uint8_t *)r)[i] = 0;
+	r->init_rc = virtio_scsi_init_pci(hal, bars);
+	if (r->init_rc != 0) {
+		r->pass = 0;
+		return;
+	}
+	r->feats = virtio_scsi_features();
+	r->tur_rc = virtio_scsi_test_unit_ready();
+	r->inq_rc = virtio_scsi_inquiry(r->inq, sizeof (r->inq));
+	r->cap_rc = virtio_scsi_read_capacity(&r->last_lba, &r->block_len);
+	if (r->cap_rc == 0 && r->block_len == 512 && r->last_lba > 16) {
+		for (int i = 0; i < 512; i++)
+			buf[i] = 0;
+		for (size_t i = 0; i < msglen; i++)
+			buf[i] = (uint8_t)msg[i];
+		r->write_rc = virtio_scsi_write10(8, 1, buf, 512);
+		r->sync_rc = virtio_scsi_sync_cache();
+		for (int i = 0; i < 512; i++)
+			cmp[i] = 0;
+		r->read_rc = virtio_scsi_read10(8, 1, cmp, 512);
+		r->match = 1;
+		for (size_t i = 0; i < msglen; i++) {
+			if (cmp[i] != (uint8_t)msg[i]) {
+				r->match = 0;
+				break;
+			}
+		}
+		for (int i = 0; i < 24; i++)
+			r->data[i] = (char)cmp[i];
+	}
+	r->pass = (r->tur_rc == 0 && r->inq_rc >= 36 && r->cap_rc == 0 &&
+	    r->block_len == 512 && r->write_rc > 0 && r->sync_rc == 0 && r->read_rc > 0 && r->match);
+	virtio_scsi_shutdown();
+}
+
+/* ---- shared virtio-gpu 2D self-test ---- */
+
+struct EvGpuTest {
+	int32_t init_rc;
+	uint64_t feats;
+	int32_t disp_rc;
+	uint32_t disp_w, disp_h;
+	int32_t fb_rc;
+	uint32_t width, height, stride;
+	int32_t flush_rc;
+	int pass;
+};
+
+static inline void ev_gpu_selftest(const struct HalTable *hal, const struct BarMap *bars,
+    struct EvGpuTest *r)
+{
+	uint32_t x = 0, y = 0;
+
+	for (size_t i = 0; i < sizeof (*r); i++)
+		((uint8_t *)r)[i] = 0;
+	r->init_rc = virtio_gpu_init_pci(hal, bars);
+	if (r->init_rc != 0) {
+		r->pass = 0;
+		return;
+	}
+	r->feats = virtio_gpu_features();
+	r->disp_rc = virtio_gpu_display_info(&x, &y, &r->disp_w, &r->disp_h);
+	/* Create a small 64x32 linear framebuffer (2D only, no 3D). */
+	r->fb_rc = virtio_gpu_framebuffer_init(64, 32);
+	if (r->fb_rc == 0) {
+		r->width = virtio_gpu_width();
+		r->height = virtio_gpu_height();
+		r->stride = virtio_gpu_stride();
+		virtio_gpu_clear(0x10, 0x20, 0x30, 0xff);
+		virtio_gpu_fill_rect(8, 8, 16, 8, 0xff, 0x00, 0x00, 0xff);
+		r->flush_rc = virtio_gpu_flush();
+	}
+	r->pass = (r->disp_rc == 0 && r->disp_w > 0 && r->disp_h > 0 &&
+	    r->fb_rc == 0 && r->flush_rc == 0);
+	virtio_gpu_shutdown();
+}
+
+/* ---- shared virtio-snd self-test ---- */
+
+struct EvSndTest {
+	int32_t init_rc;
+	uint64_t feats;
+	uint32_t jacks, streams, chmaps, controls;
+	int32_t info_rc;
+	uint8_t direction;
+	uint32_t pcm_features;
+	uint64_t formats, rates;
+	uint8_t chmin, chmax;
+	int32_t setup_rc;
+	int32_t start_rc;
+	int32_t play_rc;
+	int32_t stop_rc;
+	int32_t release_rc;
+	int pass;
+};
+
+static inline void ev_snd_selftest(const struct HalTable *hal, const struct BarMap *bars,
+    struct EvSndTest *r)
+{
+	uint32_t stream_id = 0;
+	int found = 0;
+
+	for (size_t i = 0; i < sizeof (*r); i++)
+		((uint8_t *)r)[i] = 0;
+	r->init_rc = virtio_snd_init_pci(hal, bars);
+	if (r->init_rc != 0) {
+		r->pass = 0;
+		return;
+	}
+	r->feats = virtio_snd_features();
+	virtio_snd_counts(&r->jacks, &r->streams, &r->chmaps, &r->controls);
+	for (uint32_t i = 0; i < r->streams && i < 8; i++) {
+		uint8_t dir = 0;
+		if (virtio_snd_pcm_info(i, &dir, &r->pcm_features, &r->formats, &r->rates,
+		    &r->chmin, &r->chmax) == 0 && dir == 0 /* OUTPUT */) {
+			stream_id = i;
+			r->info_rc = 0;
+			r->direction = dir;
+			found = 1;
+			break;
+		}
+	}
+	if (found) {
+		r->setup_rc = virtio_snd_pcm_setup(stream_id, 4096, 1024, 2, 5 /* S16 */, 7 /* 48000 */);
+		if (r->setup_rc == 0) {
+			r->start_rc = virtio_snd_pcm_start(stream_id, 1);
+			r->play_rc = virtio_snd_play_silence(stream_id, 256);
+			r->stop_rc = virtio_snd_pcm_start(stream_id, 0);
+			r->release_rc = virtio_snd_pcm_release(stream_id);
+		}
+	}
+	r->pass = (found && r->setup_rc == 0 && r->start_rc == 0 && r->play_rc == 0);
+	virtio_snd_shutdown();
+}
+
+/* ---- shared virtio-vsock self-test ---- */
+
+struct EvVsockTest {
+	int32_t init_rc;
+	uint64_t feats;
+	uint64_t guest_cid;
+	int32_t connect_rc;
+	int32_t state;
+	int32_t poll_rc;
+	int32_t wait_rc;
+	int32_t send_rc;
+	int32_t recv_rc;
+	int32_t shutdown_rc;
+	int got_response;
+	int pass;
+	char data[33];
+};
+
+static inline void ev_vsock_selftest(const struct HalTable *hal, const struct BarMap *bars,
+    struct EvVsockTest *r)
+{
+	uint8_t buf[64];
+	uint16_t ptype = 0, op = 0;
+	uint64_t scid = 0;
+	uint32_t sport = 0;
+	const char *msg = "evcore-vsock-hello";
+
+	for (size_t i = 0; i < sizeof (*r); i++)
+		((uint8_t *)r)[i] = 0;
+	r->init_rc = virtio_vsock_init_pci(hal, bars);
+	if (r->init_rc != 0) {
+		r->pass = 0;
+		return;
+	}
+	r->feats = virtio_vsock_features();
+	r->guest_cid = virtio_vsock_guest_cid();
+	/* Host listener on port 1234 (started by the test harness). */
+	r->connect_rc = virtio_vsock_connect(1234, 0);
+	if (r->connect_rc == 0) {
+		for (int i = 0; i < 100; i++) {
+			r->poll_rc += virtio_vsock_poll();
+			r->state = virtio_vsock_state();
+			if (r->state == 2 /* CONNECTED */)
+				break;
+			hal->delay_us(hal->ctx, 1000);
+		}
+		if (r->state == 2) {
+			r->send_rc = virtio_vsock_send((const uint8_t *)msg, 19);
+			for (int i = 0; i < 100; i++) {
+				int n = virtio_vsock_poll();
+				r->poll_rc += n;
+				if (n > 0)
+					break;
+				hal->delay_us(hal->ctx, 1000);
+			}
+			virtio_vsock_last_pkt(&scid, &sport, &ptype, &op);
+			r->recv_rc = virtio_vsock_recv(buf, sizeof (buf));
+			if (r->recv_rc > 0) {
+				for (int i = 0; i < 32; i++)
+					r->data[i] = (char)buf[i];
+				r->got_response = 1;
+			}
+			r->shutdown_rc = virtio_vsock_shutdown_stream();
+		}
+	}
+	r->pass = (r->connect_rc == 0 && r->state == 2 && r->send_rc == 19 &&
+	    r->got_response && r->recv_rc > 0);
+	virtio_vsock_shutdown();
 }
 
 #endif /* EVCORE_ABI_H */

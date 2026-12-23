@@ -259,6 +259,42 @@ run_device(struct HalCtx *c, const pci_info *info)
 			(unsigned long long)r.feats, r.num_pages, r.inf_rc,
 			r.actual_after_inf, r.def_rc, r.actual_after_def,
 			r.pass ? "PASS" : "FAIL");
+	} else if (type == 18) {
+		struct EvInputTest r;
+		ev_input_selftest(&sHal, &bars, &r);
+		report("input name=\"%s\" has_key=%d feats=0x%llx -> INPUT_TEST %s\n",
+			r.name, r.has_key, (unsigned long long)r.feats,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 9) {
+		struct EvP9Test r;
+		ev_p9_selftest(&sHal, &bars, &r);
+		report("p9 tag=%s ver=%d attach=%d read=%d data=%.31s -> P9_TEST %s\n",
+			r.tag, r.ver_rc, r.attach_rc, r.read_rc, r.data,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 8) {
+		struct EvScsiTest r;
+		ev_scsi_selftest(&sHal, &bars, "SCSI-WRITE-TEST-HAIKU", &r);
+		report("scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s -> SCSI_TEST %s\n",
+			r.tur_rc, r.inq_rc, r.cap_rc, r.last_lba, r.block_len,
+			r.write_rc, r.read_rc, r.data, r.pass ? "PASS" : "FAIL");
+	} else if (type == 16) {
+		struct EvGpuTest r;
+		ev_gpu_selftest(&sHal, &bars, &r);
+		report("gpu disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
+			r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 25) {
+		struct EvSndTest r;
+		ev_snd_selftest(&sHal, &bars, &r);
+		report("snd streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
+			r.streams, r.direction, r.setup_rc, r.play_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 19) {
+		struct EvVsockTest r;
+		ev_vsock_selftest(&sHal, &bars, &r);
+		report("vsock cid=%llu state=%d send=%d recv=%d data=%.32s -> VSOCK_TEST %s\n",
+			(unsigned long long)r.guest_cid, r.state, r.send_rc, r.recv_rc,
+			r.data, r.pass ? "PASS" : "FAIL");
 	}
 }
 
@@ -311,12 +347,16 @@ run_all(void)
 
 /* ---- legacy driver hooks ---- */
 
+static void run_all(void);
+
 static status_t
 evcore_open(const char *name, uint32 flags, void **cookie)
 {
 	(void)name;
 	(void)flags;
 	*cookie = NULL;
+	/* Re-scan on open so hot-plugged virtio devices are included in the report. */
+	run_all();
 	return B_OK;
 }
 

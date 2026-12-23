@@ -35,15 +35,21 @@ guest 文件系统，无需任何用户态 agent。Haiku、Darwin 与 Redox 的 
 
 ## 设备驱动
 
-core 目前实现五个 virtio 设备驱动，均通过 C ABI 暴露给各 OS shim：
+core 实现 11 个 virtio 1.0+ 设备驱动，均通过 C ABI 暴露给各 OS shim：
 
 | 设备 | 文件 | C ABI | 说明 |
 |---|---|---|---|
-| virtio-serial/console (id 3) | `serial.rs` / `serial_dev.rs` / `serial_rpc.rs` | `virtio_serial_init[_pci]` / `poll` / `read` / `write` / `port` / `shutdown`，`virtio_rpc_init` / `virtio_rpc_poll` | 多 port、EVRP 文件 RPC；已接入全部 6 OS shim |
+| virtio-serial/console (id 3) | `serial.rs` / `serial_dev.rs` / `serial_rpc.rs` | `virtio_serial_init[_pci]` / `poll` / `read` / `write` / `port` / `shutdown`，`virtio_rpc_init` / `virtio_rpc_poll` | 多 port、EVRP 文件 RPC；已接入全部 10 个 shim |
 | virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown` | 3 描述符链 `[req][data][status]`，同步轮询完成；已接入全部 6 OS shim 并 QEMU 验证 |
 | virtio-rng (id 4) | `rng.rs` / `rng_dev.rs` | `virtio_rng_init[_pci]` / `read` / `features` / `shutdown` | 单队列（8 项）、单 device-writable 描述符（最多 64 字节/次），同步轮询完成；已接入全部 6 OS shim 并 QEMU 验证 |
 | virtio-balloon (id 5) | `balloon.rs` / `balloon_dev.rs` | `virtio_balloon_init[_pci]` / `features` / `num_pages` / `actual` / `config_actual` / `inflate` / `deflate` / `shutdown` | inflateq(0) + deflateq(1) 各 8 项，PFN 数组 device-readable 提交，同步轮询完成并维护配置空间 `actual`（偏移 4）；已接入全部 6 OS shim 并 QEMU 验证 |
-| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；已接入全部 6 OS shim 并 QEMU 验证 |
+| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；已接入全部 10 个 shim 并 QEMU 验证 |
+| virtio-input (id 18) | `input.rs` / `input_dev.rs` | `virtio_input_init[_pci]` / `features` / `name` / `devids` / `evbits` / `absinfo` / `read` / `wait` / `shutdown` | eventq(0) 8×64B 缓冲；配置空间 select/size/data 读取 name/ids/EV_BITS/ABS_INFO；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
+| virtio-9p (id 9) | `p9.rs` / `p9_dev.rs` | `virtio_p9_init[_pci]` / `features` / `tag` / `fid` / `version` / `attach` / `walk` / `lopen` / `read` / `write` / `getattr` / `clunk` / `readdir` / `statfs` / `shutdown` | 9P2000.L over 单 virtqueue(0) `[out frame][in buffer]`；Tgetattr mask 是 u64；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
+| virtio-scsi (id 8) | `scsi.rs` / `scsi_dev.rs` | `virtio_scsi_init[_pci]` / `features` / `command` / `test_unit_ready` / `inquiry` / `read_capacity` / `read10` / `write10` / `sync_cache` / `last_resp` / `shutdown` | **requestq 是队列 2**（0=controlq，1=eventq）；链顺序 data-out: `[req][data][resp]`，data-in: `[req][resp][data]`；LUN[0]=1；CDB/sense 默认 32/96；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
+| virtio-gpu 2D (id 16) | `gpu.rs` / `gpu_dev.rs` | `virtio_gpu_init[_pci]` / `display_info` / `framebuffer_init` / `width` / `height` / `stride` / `framebuffer` / `clear` / `fill_rect` / `flush` / `shutdown` | 纯软件线性 2D framebuffer（B8G8R8A8），无 3D/virgl；GET_DISPLAY_INFO + RESOURCE_CREATE_2D + ATTACH_BACKING + SET_SCANOUT + TRANSFER_TO_HOST_2D + RESOURCE_FLUSH；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
+| virtio-snd (id 25) | `snd.rs` / `snd_dev.rs` | `virtio_snd_init[_pci]` / `counts` / `pcm_info` / `pcm_setup` / `pcm_start` / `pcm_release` / `pcm_write` / `play_silence` / `shutdown` | controlq(0)+txq(2)；PCM_INFO/SET_PARAMS/PREPARE/START/STOP/RELEASE，txq 静音播放；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
+| virtio-vsock (id 19) | `vsock.rs` / `vsock_dev.rs` | `virtio_vsock_init[_pci]` / `features` / `guest_cid` / `state` / `connect` / `listen` / `poll` / `send` / `recv` / `wait` / `last_pkt` / `shutdown_stream` / `shutdown` | rxq(0)+txq(1)+eventq(2)；STREAM REQUEST/RESPONSE/RW/SHUTDOWN；容器无 `/dev/vhost-vsock`，测试用 `shims/linux-initramfs/vhost_user_vsock.py` 最小 vhost-user 后端 + QEMU `vhost-user-vsock-pci-non-transitional`（需要 `memory-backend-memfd,share=on`）；Linux 已验证 |
 
 virtio-blk 测试：
 - Linux：`shims/linux-initramfs/blk_test.py`（QEMU q35 + `virtio-blk-pci-non-transitional`，guest 自测容量/读/写/flush/回读）→ `LINUX_BLK_TEST PASS`

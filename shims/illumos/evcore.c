@@ -84,6 +84,12 @@ struct evcore_state {
 	int attached;
 	int stopped;
 	int blk_mode;
+	int input_mode;
+	int p9_mode;
+	int scsi_mode;
+	int gpu_mode;
+	int snd_mode;
+	int vsock_mode;
 	int rng_mode;
 	int balloon_mode;
 	int net_mode;
@@ -1413,7 +1419,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	vid = pci_config_get16(st->pci_h, PCI_CONF_VENID);
 	did = pci_config_get16(st->pci_h, PCI_CONF_DEVID);
 	dev_err(dip, CE_NOTE, "vendor=%x device=%x", vid, did);
-	if (vid != 0x1af4 || (did != 0x1043 && did != 0x1042 && did != 0x1044 && did != 0x1045 && did != 0x1041)) {
+	if (vid != 0x1af4 || did < 0x1040 || did > 0x107f) {
 		pci_config_teardown(&st->pci_h);
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_FAILURE);
@@ -1546,6 +1552,146 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		return (DDI_SUCCESS);
 	}
 
+	if (did == 0x1052) {
+		struct EvInputTest t;
+
+		ev_input_selftest(&st->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			dev_err(dip, CE_WARN, "virtio_input_init_pci failed rc=%d", t.init_rc);
+			goto fail;
+		}
+		dev_err(dip, CE_NOTE, "input name=\"%s\" has_key=%d feats=0x%llx",
+		    t.name, t.has_key, (unsigned long long)t.feats);
+		dev_err(dip, CE_NOTE, t.pass ? "INPUT_TEST PASS" : "INPUT_TEST FAIL");
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->input_mode = 1;
+		st->attached = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
+	if (did == 0x1049) {
+		struct EvP9Test t;
+
+		ev_p9_selftest(&st->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			dev_err(dip, CE_WARN, "virtio_p9_init_pci failed rc=%d", t.init_rc);
+			goto fail;
+		}
+		dev_err(dip, CE_NOTE, "p9 tag=%s ver=%d attach=%d read=%d data=%.31s",
+		    t.tag, t.ver_rc, t.attach_rc, t.read_rc, t.data);
+		dev_err(dip, CE_NOTE, t.pass ? "P9_TEST PASS" : "P9_TEST FAIL");
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->p9_mode = 1;
+		st->attached = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
+	if (did == 0x1048) {
+		struct EvScsiTest t;
+
+		ev_scsi_selftest(&st->hal, &bars, "SCSI-WRITE-TEST-ILLUMOS", &t);
+		if (t.init_rc != 0) {
+			dev_err(dip, CE_WARN, "virtio_scsi_init_pci failed rc=%d", t.init_rc);
+			goto fail;
+		}
+		dev_err(dip, CE_NOTE, "scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s",
+		    t.tur_rc, t.inq_rc, t.cap_rc, t.last_lba, t.block_len, t.write_rc,
+		    t.read_rc, t.data);
+		dev_err(dip, CE_NOTE, t.pass ? "SCSI_TEST PASS" : "SCSI_TEST FAIL");
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->scsi_mode = 1;
+		st->attached = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
+	if (did == 0x1050) {
+		struct EvGpuTest t;
+
+		ev_gpu_selftest(&st->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			dev_err(dip, CE_WARN, "virtio_gpu_init_pci failed rc=%d", t.init_rc);
+			goto fail;
+		}
+		dev_err(dip, CE_NOTE, "gpu disp=%ux%u fb=%ux%u flush=%d",
+		    t.disp_w, t.disp_h, t.width, t.height, t.flush_rc);
+		dev_err(dip, CE_NOTE, t.pass ? "GPU_TEST PASS" : "GPU_TEST FAIL");
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->gpu_mode = 1;
+		st->attached = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
+	if (did == 0x1059) {
+		struct EvSndTest t;
+
+		ev_snd_selftest(&st->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			dev_err(dip, CE_WARN, "virtio_snd_init_pci failed rc=%d", t.init_rc);
+			goto fail;
+		}
+		dev_err(dip, CE_NOTE, "snd streams=%u dir=%u setup=%d play=%d",
+		    t.streams, t.direction, t.setup_rc, t.play_rc);
+		dev_err(dip, CE_NOTE, t.pass ? "SND_TEST PASS" : "SND_TEST FAIL");
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->snd_mode = 1;
+		st->attached = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
+	if (did == 0x1053) {
+		struct EvVsockTest t;
+
+		ev_vsock_selftest(&st->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			dev_err(dip, CE_WARN, "virtio_vsock_init_pci failed rc=%d", t.init_rc);
+			goto fail;
+		}
+		dev_err(dip, CE_NOTE, "vsock cid=%llu state=%d send=%d recv=%d data=%.32s",
+		    (unsigned long long)t.guest_cid, t.state, t.send_rc, t.recv_rc, t.data);
+		dev_err(dip, CE_NOTE, t.pass ? "VSOCK_TEST PASS" : "VSOCK_TEST FAIL");
+		ev_unmap_bars(st);
+		if (st->dma_h != NULL) {
+			ddi_dma_free_handle(&st->dma_h);
+			st->dma_h = NULL;
+		}
+		pci_config_teardown(&st->pci_h);
+		st->vsock_mode = 1;
+		st->attached = 1;
+		evcore_ndev++;
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_SUCCESS);
+	}
+
 	rc = virtio_serial_init_pci(&st->hal, &bars);
 	if (rc != 0) {
 		dev_err(dip, CE_WARN, "virtio_serial_init_pci failed rc=%d", rc);
@@ -1610,8 +1756,16 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		return (DDI_FAILURE);
 	st = &evcore_states[inst];
 	mutex_enter(&evcore_attach_lock);
-	if (st->blk_mode || st->rng_mode || st->balloon_mode || st->net_mode) {
+	if (st->blk_mode || st->rng_mode || st->balloon_mode || st->net_mode ||
+	    st->input_mode || st->p9_mode || st->scsi_mode || st->gpu_mode ||
+	    st->snd_mode || st->vsock_mode) {
 		st->blk_mode = 0;
+		st->input_mode = 0;
+		st->p9_mode = 0;
+		st->scsi_mode = 0;
+		st->gpu_mode = 0;
+		st->snd_mode = 0;
+		st->vsock_mode = 0;
 		st->rng_mode = 0;
 		st->balloon_mode = 0;
 		st->net_mode = 0;

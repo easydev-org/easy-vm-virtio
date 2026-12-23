@@ -45,6 +45,17 @@ pub mod blk_dev;
 pub mod rng;
 pub mod rng_dev;
 pub mod vsock;
+pub mod vsock_dev;
+pub mod input;
+pub mod input_dev;
+pub mod p9;
+pub mod p9_dev;
+pub mod scsi;
+pub mod scsi_dev;
+pub mod gpu;
+pub mod gpu_dev;
+pub mod snd;
+pub mod snd_dev;
 
 /// Virtio device type IDs (virtio spec).
 pub mod device_id {
@@ -54,9 +65,11 @@ pub mod device_id {
     pub const RNG: u32 = 4;
     pub const BALLOON: u32 = 5;
     pub const SCSI: u32 = 8;
+    pub const P9: u32 = 9;
     pub const GPU: u32 = 16;
     pub const INPUT: u32 = 18;
     pub const SOCKET: u32 = 19;
+    pub const SND: u32 = 25;
     pub const FS: u32 = 26;
     pub const SERIAL: u32 = 3;
 }

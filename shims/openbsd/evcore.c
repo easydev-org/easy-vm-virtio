@@ -84,6 +84,12 @@ struct evcore_softc {
 	int rng_mode;
 	int balloon_mode;
 	int net_mode;
+	int input_mode;
+	int p9_mode;
+	int scsi_mode;
+	int gpu_mode;
+	int snd_mode;
+	int vsock_mode;
 	int port;
 	struct proc *kproc;
 
@@ -1213,11 +1219,7 @@ evcore_match(struct device *parent, void *match, void *aux)
 
 	if (PCI_VENDOR(pa->pa_id) != PCI_VENDOR_QUMRANET)
 		return (0);
-	if (PCI_PRODUCT(pa->pa_id) != 0x1043 &&
-	    PCI_PRODUCT(pa->pa_id) != 0x1042 &&
-	    PCI_PRODUCT(pa->pa_id) != 0x1044 &&
-	    PCI_PRODUCT(pa->pa_id) != 0x1045 &&
-	    PCI_PRODUCT(pa->pa_id) != 0x1041)
+	if (PCI_PRODUCT(pa->pa_id) < 0x1040 || PCI_PRODUCT(pa->pa_id) > 0x107f)
 		return (0);
 	/* Beat the generic virtio_pci / vioblk drivers (return 1) for our functions. */
 	return (2);
@@ -1323,6 +1325,92 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		    t.link_up, t.tx_rc, t.rx_rc);
 		printf(t.pass ? "evcore: NET_TEST PASS\n" : "evcore: NET_TEST FAIL\n");
 		sc->net_mode = 1;
+		return;
+	}
+
+	if (PCI_PRODUCT(pa->pa_id) == 0x1052) {
+		struct EvInputTest t;
+
+		ev_input_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_input_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: input name=\"%s\" has_key=%d feats=0x%llx\n",
+		    t.name, t.has_key, (unsigned long long)t.feats);
+		printf(t.pass ? "evcore: INPUT_TEST PASS\n" : "evcore: INPUT_TEST FAIL\n");
+		sc->input_mode = 1;
+		return;
+	}
+	if (PCI_PRODUCT(pa->pa_id) == 0x1049) {
+		struct EvP9Test t;
+
+		ev_p9_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_p9_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: p9 tag=%s ver=%d attach=%d read=%d data=%.31s\n",
+		    t.tag, t.ver_rc, t.attach_rc, t.read_rc, t.data);
+		printf(t.pass ? "evcore: P9_TEST PASS\n" : "evcore: P9_TEST FAIL\n");
+		sc->p9_mode = 1;
+		return;
+	}
+	if (PCI_PRODUCT(pa->pa_id) == 0x1048) {
+		struct EvScsiTest t;
+
+		ev_scsi_selftest(&sc->hal, &bars, "SCSI-WRITE-TEST-OPENBSD", &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_scsi_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s\n",
+		    t.tur_rc, t.inq_rc, t.cap_rc, t.last_lba, t.block_len, t.write_rc,
+		    t.read_rc, t.data);
+		printf(t.pass ? "evcore: SCSI_TEST PASS\n" : "evcore: SCSI_TEST FAIL\n");
+		sc->scsi_mode = 1;
+		return;
+	}
+	if (PCI_PRODUCT(pa->pa_id) == 0x1050) {
+		struct EvGpuTest t;
+
+		ev_gpu_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_gpu_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: gpu disp=%ux%u fb=%ux%u flush=%d\n",
+		    t.disp_w, t.disp_h, t.width, t.height, t.flush_rc);
+		printf(t.pass ? "evcore: GPU_TEST PASS\n" : "evcore: GPU_TEST FAIL\n");
+		sc->gpu_mode = 1;
+		return;
+	}
+	if (PCI_PRODUCT(pa->pa_id) == 0x1059) {
+		struct EvSndTest t;
+
+		ev_snd_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_snd_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: snd streams=%u dir=%u setup=%d play=%d\n",
+		    t.streams, t.direction, t.setup_rc, t.play_rc);
+		printf(t.pass ? "evcore: SND_TEST PASS\n" : "evcore: SND_TEST FAIL\n");
+		sc->snd_mode = 1;
+		return;
+	}
+	if (PCI_PRODUCT(pa->pa_id) == 0x1053) {
+		struct EvVsockTest t;
+
+		ev_vsock_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			printf("evcore: virtio_vsock_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		printf("evcore: vsock cid=%llu state=%d send=%d recv=%d data=%.32s\n",
+		    (unsigned long long)t.guest_cid, t.state, t.send_rc, t.recv_rc, t.data);
+		printf(t.pass ? "evcore: VSOCK_TEST PASS\n" : "evcore: VSOCK_TEST FAIL\n");
+		sc->vsock_mode = 1;
 		return;
 	}
 

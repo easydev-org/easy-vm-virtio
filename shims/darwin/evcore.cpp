@@ -358,6 +358,42 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 			did, (unsigned long long)r.feats, r.num_pages, r.inf_rc,
 			r.actual_after_inf, r.def_rc, r.actual_after_def,
 			r.pass ? "PASS" : "FAIL");
+	} else if (type == 18) {
+		struct EvInputTest r;
+		ev_input_selftest(hal, &bars, &r);
+		ev_report("input id=%04x name=\"%s\" has_key=%d feats=0x%llx -> INPUT_TEST %s\n",
+			did, r.name, r.has_key, (unsigned long long)r.feats,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 9) {
+		struct EvP9Test r;
+		ev_p9_selftest(hal, &bars, &r);
+		ev_report("p9 id=%04x tag=%s ver=%d attach=%d read=%d data=%.31s -> P9_TEST %s\n",
+			did, r.tag, r.ver_rc, r.attach_rc, r.read_rc, r.data,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 8) {
+		struct EvScsiTest r;
+		ev_scsi_selftest(hal, &bars, "SCSI-WRITE-TEST-DARWIN", &r);
+		ev_report("scsi id=%04x tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s -> SCSI_TEST %s\n",
+			did, r.tur_rc, r.inq_rc, r.cap_rc, r.last_lba, r.block_len,
+			r.write_rc, r.read_rc, r.data, r.pass ? "PASS" : "FAIL");
+	} else if (type == 16) {
+		struct EvGpuTest r;
+		ev_gpu_selftest(hal, &bars, &r);
+		ev_report("gpu id=%04x disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
+			did, r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 25) {
+		struct EvSndTest r;
+		ev_snd_selftest(hal, &bars, &r);
+		ev_report("snd id=%04x streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
+			did, r.streams, r.direction, r.setup_rc, r.play_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 19) {
+		struct EvVsockTest r;
+		ev_vsock_selftest(hal, &bars, &r);
+		ev_report("vsock id=%04x cid=%llu state=%d send=%d recv=%d data=%.32s -> VSOCK_TEST %s\n",
+			did, (unsigned long long)r.guest_cid, r.state, r.send_rc, r.recv_rc,
+			r.data, r.pass ? "PASS" : "FAIL");
 	}
 }
 

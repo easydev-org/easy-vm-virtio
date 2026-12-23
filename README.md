@@ -21,7 +21,12 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
   - `balloon.rs` / `balloon_dev.rs` — virtio-balloon protocol + PCI/MMIO device driver with C ABI
   - `net.rs` / `net_dev.rs` — virtio-net protocol + PCI/MMIO device driver with C ABI
   - `serial_rpc.rs` / `rpc_server.rs` — in-kernel EVRP RPC server (files + jobs)
-  - `vsock.rs` — virtio-vsock wire protocol (header, credits, stream state machine)
+  - `vsock.rs` / `vsock_dev.rs` — virtio-vsock wire protocol + PCI/MMIO driver (stream connect/send/recv)
+  - `input.rs` / `input_dev.rs` — virtio-input (keyboard/tablet) protocol + driver (config name/ids/evbits, eventq)
+  - `p9.rs` / `p9_dev.rs` — 9P2000.L protocol + virtio-9p driver (version/attach/walk/lopen/read/write/getattr/readdir/statfs)
+  - `scsi.rs` / `scsi_dev.rs` — virtio-scsi protocol + driver (INQUIRY/READ CAPACITY/READ10/WRITE10/SYNC CACHE)
+  - `gpu.rs` / `gpu_dev.rs` — virtio-gpu 2D (pure software linear framebuffer, no 3D/virgl)
+  - `snd.rs` / `snd_dev.rs` — virtio-snd protocol + driver (controlq PCM info/setup/start/stop, txq playback)
   - `rpc.rs` — private "extra" host↔guest frame protocol (EVRP, replaces the userspace agent)
 - `shims/haiku/` — Haiku kernel add-on shim (legacy driver + shared core selftests)
 - `shims/darwin/` — Darwin/PureDarwin IOKit kext shim (shared core selftests)

@@ -734,6 +734,193 @@ int main(void) {
             }
         }
     }
+    {
+        int cfd = open("/proc/cmdline", O_RDONLY);
+        if (cfd >= 0) {
+            char cb[512]; ssize_t cn = read(cfd, cb, sizeof(cb) - 1); close(cfd);
+            if (cn > 0) {
+                cb[cn] = 0;
+                if (strstr(cb, "input=1")) {
+                    if (pci_open(0x1052) < 0) { console_write("SHIM: no virtio-input pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap bin;
+                    for (int i = 0; i < 6; i++) bin.bases[i] = pci_bar_base[i];
+                    struct EvInputTest t;
+                    ev_input_selftest(&HAL, &bin, &t);
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: input name="); p = app(p, t.name);
+                        p = app(p, " has_key="); p = fmt_u64(p, (unsigned long long)t.has_key);
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                    }
+                    console_write(t.pass ? "SHIM: INPUT_TEST PASS\n" : "SHIM: INPUT_TEST FAIL\n");
+                    goto done;
+                }
+                if (strstr(cb, "p9=1")) {
+                    if (pci_open(0x1049) < 0) { console_write("SHIM: no virtio-9p pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap bp9;
+                    for (int i = 0; i < 6; i++) bp9.bases[i] = pci_bar_base[i];
+                    struct EvP9Test t;
+                    ev_p9_selftest(&HAL, &bp9, &t);
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: p9 tag="); p = app(p, t.tag);
+                        p = app(p, " ver="); p = fmt_u64(p, (unsigned long long)(t.ver_rc < 0 ? (unsigned long long)(-t.ver_rc) | 0x80000000ULL : (unsigned long long)t.ver_rc));
+                        p = app(p, " attach="); p = fmt_u64(p, (unsigned long long)(t.attach_rc < 0 ? (unsigned long long)(-t.attach_rc) | 0x80000000ULL : (unsigned long long)t.attach_rc));
+                        p = app(p, " read="); p = fmt_u64(p, (unsigned long long)t.read_rc);
+                        p = app(p, " data="); p = app(p, t.data);
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                    }
+                    console_write(t.pass ? "SHIM: P9_TEST PASS\n" : "SHIM: P9_TEST FAIL\n");
+                    goto done;
+                }
+                if (strstr(cb, "scsi=1")) {
+                    if (pci_open(0x1048) < 0) { console_write("SHIM: no virtio-scsi pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap bsc;
+                    for (int i = 0; i < 6; i++) bsc.bases[i] = pci_bar_base[i];
+                    struct EvScsiTest t;
+                    ev_scsi_selftest(&HAL, &bsc, "SCSI-WRITE-TEST-LINUX", &t);
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: scsi tur="); p = fmt_u64(p, (unsigned long long)t.tur_rc);
+                        p = app(p, " inq="); p = fmt_u64(p, (unsigned long long)t.inq_rc);
+                        p = app(p, " cap="); p = fmt_u64(p, (unsigned long long)t.cap_rc);
+                        p = app(p, " lba="); p = fmt_u64(p, (unsigned long long)t.last_lba);
+                        p = app(p, " bs="); p = fmt_u64(p, (unsigned long long)t.block_len);
+                        p = app(p, " wr="); p = fmt_u64(p, (unsigned long long)t.write_rc);
+                        p = app(p, " rd="); p = fmt_u64(p, (unsigned long long)t.read_rc);
+                        p = app(p, " data="); p = app(p, t.data);
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                        if (!t.pass) {
+                            uint8_t resp = 0, st = 0; uint32_t sl = 0;
+                            virtio_scsi_last_resp(&resp, &st, &sl);
+                            char *q = line;
+                            q = app(q, "SHIM: scsi dbg resp="); q = fmt_u64(q, (unsigned long long)resp);
+                            q = app(q, " status="); q = fmt_u64(q, (unsigned long long)st);
+                            q = app(q, " sense_len="); q = fmt_u64(q, (unsigned long long)sl);
+                            q = app(q, " resid="); q = fmt_u64(q, (unsigned long long)virtio_scsi_last_resid());
+                            q = app(q, " inq0="); q = fmt_hex(q, (unsigned long long)t.inq[0]);
+                            q = app(q, " inq8="); q = fmt_hex(q, (unsigned long long)t.inq[8]);
+                            uint8_t raw[32]; virtio_scsi_last_resp_raw(raw, sizeof(raw));
+                            q = app(q, " raw=");
+                            for (int ri = 0; ri < 16; ri++) { q = fmt_hex(q, (unsigned long long)raw[ri]); }
+                            (void)q;
+                            q = app(q, "\n"); *q = 0;
+                            console_write(line);
+                        }
+                    }
+                    console_write(t.pass ? "SHIM: SCSI_TEST PASS\n" : "SHIM: SCSI_TEST FAIL\n");
+                    goto done;
+                }
+                if (strstr(cb, "gpu=1")) {
+                    if (pci_open(0x1050) < 0) { console_write("SHIM: no virtio-gpu pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap bg;
+                    for (int i = 0; i < 6; i++) bg.bases[i] = pci_bar_base[i];
+                    struct EvGpuTest t;
+                    ev_gpu_selftest(&HAL, &bg, &t);
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: gpu disp="); p = fmt_u64(p, (unsigned long long)t.disp_w);
+                        p = app(p, "x"); p = fmt_u64(p, (unsigned long long)t.disp_h);
+                        p = app(p, " fb="); p = fmt_u64(p, (unsigned long long)t.width);
+                        p = app(p, "x"); p = fmt_u64(p, (unsigned long long)t.height);
+                        p = app(p, " flush="); p = fmt_u64(p, (unsigned long long)t.flush_rc);
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                    }
+                    console_write(t.pass ? "SHIM: GPU_TEST PASS\n" : "SHIM: GPU_TEST FAIL\n");
+                    goto done;
+                }
+                if (strstr(cb, "snd=1")) {
+                    if (pci_open(0x1059) < 0) { console_write("SHIM: no virtio-snd pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap bs;
+                    for (int i = 0; i < 6; i++) bs.bases[i] = pci_bar_base[i];
+                    struct EvSndTest t;
+                    ev_snd_selftest(&HAL, &bs, &t);
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: snd streams="); p = fmt_u64(p, (unsigned long long)t.streams);
+                        p = app(p, " dir="); p = fmt_u64(p, (unsigned long long)t.direction);
+                        p = app(p, " setup="); p = fmt_u64(p, (unsigned long long)(t.setup_rc < 0 ? (unsigned long long)(-t.setup_rc) | 0x80000000ULL : (unsigned long long)t.setup_rc));
+                        p = app(p, " play="); p = fmt_u64(p, (unsigned long long)(t.play_rc < 0 ? (unsigned long long)(-t.play_rc) | 0x80000000ULL : (unsigned long long)t.play_rc));
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                    }
+                    console_write(t.pass ? "SHIM: SND_TEST PASS\n" : "SHIM: SND_TEST FAIL\n");
+                    goto done;
+                }
+                if (strstr(cb, "vsock=1")) {
+                    if (pci_open(0x1053) < 0) { console_write("SHIM: no virtio-vsock pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap bv;
+                    for (int i = 0; i < 6; i++) bv.bases[i] = pci_bar_base[i];
+                    struct EvVsockTest t;
+                    ev_vsock_selftest(&HAL, &bv, &t);
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: vsock cid="); p = fmt_u64(p, (unsigned long long)t.guest_cid);
+                        p = app(p, " state="); p = fmt_u64(p, (unsigned long long)(t.state < 0 ? (unsigned long long)(-t.state) | 0x80000000ULL : (unsigned long long)t.state));
+                        p = app(p, " send="); p = fmt_u64(p, (unsigned long long)t.send_rc);
+                        p = app(p, " recv="); p = fmt_u64(p, (unsigned long long)t.recv_rc);
+                        p = app(p, " data="); p = app(p, t.data);
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                    }
+                    console_write(t.pass ? "SHIM: VSOCK_TEST PASS\n" : "SHIM: VSOCK_TEST FAIL\n");
+                    goto done;
+                }
+            }
+        }
+    }
     size_t base = 0;
     int rc = -1;
     if (pci_mode) {
