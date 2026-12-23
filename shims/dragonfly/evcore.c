@@ -640,6 +640,15 @@ evproc_child(void *arg, struct trapframe *frame)
 
 	(void)frame;
 
+	/* Give the child a proper root/cwd (it is forked from a kernel thread). */
+	if (rootvnode != NULL) {
+		p->p_fd->fd_cdir = rootvnode;
+		vref(p->p_fd->fd_cdir);
+		p->p_fd->fd_rdir = rootvnode;
+		vref(p->p_fd->fd_rdir);
+		cache_copy(&rootnch, &p->p_fd->fd_ncdir);
+		cache_copy(&rootnch, &p->p_fd->fd_nrdir);
+	}
 	/* stdin <- /dev/null */
 	if (nlookup_init(&nd, "/dev/null", UIO_SYSSPACE, 0) == 0) {
 		error = kern_open(&nd, O_RDONLY, 0, &fd);
