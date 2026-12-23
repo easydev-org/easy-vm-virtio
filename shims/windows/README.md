@@ -91,3 +91,16 @@ serial ... -> SERIAL_TEST PASS
   transitional virtio-blk.  The host side of the virtio-serial port must accept
   one connection or QEMU never sends `PORT_OPEN` and `SERIAL_TEST` fails with
   `port=-1`.
+
+- **EVRP over virtio-serial** (`evrp_test.py`): when a modern virtio-serial
+  function (1af4:1043) opens a named port, the driver starts the shared EVRP
+  RPC server (`virtio_rpc_init` + a system thread polling
+  `virtio_serial_poll`/`virtio_rpc_poll`, keeping the `HalTable`/`BarMap` and
+  BAR mappings alive).  Files use `ZwCreateFile`/`ZwReadFile`/`ZwWriteFile`/
+  `ZwQueryInformationFile`/`ZwQueryDirectoryFile`/`ZwSetInformationFile`, exec
+  uses `NtCreateUserProcess` (resolved through the SSDT, since ntoskrnl only
+  exports `RtlCreateUserThread`/`ZwCreateProcessEx`) to run `cmd.exe /c ...`
+  with stdout/stderr redirected to `C:\\Windows\\Temp\\evcore-*.txt`, and
+  shutdown uses `NtShutdownSystem`.  `evrp_test.py` installs the signed driver
+  into tiny11core, enables testsigning, reboots, starts the service and speaks
+  EVRP (`PING`, `INFO`, `FS_WRITE/READ/STAT/LIST`, `EXEC`/`JOB`).

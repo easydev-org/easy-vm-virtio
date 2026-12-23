@@ -28,10 +28,12 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
   - `gpu.rs` / `gpu_dev.rs` — virtio-gpu 2D (pure software linear framebuffer, no 3D/virgl)
   - `snd.rs` / `snd_dev.rs` — virtio-snd protocol + driver (controlq PCM info/setup/start/stop, txq playback)
   - `rpc.rs` — private "extra" host↔guest frame protocol (EVRP, replaces the userspace agent)
-- `shims/haiku/` — Haiku kernel add-on shim (legacy driver + shared core selftests)
-- `shims/darwin/` — Darwin/PureDarwin IOKit kext shim (shared core selftests)
-- `shims/windows/` — Windows x64 WDM driver shim `evcore.sys` (also ReactOS x64; x86_64 only)
-- `shims/redox/` — Redox userspace driver shim (`evcore`, Rust binary linking the shared core)
+- `shims/haiku/` — Haiku kernel add-on shim (legacy driver + shared core selftests + EVRP)
+- `shims/darwin/` — Darwin/PureDarwin IOKit kext shim (shared core selftests + EVRP)
+- `shims/windows/` — Windows x64 WDM driver shim `evcore.sys` (also ReactOS x64; x86_64 only; selftests + EVRP)
+- `shims/redox/` — Redox userspace driver shim (`evcore`, Rust binary linking the shared core; selftests + EVRP)
+- Every OS shim serves the same EVRP protocol over the virtio-serial `fileos` port (files, exec/job/kill, shutdown),
+  so the driver can replace a userspace guest agent; see `docs/shims.md`.
 - `shims/linux-initramfs/` — Phase-1 Linux shim: static musl `init` + QEMU microvm/q35 tests
   (`qemu_test.py` for the raw port, `rpc_test.py` for the private RPC protocol; `PCI=1` selects
   the virtio-pci modern transport on q35).

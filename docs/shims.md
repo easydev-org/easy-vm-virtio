@@ -9,13 +9,25 @@
 | BAR 映射 | `mmap`/port I/O | `bus_alloc_resource_any` + `pmap_mapdev` | `x86_mem_add_mapping` | `_bus_space_map` | `bus_alloc_resource_any(RF_ACTIVE)` + `rman_get_virtual` | `ddi_regs_map_setup` | `/scheme/memory/physical@uc` | `map_physical_memory` (`B_ANY_KERNEL_ADDRESS`) | `getDeviceMemoryWithRegister()->map()` / `IOMemoryDescriptor::withPhysicalAddress()` |
 | DMA | `mmap`/virtio-mmio | `contigmalloc` + `pmap_kextract` | `bus_dmamem_alloc/map/load` | `bus_dmamem_alloc/map/load` | `bus_dmamem_coherent_any` | `ddi_dma_alloc_handle` + `ddi_dma_mem_alloc` + `ddi_dma_addr_bind_handle` | `zeroed@wb?phys_contiguous` + `SYS_VIRTTOPHYS` | `create_area(B_CONTIGUOUS)` + `get_memory_map` | `IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIOMemoryPhysicallyContiguous)` |
 | 时间 | `clock_gettime` | `nanouptime` + `DELAY` | `getbinuptime` + `delay` | `getmicrouptime` + `DELAY` | `getmicrouptime` + `DELAY` | `gethrtime` + `drv_usecwait`/`delay` | `clock_gettime` | `system_time`/`snooze` | `clock_get_uptime`/`IODelay` |
-| 轮询线程 | 用户态循环 | `kproc_create`（16 页栈） | `kthread_create` | `kthread_create_deferred` + `kthread_create` | `kthread_create` | `ddi_taskq_create`（单 worker） | 用户态进程主循环 | `init_driver()` 内同步扫描+自测 | `start()` 内同步扫描+自测 |
-| RPC 文件操作 | POSIX | `kern_openat/preadv/pwritev/statat/getdirentries` | `vn_open/vn_rdwr/VOP_GETATTR/VOP_READDIR/vn_close` | `NDINIT+vn_open/vn_rdwr/vn_stat/VOP_READDIR/vn_close` | `fp_open/fp_pread/fp_pwrite/fp_stat/VOP_READDIR/fp_close` | `vn_openat/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | POSIX（用户态） | 设备节点 `/dev/evcore` 输出报告 | `IOLog` 输出报告 |
+| 轮询线程 | 用户态循环 | `kproc_create`（16 页栈） | `kthread_create` | `kthread_create_deferred` + `kthread_create` | `kthread_create` | `ddi_taskq_create`（单 worker） | 用户态进程主循环 | `spawn_kernel_thread`（EVRP 轮询） | `kernel_thread_start`（EVRP 轮询） |
+| RPC 文件操作 | POSIX | `kern_openat/preadv/pwritev/statat/getdirentries` | `vn_open/vn_rdwr/VOP_GETATTR/VOP_READDIR/vn_close` | `NDINIT+vn_open/vn_rdwr/vn_stat/VOP_READDIR/vn_close` | `fp_open/fp_pread/fp_pwrite/fp_stat/VOP_READDIR/fp_close` | `vn_openat/vn_rdwr/fop_getattr/fop_readdir/VN_RELE` | POSIX（用户态） | `_kern_open/read/write/read_dir/read_stat/unlink/remove_dir` + `load_image_etc` | `vnode_open/vn_rdwr/vnode_getattr/vnode_iterate` + `KUNCExecute` |
+| EVRP 验证 | `shims/linux-initramfs/evrp_test.py` + `evcore.ko` | `shims/freebsd/evrp_test.py` | `shims/netbsd/evrp_test.py` | `shims/openbsd/evrp_test.py` | `shims/dragonfly/evrp_test.py` | `shims/illumos/evrp_test.py` | `evcore` + `fileos/evrp.py` | `shims/haiku/evrp_test.py` | `shims/darwin/evrp_test.py` |
+| EVRP 能力（文件/执行/关机） | 全部 | 全部 | 全部 | 全部 | 全部 | 全部 | 全部 | 全部 | 全部 |
 | 加载方式 | `insmod evcore.ko`（内核模块；`shims/linux/initramfs` 仍保留给 QEMU 自测） | `kldload evcore.ko` | `modload evcore.kmod`（MISC 模块） | 内建进 `EASYFSMOD_MP` 内核（`evcore* at pci?`） | `kldload evcore.ko` | `add_drv -i '"pci1af4,1043"' evcore` | `evcore` 可执行文件 | legacy add-on（`drivers/bin/evcore` + `drivers/dev/evcore`） | IOKit kext（`kc-builder` 组装进 boot KC，`IOPCIPrimaryMatch` 匹配） | WDM `.sys`（boot-start service / `CreateService` / 可选 INF） |
 
-Linux/BSD/illumos 内核 shim 用 `virtio_serial_init_pci()` 驱动 QEMU `virtio-serial-pci-non-transitional`（1af4:1043），
-通过 `virtio_rpc_init()` 挂上 EVRP 文件操作，并跑内核轮询循环；host 端直接用 EVRP 帧访问
-guest 文件系统，无需任何用户态 agent。Haiku 与 Darwin 的 shim 目前只跑共享自测，不挂 EVRP；Redox 的 `evcore` 通过 `/scheme/evcore/evrp` 可以按需挂上 EVRP。
+**所有 10 个 OS 的 shim 都用同一套 EVRP 协议**（`virtio_serial_pci-non-transitional` 1af4:1043 的
+`fileos` 命名端口 + `virtio_rpc_init()`/`virtio_rpc_poll()`）：Linux `evcore.ko` 内核模块、
+FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 内核模块、Haiku add-on、Darwin IOKit kext、
+Windows WDM 驱动，以及 Redox 用户态 `evcore`（`/scheme/evcore/evrp`）。host 端直接用 EVRP 帧
+访问 guest 文件系统 / 执行命令 / 关机，无需任何用户态 agent。统一能力：
+
+| 操作 | 说明 |
+|---|---|
+| `PING` / `INFO` / `AUTH` | 握手、OS/version/arch/ops 列表、可选共享 token |
+| `FS_READ` / `FS_WRITE` / `FS_STAT` / `FS_LIST` | 文件读写（含 offset）、stat、目录列举 |
+| `FS_DELETE` | 文件/递归目录删除 |
+| `EXEC` / `JOB` / `EXEC_STATUS` / `KILL` | shell 或 argv 执行（cwd/env/timeout）、stdout/stderr 收集、退出码、杀进程 |
+| `SHUTDOWN` | poweroff / halt / reboot |
 
 ### 共享 C 头文件 `shims/common/evcore_abi.h`
 
@@ -145,8 +157,12 @@ Haiku 驱动采用 legacy add-on 模型（`api_version` / `init_hardware` / `ini
 - DMA：`create_area(B_CONTIGUOUS)` + `get_memory_map()` 取物理地址；
 - 时间：`system_time()` / `snooze()`。
 
-`init_driver()` 扫描 `1af4:1040..107f`，调用共享 core 的 `virtio_{blk,rng,balloon,net,serial}_init_pci`
+`init_driver()` 扫描 `1af4:1040..107f`，调用共享 core 的 `virtio_{blk,rng,balloon,net,serial,input,p9,scsi,gpu,snd,vsock}_init_pci`
 并跑统一自测，结果通过 `dprintf()` 输出并作为 `/dev/evcore` 设备节点（`cat /dev/evcore`）。
+找到带命名端口的 virtio-serial 设备时，`evcore` 还会在端口上启动共享 EVRP RPC server
+（`virtio_rpc_init` + `spawn_kernel_thread` 轮询 `virtio_serial_poll`/`virtio_rpc_poll`），
+`EXEC` 通过 `/tmp/evcore-sh-*` 脚本 + 输出/退出码文件实现（Haiku `/bin/sh` 不依赖继承 fd、
+不使用子 shell），`KILL` 用 `kill_team`，`SHUTDOWN` 用 `system_shutdown`。
 
 不需要 Haiku 工具链：`clang -target x86_64-unknown-haiku` 编译 C shim，Rust core 以
 `relocation-model=pic` 编译后用 `ld.lld -r` 合并，最终用 `ld.lld -shared` 链接一个带
@@ -158,6 +174,8 @@ cd shims/haiku && HAIKU_HEADERS=/path/to/haiku/headers ./build.sh   # -> ./evcor
 
 验证（Haiku scratch 盘 + virtio-blk/rng/balloon/net/serial/input/9p/scsi/gpu(2D)/snd，agent 内
 `cat /dev/evcore`）：`BLK/RNG/BALLOON/NET/SERIAL/INPUT/P9/SCSI/GPU/SND_TEST PASS`。
+EVRP 端到端（`shims/haiku/evrp_test.py`）：`HAIKU_EVRP_TEST PASS`（PING/INFO/FS_WRITE/READ/STAT/LIST、
+EXEC+JOB、argv+cwd、FS_DELETE）。
 注意镜像里 `add-ons/kernel/boot/virtio_scsi.disabled` 和 `busses/scsi/virtio_scsi.disabled`
 仍会被 boot 阶段加载并抢占 1af4:1048（表现为启动停在 Haiku logo 且 agent 不回来），
 测试前需要删除这两个文件（测试脚本已处理）。
@@ -167,7 +185,7 @@ cd shims/haiku && HAIKU_HEADERS=/path/to/haiku/headers ./build.sh   # -> ./evcor
 PureDarwin 没有 DriverKit 运行时（镜像里只有 91 个 `.kext`，没有 `.dext`、没有
 `SystemExtensions.framework`，`DriverKit.framework` 只有非 Apple-ABI 的头文件），所以 Darwin 侧是
 一个绑定 `IOPCIDevice` 的 IOKit kext（`org.easydev.driver.evcore`，`IOPCIPrimaryMatch`
-`1af4:1040..107f`，`IOProbeScore 9000`）：
+`1af4:1040..107f`，默认 match category、`IOProbeScore 100000`，独占设备）：
 
 - PCI 配置空间：`IOPCIDevice::configRead/Write8/16/32`；
 - BAR MMIO：`getDeviceMemoryWithRegister()->map()`，失败时探测 BAR 大小后用
@@ -197,11 +215,20 @@ cd shims/darwin && DARWIN_SDK=/path/to/MacOSX.sdk ./build.sh   # -> ./evcore.kex
 加载方式：PureDarwin 用 `kc-builder`（`github.com/PureDarwin/kc-tools`）以 `-kext` 加入
 boot kernel collection（或把 bundle 放到 `/System/Library/Extensions/evcore.kext`）；真实
 macOS 14 由 OpenCore 的 `Kernel/Add` 注入 boot KC（SIP 开启时 `kmutil load -p` 未签名 kext
-会返回 `KMErrorDomain Code=27`，需要用户批准）。kext 的 personality 使用独立的
-`IOMatchCategory`，避免和同样匹配 `1af4:1040..107f` 的 `AppleVirtIO` 冲突；
+会返回 `KMErrorDomain Code=27`，需要用户批准）。kext 的 personality 使用默认
+`IOMatchCategory`（不要自定义，否则和系统 `AppleVirtIO` 同时匹配会互相破坏队列）；
 `IOPCIPrimaryMatch` 只匹配 modern ID `0x1040..0x107f`，transitional 设备留给系统驱动。
 blk 自测写第 8 扇区，只对 ≤16 MiB 的 scratch 盘执行（更大的盘输出 `BLK_TEST SKIP`）。
 报告同时镜像到 COM1（`EVCORE_REPORT_BEGIN..END`）。
+
+EVRP：发现带命名端口的 virtio-serial（1af4:1043）时，`start()` 会 `virtio_rpc_init()` 并
+`kernel_thread_start()` 一个轮询线程；`HalTable`/`BarMap` 常驻，EVRP 期间不释放 BAR 映射和
+DMA 缓冲。文件操作用 `vnode_open/vn_rdwr/vnode_getattr/vnode_iterate(vnode_getparent)`，`EXEC`
+通过 `KUNCExecute` 运行 `/tmp/evcore-sh-*` 脚本（stdout/stderr/rc/pid 写文件，`d_proc_poll`
+读文件并用 `proc_find` 判活），`KILL` 通过脚本 `kill -9`，`FS_DELETE` 通过脚本 `rm`，`SHUTDOWN`
+调用 `IOPMrootDomain::restartSystem/shutdownSystem`。kext 必须使用默认 `IOMatchCategory`
+（不能自定义），否则系统自带的 Apple virtio 驱动也会匹配并重编程同一个 virtio 队列；
+`shims/darwin/evrp_test.py` 在真实 macOS 14 上验证 `MAC_EVRP_TEST PASS`。
 
 kext 链接：core 的 `-bundle` 链接使用新 `libvirtio_core.a`，并附一个极小的 `libkmod_stub.c`
 提供 `_start`/`_stop`/`OSKextGetCurrent*`（旧 kext 用 `-undefined dynamic_lookup` 链接，
@@ -290,6 +317,9 @@ EVSIGN_CERT=cert.pem EVSIGN_KEY=key.pem ./build.sh  # Authenticode 签名（test
 - Windows x64（WinPE）：`shims/windows/evcore_test.py`（重制 WinPE ISO，SYSTEM hive 用 `reged`
   注册 boot-start service，BCD 开 testsigning，自签名 `.sys`，挂 blk/rng/balloon/net/serial，
   读报告）→ `WIN_EVCORE_TEST PASS`（五项自测全 PASS）。
+- Windows EVRP（virtio-serial EVRP server，1af4:1043 + `virtserialport,name=fileos`）：
+  `shims/windows/evrp_test.py`（安装签名驱动、testsigning 重启、`sc start evcore` 后测
+  PING/INFO/FS_*/EXEC/JOB）
 - Windows 11 x64 新驱动：`shims/windows/evcore_tiny11_test.py` 默认挂上 input/9p/scsi/gpu/snd
   五个 modern scratch 设备，期望 `INPUT/P9/SCSI/GPU/SND_TEST PASS`（`EVCORE_OLDONLY=1` 可只跑旧五项）。
 - ReactOS x64：`shims/windows/evcore_reactos_test.py`（ReactOS 0.4.17-dev x64 boot CD Live 镜像，

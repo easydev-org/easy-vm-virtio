@@ -415,6 +415,10 @@ static size_t h_page_size(void *ctx)
 }
 
 static struct HalTable sHal;
+static struct HalCtx sEvHalCtx;
+static struct BarMap sEvBars;
+static struct HalTable sEvHal;
+static int sEvKeepBars;
 
 static void map_bars(struct HalCtx *c, struct BarMap *bars)
 {
@@ -641,17 +645,95 @@ static PVOID gNtdllBase;
 static SIZE_T gNtdllSize;
 static HANDLE gNtdllSection;
 
-static ULONG
+extern BOOLEAN MmIsAddressValid(PVOID Address);
+static SDT_X gFakeSdt;
+
+struct WinExecRange { ULONG_PTR lo, hi; };
+static struct WinExecRange gExec[24];
+static int gExecCount;
+static ULONG_PTR gKernelBase, gKernelSize;
+
+static int
+win_in_exec(ULONG_PTR p)
+{
+	for (int i = 0; i < gExecCount; i++)
+		if (p >= gExec[i].lo && p < gExec[i].hi)
+			return 1;
+	return 0;
+}
+
+/* Validate that `table` is a KiServiceTable (array of 32-bit offsets that
+ * decode into executable kernel sections).  The table may live in a pageable
+ * section, so only bounds inside the kernel image are checked; plain reads of
+ * pageable kernel memory are fine at PASSIVE_LEVEL. */
+static int
+win_service_table_plausible(ULONG_PTR table, int entries)
+{
+	if (!gKernelBase || table < gKernelBase ||
+	    table + (ULONG_PTR)entries * 4 > gKernelBase + gKernelSize)
+		return 0;
+	if (!MmIsAddressValid((PVOID)table))
+		return 0;
+	const ULONG *t = (const ULONG *)table;
+	for (int i = 0; i < entries; i++) {
+		ULONG_PTR fn = table + (t[i] >> 4);
+		if (!win_in_exec(fn))
+			return 0;
+	}
+	return 1;
+}
+
+static void
+win_init_kernel_ranges(void)
+{
+	if (gExecCount)
+		return;
+	extern PVOID RtlPcToFileHeader(PVOID, PVOID *);
+	PVOID hdr = NULL;
+	PVOID base = RtlPcToFileHeader((PVOID)&ZwClose, &hdr);
+	if (!base || ((PIMAGE_DOS_HEADER)base)->e_magic != IMAGE_DOS_SIGNATURE)
+		return;
+	PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
+	PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)((PUCHAR)base + dos->e_lfanew);
+	gKernelBase = (ULONG_PTR)base;
+	gKernelSize = nt->OptionalHeader.SizeOfImage;
+	PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
+	for (USHORT i = 0; i < nt->FileHeader.NumberOfSections && gExecCount < 24; i++, sec++) {
+		ULONG ch = sec->Characteristics;
+		int is_page = sec->Name[0] == 'P' && sec->Name[1] == 'A' &&
+		    sec->Name[2] == 'G' && sec->Name[3] == 'E';
+		if ((ch & IMAGE_SCN_MEM_EXECUTE) || is_page) {
+			ULONG_PTR lo = (ULONG_PTR)base + sec->VirtualAddress;
+			ULONG len = sec->Misc.VirtualSize;
+			if (len) {
+				gExec[gExecCount].lo = lo;
+				gExec[gExecCount].hi = lo + len;
+				gExecCount++;
+			}
+		}
+	}
+}
+
+static ULONG_PTR
 win_get_ssdt(void)
 {
-	ULONGLONG lstar = __readmsr(0xc0000082);
-	if (!lstar)
+	win_init_kernel_ranges();
+	if (!gExecCount || !gKernelBase)
 		return 0;
-	for (int i = 0; i < 4096 - 8; i++) {
-		UCHAR *p = (UCHAR *)(ULONG_PTR)(lstar + i);
-		if (p[0] == 0x4c && p[1] == 0x8d && p[2] == 0x15) {
-			INT32 disp = *(INT32 *)(p + 3);
-			return (ULONG)(ULONG_PTR)(p + 7 + disp);
+	/* KiServiceTable (array of 32-bit relative offsets) in Windows 11 25H2
+	 * (build 10.0.26200): RVA 0xfd9eb0 in the PAGEDATA section. */
+	{
+		ULONG_PTR known = gKernelBase + 0xfd9eb0;
+		if (win_service_table_plausible(known, 16))
+			return known;
+	}
+	/* Fallback: the .data/PAGE pointer slot that references the table. */
+	{
+		ULONG_PTR pslot = gKernelBase + 0xb2bc60;
+		if (pslot + 8 <= gKernelBase + gKernelSize) {
+			ULONG_PTR t = *(ULONG_PTR *)pslot;
+			if (win_service_table_plausible(t, 16))
+				return t;
 		}
 	}
 	return 0;
@@ -708,7 +790,7 @@ win_ssdt_func(const char *name)
 	ULONG idx = win_syscall_index(stub);
 	if (idx == 0xffffffff || idx >= gSsdt->Limit)
 		return NULL;
-	ULONG entry = gSsdt->ServiceTable[idx];
+	LONG entry = (LONG)gSsdt->ServiceTable[idx];
 	return (PVOID)((PUCHAR)gSsdt->ServiceTable + (entry >> 4));
 }
 
@@ -718,9 +800,11 @@ win_nt_init(void)
 	if (gSsdtInit)
 		return;
 	gSsdtInit = 1;
-	PVOID table = (PVOID)(ULONG_PTR)win_get_ssdt();
-	if (!table)
+	ULONG_PTR table = win_get_ssdt();
+	if (!table) {
+		ev_report("evrp exec: service descriptor table not found\n");
 		return;
+	}
 	/* locate the SDT structure from the service table pointer: scan the 32-bit
 	 * word that equals our table address in the PRCB/kernel data is not reliable;
 	 * instead decode entries relative to the table base and validate via known
@@ -731,43 +815,30 @@ win_nt_init(void)
 	HANDLE fh = NULL;
 	RtlInitUnicodeString(&path, L"\\SystemRoot\\System32\\ntdll.dll");
 	InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-	if (!NT_SUCCESS(ZwOpenFile(&fh, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, FILE_SHARE_READ,
-		FILE_SYNCHRONOUS_IO_NONALERT)))
+	NTSTATUS ost = ZwOpenFile(&fh, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, FILE_SHARE_READ,
+		FILE_SYNCHRONOUS_IO_NONALERT);
+	if (!NT_SUCCESS(ost)) {
 		return;
+	}
 	InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-	if (!NT_SUCCESS(ZwCreateSection(&gNtdllSection, SECTION_MAP_READ, &oa, NULL, PAGE_READONLY,
-		SEC_IMAGE, fh))) {
+	ost = ZwCreateSection(&gNtdllSection, SECTION_MAP_READ, &oa, NULL, PAGE_READONLY,
+		SEC_IMAGE, fh);
+	if (!NT_SUCCESS(ost)) {
 		ZwClose(fh);
 		return;
 	}
 	ZwClose(fh);
-	if (!NT_SUCCESS(ZwMapViewOfSection(gNtdllSection, ZwCurrentProcess(), &gNtdllBase, 0, 0,
-		NULL, &gNtdllSize, ViewUnmap, 0, PAGE_READONLY)))
+	ost = ZwMapViewOfSection(gNtdllSection, ZwCurrentProcess(), &gNtdllBase, 0, 0,
+		NULL, &gNtdllSize, ViewUnmap, 0, PAGE_READONLY);
+	if (!NT_SUCCESS(ost)) {
 		return;
-	/* SDT layout: ServiceTable, Count, Limit, ArgumentTable.  The table pointer
-	 * was found by decoding KiSystemCall64's LEA; find the descriptor by probing
-	 * the four words at the lstar-derived address is not possible, so use the
-	 * well-known global KeServiceDescriptorTable directly where exported, else
-	 * treat the LEA target as the ServiceTable itself (decode offsets). */
-	extern void *KeServiceDescriptorTable;
-	gSsdt = (SDT_X *)(ULONG_PTR)table;
-	/* If the LEA target points at the table of ULONG entries, its first entry is a
-	 * relative offset; the SDT header precedes it only in some builds.  Detect by
-	 * checking whether reading ServiceTable[0] as some plausible index decodes
-	 * inside the kernel (>= 0xfffff80000000000). */
-	ULONG first = gSsdt->ServiceTable[0];
-	PVOID cand = (PVOID)((PUCHAR)gSsdt->ServiceTable + (first >> 4));
-	if ((ULONG_PTR)cand < 0xfffff80000000000ULL) {
-		/* the table was the SDT pointer itself: reinterpret */
-		SDT_X *sdt = (SDT_X *)(ULONG_PTR)table;
-		if ((ULONG_PTR)sdt->ServiceTable > 0xfffff80000000000ULL &&
-		    sdt->Limit > 100 && sdt->Limit < 0x1000) {
-			gSsdt = sdt;
-		} else {
-			gSsdt = NULL;
-			return;
-		}
 	}
+	/* `table` is the KiServiceTable array itself (not an SDT descriptor). */
+	gFakeSdt.ServiceTable = (ULONG *)table;
+	gFakeSdt.Count = NULL;
+	gFakeSdt.Limit = 0x2000;
+	gFakeSdt.ArgumentTable = NULL;
+	gSsdt = &gFakeSdt;
 	gNtCreateUserProcess = (PVOID)win_ssdt_func("NtCreateUserProcess");
 	gNtResumeThread = (PVOID)win_ssdt_func("NtResumeThread");
 	gNtQueryInformationProcess = (PVOID)win_ssdt_func("NtQueryInformationProcess");
@@ -778,6 +849,27 @@ win_nt_init(void)
 		gNtReady = 1;
 }
 
+
+/* Convert a guest path (DOS "C:\..." or NT "\??\C:\...") to a UNICODE_STRING. */
+static int
+w_to_unicode(const char *p, UNICODE_STRING *out)
+{
+	char tmp[600];
+	const char *src = p;
+	if (p[0] != '\\' && p[0] != '\0' && p[1] == ':') {
+		tmp[0] = '\\'; tmp[1] = '?'; tmp[2] = '?'; tmp[3] = '\\';
+		size_t l = strlen(p);
+		if (l > sizeof(tmp) - 6)
+			l = sizeof(tmp) - 6;
+		memcpy(tmp + 4, p, l);
+		tmp[4 + l] = '\0';
+		src = tmp;
+	}
+	ANSI_STRING as;
+	RtlInitAnsiString(&as, src);
+	return NT_SUCCESS(RtlAnsiStringToUnicodeString(out, &as, TRUE));
+}
+
 static int32_t
 w_read_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off, uint8_t *buf, size_t len)
 {
@@ -786,12 +878,10 @@ w_read_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off, uint8_t *
 	if (ev_path(path, plen, p, sizeof(p)) < 0)
 		return -22;
 	UNICODE_STRING up;
-	ANSI_STRING as;
 	OBJECT_ATTRIBUTES oa;
 	IO_STATUS_BLOCK iosb;
 	HANDLE h = NULL;
-	RtlInitAnsiString(&as, p);
-	if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&up, &as, TRUE)))
+	if (!w_to_unicode(p, &up))
 		return -12;
 	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 	NTSTATUS st = ZwCreateFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
@@ -817,12 +907,10 @@ w_write_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off, const ui
 	if (ev_path(path, plen, p, sizeof(p)) < 0)
 		return -22;
 	UNICODE_STRING up;
-	ANSI_STRING as;
 	OBJECT_ATTRIBUTES oa;
 	IO_STATUS_BLOCK iosb;
 	HANDLE h = NULL;
-	RtlInitAnsiString(&as, p);
-	if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&up, &as, TRUE)))
+	if (!w_to_unicode(p, &up))
 		return -12;
 	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 	NTSTATUS st = ZwCreateFile(&h, FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
@@ -849,12 +937,10 @@ w_stat_file(void *ctx, const uint8_t *path, size_t plen, uint64_t *size, uint32_
 	if (ev_path(path, plen, p, sizeof(p)) < 0)
 		return -22;
 	UNICODE_STRING up;
-	ANSI_STRING as;
 	OBJECT_ATTRIBUTES oa;
 	IO_STATUS_BLOCK iosb;
 	HANDLE h = NULL;
-	RtlInitAnsiString(&as, p);
-	if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&up, &as, TRUE)))
+	if (!w_to_unicode(p, &up))
 		return -12;
 	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 	NTSTATUS st = ZwCreateFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, NULL,
@@ -895,13 +981,10 @@ w_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out, size_t cap
 	if (cap < 4)
 		return -22;
 	UNICODE_STRING up;
-	ANSI_STRING as;
 	OBJECT_ATTRIBUTES oa;
 	IO_STATUS_BLOCK iosb;
 	HANDLE h = NULL;
-	RtlInitAnsiString(&as, p + 0);
-	RtlInitAnsiString(&as, p);
-	if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&up, &as, TRUE)))
+	if (!w_to_unicode(p, &up))
 		return -12;
 	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 	NTSTATUS st = ZwCreateFile(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &iosb, NULL,
@@ -924,6 +1007,7 @@ w_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out, size_t cap
 			break;
 		BYTE *q = dbuf;
 		BOOLEAN more = TRUE;
+		BOOLEAN stop = FALSE;
 		while (more) {
 			FILE_DIRECTORY_INFORMATION *di = (FILE_DIRECTORY_INFORMATION *)q;
 			ULONG nl = di->FileNameLength / sizeof(WCHAR);
@@ -933,7 +1017,7 @@ w_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out, size_t cap
 				name[j] = (char)(di->FileName[j] & 0x7f);
 			name[j] = 0;
 			if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0 && j > 0) {
-				if (pos + 4 + j > cap) { more = FALSE; break; }
+				if (pos + 4 + j > cap) { more = FALSE; stop = TRUE; break; }
 				uint32_t l = (uint32_t)j;
 				memcpy(out + pos, &l, 4);
 				pos += 4;
@@ -946,6 +1030,8 @@ w_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out, size_t cap
 			else
 				q += di->NextEntryOffset;
 		}
+		if (stop)
+			break;
 	}
 	ExFreePoolWithTag(dbuf, 'PRVE');
 	ZwClose(h);
@@ -959,12 +1045,10 @@ static int32_t
 w_delete_one(const char *p)
 {
 	UNICODE_STRING up;
-	ANSI_STRING as;
 	OBJECT_ATTRIBUTES oa;
 	IO_STATUS_BLOCK iosb;
 	HANDLE h = NULL;
-	RtlInitAnsiString(&as, p);
-	if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&up, &as, TRUE)))
+	if (!w_to_unicode(p, &up))
 		return -12;
 	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 	NTSTATUS st = ZwCreateFile(&h, DELETE | SYNCHRONIZE, &oa, &iosb, NULL,
@@ -1175,6 +1259,8 @@ w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	al.Attributes[0].ValuePtr = uimage.Buffer;
 
 	HANDLE hp = NULL, ht = NULL;
+	/* Initial thread is created suspended; the 7th/8th args are process/thread
+	 * create flags and the initial thread flags (THREAD_CREATE_FLAGS_CREATE_SUSPENDED = 1). */
 	NTSTATUS st = gNtCreateUserProcess(&hp, &ht, 0x1fffff, 0x1fffff, NULL, NULL, 0, 1,
 		params, &ci, &al);
 	ExFreePoolWithTag(params, 'PRVE');
@@ -1256,8 +1342,16 @@ static int32_t
 w_proc_kill(void *ctx, uint64_t pid)
 {
 	(void)ctx;
-	(void)pid;
-	return -38;
+	WPROC *p = NULL;
+	for (int i = 0; i < EVPROC_MAX; i++)
+		if (wprocs[i].used && wprocs[i].pid == pid) { p = &wprocs[i]; break; }
+	if (!p)
+		return -3;
+	if (!p->handle || !gNtTerminateProcess)
+		return -38;
+	/* NtTerminateProcess(handle, exit status) */
+	gNtTerminateProcess((HANDLE)p->handle, (NTSTATUS)0xC000013A);
+	return 0;
 }
 
 static struct FileOpsTable sEvrpOps = {
@@ -1328,13 +1422,31 @@ static void run_device(struct HalCtx *c, u16 did)
 			}
 			if (port > 0 && !sEvrpStarted) {
 				win_nt_init();
-				if (virtio_rpc_init(&sEvrpOps, (const uint8_t *)"windows",
+				sEvHalCtx = *c;
+				sEvBars = bars;
+				sEvHal = sHal;
+				sEvHal.ctx = &sEvHalCtx;
+				/* Point the running serial device at the persistent HalTable. */
+				virtio_serial_shutdown();
+				int32_t irc = virtio_serial_init_pci(&sEvHal, &sEvBars);
+				if (irc == 0) {
+					for (int i = 0; i < 2000; i++) {
+						virtio_serial_poll();
+						port = virtio_serial_port();
+						if (port > 0)
+							break;
+						h_delay_us(c, 1000);
+					}
+				}
+				if (irc == 0 && port > 0 &&
+				    virtio_rpc_init(&sEvrpOps, (const uint8_t *)"windows",
 					(const uint8_t *)"fileos-windows-1") == 0) {
 					HANDLE th = NULL;
 					if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
 						NULL, NULL, ev_rpc_thread, NULL))) {
 						ZwClose(th);
 						sEvrpStarted = 1;
+						sEvKeepBars = 1;
 						ev_report("rpc server running on port %d\n", (int)port);
 					}
 				} else {
@@ -1402,7 +1514,8 @@ static void run_device(struct HalCtx *c, u16 did)
 			(unsigned)did, (unsigned long long)r.guest_cid, (int)r.state,
 			(int)r.send_rc, (int)r.recv_rc, r.data, r.pass ? "PASS" : "FAIL");
 	}
-	unmap_bars(c);
+	if (!sEvKeepBars)
+		unmap_bars(c);
 }
 
 static void run_all(void)
