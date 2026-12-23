@@ -373,7 +373,14 @@ ops_list_dir(void *ctx, const uint8_t *path, size_t plen, uint8_t *out, size_t c
 	uio.uio_segflg = UIO_SYSSPACE;
 	uio.uio_offset = 0;
 	eof = 0;
-	error = fop_readdir(vp, &uio, kcred, &eof, NULL, 0);
+	/* ufs_readdir asserts the vnode is read-locked (RW_READ_HELD(&ip->i_rwlock)). */
+	{
+		int lock = VOP_RWLOCK(vp, V_WRITELOCK_FALSE, NULL);
+
+		error = fop_readdir(vp, &uio, kcred, &eof, NULL, 0);
+		if (lock != -1)
+			VOP_RWUNLOCK(vp, lock, NULL);
+	}
 	VN_RELE(vp);
 	if (error != 0) {
 		kmem_free(dbuf, 8192);
