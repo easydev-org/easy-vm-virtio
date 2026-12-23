@@ -65,6 +65,24 @@ ls.listen(1)
 CPU = ("Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,-pdpe1gb,"
        "+invtsc,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+fma,+bmi1,+bmi2,+smep,+xsave,"
        "+xsaveopt,+xgetbv1,+movbe,+rdrand,check")
+which = os.environ.get('EVCORE_EXTRA', 'input,p9,scsi,gpu,snd').split(',')
+if os.environ.get('EVCORE_OLDONLY') == '1':
+    which = []
+extra_devs = []
+if 'input' in which:
+    extra_devs += ["-device", "virtio-keyboard-pci,disable-legacy=on"]
+if 'p9' in which:
+    extra_devs += ["-fsdev", "local,path=%s,security_model=none,id=p9dev" % share,
+                   "-device", "virtio-9p-pci-non-transitional,fsdev=p9dev,mount_tag=evtest"]
+if 'scsi' in which:
+    extra_devs += ["-device", "virtio-scsi-pci-non-transitional,id=scsi0",
+                   "-drive", "file=%s,if=none,format=raw,id=sd0" % scsi,
+                   "-device", "scsi-hd,drive=sd0,bus=scsi0.0"]
+if 'gpu' in which:
+    extra_devs += ["-device", "virtio-gpu-pci,disable-legacy=on"]
+if 'snd' in which:
+    extra_devs += ["-audiodev", "none,id=a0",
+                   "-device", "virtio-sound-pci,audiodev=a0,disable-legacy=on"]
 cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off", "-m", "12288",
        "-cpu", CPU, "-smp", "4,sockets=1,dies=1,cores=4,threads=1",
        "-drive", "if=pflash,format=raw,readonly=on,file=%s" % rom,
@@ -79,15 +97,7 @@ cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off", "-m", "1228
        "-chardev", "socket,id=vser0,path=%s,server=off" % vser,
        "-device", "virtio-serial-pci-non-transitional",
        "-device", "virtserialport,chardev=vser0,name=fileos",
-       "-device", "virtio-keyboard-pci,disable-legacy=on",
-       "-fsdev", "local,path=%s,security_model=none,id=p9dev" % share,
-       "-device", "virtio-9p-pci-non-transitional,fsdev=p9dev,mount_tag=evtest",
-       "-device", "virtio-scsi-pci-non-transitional,id=scsi0",
-       "-drive", "file=%s,if=none,format=raw,id=sd0" % scsi,
-       "-device", "scsi-hd,drive=sd0,bus=scsi0.0",
-       "-device", "virtio-gpu-pci,disable-legacy=on",
-       "-audiodev", "none,id=a0",
-       "-device", "virtio-sound-pci,audiodev=a0,disable-legacy=on",
+       *extra_devs,
        # OpenCore ESP and macOS disk stay transitional so the kext ignores them
        "-drive", "file=%s,format=raw,if=none,id=oc" % boot,
        "-device", "virtio-blk-pci,drive=oc,bootindex=0",
@@ -116,9 +126,10 @@ def acceptor():
 threading.Thread(target=acceptor, daemon=True).start()
 
 keys = ['BLK_TEST PASS', 'RNG_TEST PASS', 'BALLOON_TEST PASS',
-        'NET_TEST PASS', 'SERIAL_TEST PASS',
-        'INPUT_TEST PASS', 'P9_TEST PASS', 'SCSI_TEST PASS',
-        'GPU_TEST PASS', 'SND_TEST PASS']
+        'NET_TEST PASS', 'SERIAL_TEST PASS']
+KMAP = {'input': 'INPUT_TEST PASS', 'p9': 'P9_TEST PASS', 'scsi': 'SCSI_TEST PASS',
+        'gpu': 'GPU_TEST PASS', 'snd': 'SND_TEST PASS'}
+keys += [KMAP[w] for w in which]
 ok = False
 try:
     deadline = time.time() + seconds
