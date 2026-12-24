@@ -11,11 +11,11 @@ grep -q '^device evcore' /usr/src/sys/conf/files || echo 'device evcore {}' >> /
 grep -q 'attach.*evcore at pci' /usr/src/sys/dev/pci/files.pci || \
     printf '\nattach\tevcore at pci\nfile\tdev/pci/evcore.c\t\tevcore\n' >> /usr/src/sys/dev/pci/files.pci
 awk 'BEGIN{n=split("inteldrm intagp radeondrm amdgpu iwm iwx athn rtw rtwn bwfm ath uvideo utvfu virtio vioblk vio viomb viornd vioscsi vmmci viocon viogpu",a," ");for(i=1;i<=n;i++)b[a[i]]=1} {line=$0; if (line ~ /^[ \t]*#/ || NF<3) {print line; next} if ($2=="at") {dd=$1; pp=$3; sub(/[0-9?*]+$/,"",dd); sub(/[0-9?*]+$/,"",pp); if (dd in b || pp in b) {print "#" line; next}} print line} END{print ""; print "option MULTIPROCESSOR"; print "cpu* at mainbus?"; print "evcore* at pci?"}' /usr/src/sys/arch/amd64/conf/GENERIC > /usr/src/sys/arch/amd64/conf/EASYFSMOD_MP
-# Register evblk in bdevsw (last slot) so /dev/evblk0 (block) works.
+# Register evblk in bdevsw slot 19 (was the unused RAIDframe placeholder).
 CONFC=/usr/src/sys/arch/amd64/amd64/conf.c
 if ! grep -q evblk_open "$CONFC"; then
     sed -i 's#\tbdev_notdef(),\t\t\t/\* 19 was: RAIDframe disk driver \*/#\t{ evblk_open, evblk_close, evblk_strategy, evblk_ioctl, evblk_dump, evblk_size, D_DISK }, /* 19: evblk */#' "$CONFC"
-    grep -q '^extern int evblk_open' "$CONFC" || cat >> "$CONFC" <<'EOF'
+    cat >> "$CONFC" <<'EOF'
 /* evcore real virtio-blk block device (prototypes) */
 int evblk_open(dev_t, int, int, struct proc *);
 int evblk_close(dev_t, int, int, struct proc *);
