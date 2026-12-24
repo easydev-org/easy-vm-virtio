@@ -1296,12 +1296,8 @@ evblk_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct proc *p)
 		((struct partinfo *)data)->disklab = lp;
 		((struct partinfo *)data)->part = &lp->d_partitions[DISKPART(dev)];
 		return (0);
-	case DIOCGDVLABEL:
 	case DIOCGPDINFO:
 		*(struct disklabel *)data = *lp;
-		return (0);
-	case DIOCGFLAGS:
-		*(u_int *)data = 0;
 		return (0);
 	default:
 		return (ENOTTY);
