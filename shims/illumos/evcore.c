@@ -84,16 +84,6 @@ struct evcore_state {
 	int attached;
 	int stopped;
 	int poll_exited;
-	int blk_mode;
-	int input_mode;
-	int p9_mode;
-	int scsi_mode;
-	int gpu_mode;
-	int snd_mode;
-	int vsock_mode;
-	int rng_mode;
-	int balloon_mode;
-	int net_mode;
 	int port;
 	ddi_taskq_t *tq;
 	kmutex_t lock;
@@ -1451,7 +1441,9 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	vid = pci_config_get16(st->pci_h, PCI_CONF_VENID);
 	did = pci_config_get16(st->pci_h, PCI_CONF_DEVID);
 	dev_err(dip, CE_NOTE, "vendor=%x device=%x", vid, did);
-	if (vid != 0x1af4 || did < 0x1040 || did > 0x107f) {
+	/* evcore only claims the virtio-serial (EVRP) function; every other virtio
+	 * function (blk/net/rng/...) stays with the OS's native drivers. */
+	if (vid != 0x1af4 || did != 0x1043) {
 		pci_config_teardown(&st->pci_h);
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_FAILURE);
@@ -1484,215 +1476,6 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	bzero(&bars, sizeof (bars));
 	for (i = 0; i < EVCORE_BARS; i++)
 		bars.bases[i] = (size_t)st->bars[i].va;
-
-	if (did == 0x1042) {
-		struct EvBlkTest t;
-
-		ev_blk_selftest(&st->hal, &bars, "BLK-WRITE-TEST-ILLUMOS", &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_blk_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "blk cap=%llu blksize=%u feats=0x%llx",
-		    (unsigned long long)t.cap, t.blksize, (unsigned long long)t.feats);
-		dev_err(dip, CE_NOTE, "blk read0=%d write=%d flush=%d readback=%d data=%.24s",
-		    t.rn, t.wn, t.fl, t.rn2, t.data);
-		dev_err(dip, CE_NOTE, t.pass ? "BLK_TEST PASS" : "BLK_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->blk_mode = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
-
-	if (did == 0x1044) {
-		struct EvRngTest t;
-
-		ev_rng_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_rng_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "rng feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x",
-		    (unsigned long long)t.feats, t.n1, t.n2,
-		    t.data[0], t.data[1], t.data[2], t.data[3]);
-		dev_err(dip, CE_NOTE, t.pass ? "RNG_TEST PASS" : "RNG_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->rng_mode = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
-
-	if (did == 0x1045) {
-		struct EvBalloonTest t;
-
-		ev_balloon_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_balloon_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "balloon feats=0x%llx num=%u inf=%d actual_inf=%u def=%d actual_def=%u",
-		    (unsigned long long)t.feats, t.num_pages, t.inf_rc, t.actual_after_inf,
-		    t.def_rc, t.actual_after_def);
-		dev_err(dip, CE_NOTE, t.pass ? "BALLOON_TEST PASS" : "BALLOON_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->balloon_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
-
-	if (did == 0x1041) {
-		struct EvNetTest t;
-
-		ev_net_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_net_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "net feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d",
-		    (unsigned long long)t.feats, t.mac[0], t.mac[1], t.mac[2], t.mac[3], t.mac[4], t.mac[5],
-		    t.link_up, t.tx_rc, t.rx_rc);
-		dev_err(dip, CE_NOTE, t.pass ? "NET_TEST PASS" : "NET_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->net_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
-
-	if (did == 0x1052) {
-		struct EvInputTest t;
-
-		ev_input_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_input_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "input name=\"%s\" has_key=%d feats=0x%llx",
-		    t.name, t.has_key, (unsigned long long)t.feats);
-		dev_err(dip, CE_NOTE, t.pass ? "INPUT_TEST PASS" : "INPUT_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->input_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
-	if (did == 0x1049) {
-		struct EvP9Test t;
-
-		ev_p9_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_p9_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "p9 tag=%s ver=%d attach=%d read=%d data=%.31s",
-		    t.tag, t.ver_rc, t.attach_rc, t.read_rc, t.data);
-		dev_err(dip, CE_NOTE, t.pass ? "P9_TEST PASS" : "P9_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->p9_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
-	if (did == 0x1048) {
-		struct EvScsiTest t;
-
-		ev_scsi_selftest(&st->hal, &bars, "SCSI-WRITE-TEST-ILLUMOS", &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_scsi_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s",
-		    t.tur_rc, t.inq_rc, t.cap_rc, t.last_lba, t.block_len, t.write_rc,
-		    t.read_rc, t.data);
-		dev_err(dip, CE_NOTE, t.pass ? "SCSI_TEST PASS" : "SCSI_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->scsi_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
-	if (did == 0x1050) {
-		struct EvGpuTest t;
-
-		ev_gpu_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_gpu_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "gpu disp=%ux%u fb=%ux%u flush=%d",
-		    t.disp_w, t.disp_h, t.width, t.height, t.flush_rc);
-		dev_err(dip, CE_NOTE, t.pass ? "GPU_TEST PASS" : "GPU_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->gpu_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
-	if (did == 0x1059) {
-		struct EvSndTest t;
-
-		ev_snd_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_snd_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "snd streams=%u dir=%u setup=%d play=%d",
-		    t.streams, t.direction, t.setup_rc, t.play_rc);
-		dev_err(dip, CE_NOTE, t.pass ? "SND_TEST PASS" : "SND_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->snd_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
-	if (did == 0x1053) {
-		struct EvVsockTest t;
-
-		ev_vsock_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_vsock_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "vsock cid=%llu state=%d send=%d recv=%d data=%.32s",
-		    (unsigned long long)t.guest_cid, t.state, t.send_rc, t.recv_rc, t.data);
-		dev_err(dip, CE_NOTE, t.pass ? "VSOCK_TEST PASS" : "VSOCK_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->vsock_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
 
 	rc = virtio_serial_init_pci(&st->hal, &bars);
 	if (rc != 0) {
@@ -1755,23 +1538,6 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		return (DDI_FAILURE);
 	st = &evcore_states[inst];
 	mutex_enter(&evcore_attach_lock);
-	if (st->blk_mode || st->rng_mode || st->balloon_mode || st->net_mode ||
-	    st->input_mode || st->p9_mode || st->scsi_mode || st->gpu_mode ||
-	    st->snd_mode || st->vsock_mode) {
-		st->blk_mode = 0;
-		st->input_mode = 0;
-		st->p9_mode = 0;
-		st->scsi_mode = 0;
-		st->gpu_mode = 0;
-		st->snd_mode = 0;
-		st->vsock_mode = 0;
-		st->rng_mode = 0;
-		st->balloon_mode = 0;
-		st->net_mode = 0;
-		evcore_ndev--;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
 	if (st->attached) {
 		/*
 		 * The EVRP RPC server is running on this device: refuse detach so the poll
