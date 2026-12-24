@@ -1385,14 +1385,6 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	return (0);
 }
 
-static void
-evblk_detach(struct evcore_softc *sc)
-{
-	if (sc->blk_inst >= 0) {
-		virtio_blk_shutdown_inst(sc->blk_inst);
-		sc->blk_inst = -1;
-	}
-}
 
 /* ---- real virtio-net network interface (OpenBSD arpcom/ifnet) ---- */
 
@@ -1617,22 +1609,6 @@ evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
 	return (0);
 }
 
-static void
-evnet_detach(struct evcore_softc *sc)
-{
-	struct ifnet *ifp = &sc->net_ac.ac_if;
-	int i;
-
-	sc->net_stop = 1;
-	for (i = 0; i < 200 && !sc->net_done && sc->net_proc != NULL; i++)
-		tsleep_nsec(sc, PWAIT, "evnetw", 1000000);
-	ether_ifdetach(ifp);
-	if_detach(ifp);
-	if (sc->net_inst >= 0) {
-		virtio_net_shutdown_inst(sc->net_inst);
-		sc->net_inst = -1;
-	}
-}
 
 /* ---- polling kthread ---- */
 
