@@ -56,6 +56,21 @@
 #include <sys/vfs_opreg.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/buf.h>
+#include <sys/open.h>
+#include <sys/stat.h>
+#include <sys/gld.h>
+#include <sys/dlpi.h>
+#include <sys/ethernet.h>
+#include <sys/mac.h>
+#include <sys/stream.h>
+#include <sys/strsun.h>
+#include <sys/strsubr.h>
+#include <sys/note.h>
+#include <sys/kstat.h>
+#include <sys/dkio.h>
+#include <sys/fs/dv_node.h>
+#include <sys/disp.h>
 
 #include "evcore_abi.h"
 
@@ -99,9 +114,46 @@ struct evcore_state {
 	kmutex_t lock;
 	kcondvar_t cv;
 	struct HalTable hal;
+
+	/* Real virtio-blk block device (cb_ops + bdevsw node) */
+	int blk_inst;
+	int blk_unit;
+	kmutex_t blk_mtx;
+	dev_t blk_dev;
+	/* Real virtio-net GLD MAC */
+	int net_inst;
+	gld_mac_info_t *net_mac;
+	kmutex_t net_mtx;
+	uint8_t net_addr[ETHERADDRL];
+	uint8_t net_bcast[ETHERADDRL];
+	int net_started;
+	uint64_t net_ipackets, net_opackets, net_ibytes, net_obytes;
+	kcondvar_t net_cv;
+	int net_stopped;
 };
 
 static struct evcore_state evcore_states[EVCORE_MAX];
+
+/* Real block/network device entry points. */
+static int evblk_open(dev_t *, int, int, struct cred *);
+static int evblk_close(dev_t, int, int, struct cred *);
+static int evblk_strategy(struct buf *);
+static int evblk_read(dev_t, struct uio *, enum cred_amt);
+static int evblk_write(dev_t, struct uio *, enum cred_amt);
+static int evblk_ioctl(dev_t, int, intptr_t, int, struct cred *, int *);
+static int evblk_attach(struct evcore_state *st, struct BarMap *bars);
+static void evblk_detach(struct evcore_state *st);
+static int evnet_attach(struct evcore_state *st, struct BarMap *bars);
+static void evnet_detach(struct evcore_state *st);
+static int evnet_gld_reset(gld_mac_info_t *);
+static int evnet_gld_start(gld_mac_info_t *);
+static int evnet_gld_stop(gld_mac_info_t *);
+static int evnet_gld_setmac(gld_mac_info_t *, unsigned char *);
+static int evnet_gld_send(gld_mac_info_t *, mblk_t *, uint32_t);
+static int evnet_gld_promisc(gld_mac_info_t *, int);
+static int evnet_gld_stats(gld_mac_info_t *, uint32_t *);
+static int evnet_gld_mcast(gld_mac_info_t *, uint32_t, const unsigned char *);
+static void evnet_poll(void *arg);
 static int evcore_ndev;
 /* Serialises attach()/detach(): devfsadm and add_drv can probe/attach concurrently. */
 static kmutex_t evcore_attach_lock;
@@ -1129,6 +1181,462 @@ static struct FileOpsTable evcore_ops = {
 	.shutdown = ops_shutdown,
 };
 
+
+/* ---- real virtio-blk block device (cb_ops, major/minor nodes) ---- */
+
+static int evblk_next_unit;
+static struct evcore_state *evblk_by_unit[EVCORE_MAX];
+
+static struct evcore_state *
+evblk_sc(dev_t dev)
+{
+	int u = getminor(dev);
+
+	if (u >= 0 && u < EVCORE_MAX)
+		return (evblk_by_unit[u]);
+	return (NULL);
+}
+
+static int
+evblk_open(dev_t *devp, int flag, int otyp, struct cred *credp)
+{
+	struct evcore_state *st = evblk_sc(*devp);
+
+	if (st == NULL || st->blk_inst < 0)
+		return (ENXIO);
+	return (0);
+}
+
+static int
+evblk_close(dev_t dev, int flag, int otyp, struct cred *credp)
+{
+	(void)dev; (void)flag; (void)otyp; (void)credp;
+	return (0);
+}
+
+static void
+evblk_minphys(struct buf *bp)
+{
+	if (bp->b_bcount > maxphys)
+		bp->b_bcount = maxphys;
+}
+
+static int
+evblk_strategy(struct buf *bp)
+{
+	struct evcore_state *st = evblk_sc(bp->b_edev);
+	offset_t off;
+	uint64_t cap;
+	size_t nbytes;
+	int rc;
+
+	if (st == NULL || st->blk_inst < 0) {
+		bp->b_error = ENXIO;
+		bp->b_flags |= B_ERROR;
+		goto done;
+	}
+	cap = virtio_blk_capacity_inst(st->blk_inst) * 512ULL;
+	off = (offset_t)bp->b_blkno * DEV_BSIZE;
+	if (off < 0 || (uint64_t)off >= cap) {
+		bp->b_error = EINVAL;
+		bp->b_flags |= B_ERROR;
+		goto done;
+	}
+	nbytes = MIN((size_t)bp->b_bcount, (size_t)(cap - (uint64_t)off));
+	bp_mapin(bp);
+	mutex_enter(&st->blk_mtx);
+	if (bp->b_flags & B_READ)
+		rc = virtio_blk_read_inst(st->blk_inst, (uint64_t)off / 512,
+		    (uint8_t *)bp->b_un.b_addr, nbytes);
+	else
+		rc = virtio_blk_write_inst(st->blk_inst, (uint64_t)off / 512,
+		    (const uint8_t *)bp->b_un.b_addr, nbytes);
+	mutex_exit(&st->blk_mtx);
+	if (rc != (int)nbytes) {
+		bp->b_error = EIO;
+		bp->b_flags |= B_ERROR;
+		bp->b_resid = bp->b_bcount;
+	} else {
+		bp->b_resid = bp->b_bcount - nbytes;
+	}
+done:
+	biodone(bp);
+	return (0);
+}
+
+static int
+evblk_read(dev_t dev, struct uio *uiop, cred_t *credp)
+{
+	(void)credp;
+	return (physio(evblk_strategy, NULL, dev, B_READ, evblk_minphys, uiop));
+}
+
+static int
+evblk_write(dev_t dev, struct uio *uiop, cred_t *credp)
+{
+	(void)credp;
+	return (physio(evblk_strategy, NULL, dev, B_WRITE, evblk_minphys, uiop));
+}
+
+static int
+evblk_ioctl(dev_t dev, int cmd, intptr_t arg, int mode, cred_t *credp, int *rvalp)
+{
+	struct evcore_state *st = evblk_sc(dev);
+	uint64_t cap;
+
+	(void)credp; (void)rvalp;
+	if (st == NULL || st->blk_inst < 0)
+		return (ENXIO);
+	cap = virtio_blk_capacity_inst(st->blk_inst);
+	switch (cmd) {
+	case DKIOCINFO: {
+		struct dk_cinfo ci;
+		bzero(&ci, sizeof (ci));
+		ci.dki_ctype = DKC_SCSI_CCS;
+		ci.dki_cnum = ddi_driver_major(st->dip);
+		ci.dki_addr = 0;
+		ci.dki_space = 0;
+		ci.dki_prio = 0;
+		ci.dki_vec = 0;
+		(void) strcpy(ci.dki_unit, "evblk");
+		ci.dki_slave = st->blk_unit;
+		ci.dki_partition = 0;
+		ci.dki_maxtransfer = maxphys / DEV_BSIZE;
+		if (ddi_copyout(&ci, (void *)arg, sizeof (ci), mode) != 0)
+			return (EFAULT);
+		return (0);
+	}
+	case DKIOCGMEDIAINFO: {
+		struct dk_minfo mi;
+		bzero(&mi, sizeof (mi));
+		mi.dki_media_type = DK_FIXED_DISK;
+		mi.dki_lbsize = 512;
+		mi.dki_capacity = cap;
+		if (ddi_copyout(&mi, (void *)arg, sizeof (mi), mode) != 0)
+			return (EFAULT);
+		return (0);
+	}
+	case DKIOCGGEOM: {
+		struct dk_geom g;
+		bzero(&g, sizeof (g));
+		g.dkg_ncyl = (uint16_t)(cap / (63 * 16));
+		g.dkg_nhead = 16;
+		g.dkg_nsect = 63;
+		g.dkg_intrlv = 0;
+		g.dkg_rpm = 7200;
+		g.dkg_pcyl = g.dkg_ncyl;
+		if (ddi_copyout(&g, (void *)arg, sizeof (g), mode) != 0)
+			return (EFAULT);
+		return (0);
+	}
+	case DKIOCFLUSHWRITECACHE:
+		mutex_enter(&st->blk_mtx);
+		(void) virtio_blk_flush_inst(st->blk_inst);
+		mutex_exit(&st->blk_mtx);
+		return (0);
+	default:
+		return (ENOTTY);
+	}
+}
+
+static struct cb_ops evblk_cb_ops = {
+	.cb_open = evblk_open,
+	.cb_close = evblk_close,
+	.cb_strategy = evblk_strategy,
+	.cb_print = nodev,
+	.cb_dump = nodev,
+	.cb_read = evblk_read,
+	.cb_write = evblk_write,
+	.cb_ioctl = evblk_ioctl,
+	.cb_devmap = nodev,
+	.cb_mmap = nodev,
+	.cb_segmap = nodev,
+	.cb_chpoll = nochpoll,
+	.cb_prop_op = ddi_prop_op,
+	.cb_str = NULL,
+	.cb_flag = D_MP,
+	.cb_rev = CB_REV,
+	.cb_aread = nodev,
+	.cb_awrite = nodev,
+};
+
+static int
+evblk_attach(struct evcore_state *st, struct BarMap *bars)
+{
+	int inst, rc;
+	char name[32];
+	dev_t dev;
+	uint64_t cap;
+
+	inst = virtio_blk_alloc_inst();
+	if (inst < 0)
+		return (-1);
+	st->blk_inst = inst;
+	rc = virtio_blk_init_pci_inst(inst, &st->hal, bars);
+	if (rc != 0) {
+		dev_err(st->dip, CE_WARN, "virtio_blk_init_pci_inst failed rc=%d", rc);
+		virtio_blk_free_inst(inst);
+		st->blk_inst = -1;
+		return (-1);
+	}
+	cap = virtio_blk_capacity_inst(inst);
+	if (cap == 0) {
+		virtio_blk_shutdown_inst(inst);
+		st->blk_inst = -1;
+		return (-1);
+	}
+	mutex_init(&st->blk_mtx, NULL, MUTEX_DRIVER, NULL);
+	st->blk_unit = evblk_next_unit++;
+	if (st->blk_unit < EVCORE_MAX)
+		evblk_by_unit[st->blk_unit] = st;
+	(void) snprintf(name, sizeof (name), "evblk%d", st->blk_unit);
+	if (ddi_create_minor_node(st->dip, name, S_IFBLK, st->blk_unit,
+	    DDI_NT_BLOCK, 0) != DDI_SUCCESS) {
+		dev_err(st->dip, CE_WARN, "ddi_create_minor_node(%s) failed", name);
+		return (-1);
+	}
+	(void) snprintf(name, sizeof (name), "evblk%d,raw", st->blk_unit);
+	(void) ddi_create_minor_node(st->dip, name, S_IFCHR, st->blk_unit,
+	    DDI_NT_BLOCK_CHAN, 0);
+	dev = makedevice(ddi_driver_major(st->dip), st->blk_unit);
+	st->blk_dev = dev;
+	dev_err(st->dip, CE_NOTE, "virtio-blk evblk%d cap=%llu bs=%u inst=%d",
+	    st->blk_unit, (unsigned long long)cap,
+	    virtio_blk_block_size_inst(inst), inst);
+	return (0);
+}
+
+static void
+evblk_detach(struct evcore_state *st)
+{
+	if (st->blk_inst >= 0) {
+		virtio_blk_shutdown_inst(st->blk_inst);
+		st->blk_inst = -1;
+	}
+}
+
+/* ---- real virtio-net interface (GLD MAC) ---- */
+
+static int evnet_next_unit;
+
+static int
+evnet_gld_reset(gld_mac_info_t *macp)
+{
+	return (GLD_SUCCESS);
+}
+
+static int
+evnet_gld_start(gld_mac_info_t *macp)
+{
+	struct evcore_state *st = (struct evcore_state *)macp->gldm_private;
+
+	if (st == NULL)
+		return (GLD_FAILURE);
+	st->net_started = 1;
+	if (virtio_net_link_up_inst(st->net_inst))
+		gld_linkstate(macp, GLD_LINKSTATE_UP);
+	else
+		gld_linkstate(macp, GLD_LINKSTATE_DOWN);
+	return (GLD_SUCCESS);
+}
+
+static int
+evnet_gld_stop(gld_mac_info_t *macp)
+{
+	struct evcore_state *st = (struct evcore_state *)macp->gldm_private;
+
+	if (st != NULL)
+		st->net_started = 0;
+	return (GLD_SUCCESS);
+}
+
+static int
+evnet_gld_setmac(gld_mac_info_t *macp, unsigned char *ep)
+{
+	return (GLD_SUCCESS);
+}
+
+static int
+evnet_gld_send(gld_mac_info_t *macp, mblk_t *mp, uint32_t vtag)
+{
+	struct evcore_state *st = (struct evcore_state *)macp->gldm_private;
+	uint8_t frame[2048];
+	size_t len = 0;
+	mblk_t *bp;
+	int rc;
+
+	(void)vtag;
+	if (st == NULL || st->net_inst < 0)
+		return (GLD_FAILURE);
+	for (bp = mp; bp != NULL && len < sizeof (frame); bp = bp->b_cont) {
+		size_t n = MIN((size_t)MBLKL(bp), sizeof (frame) - len);
+		bcopy(bp->b_rptr, frame + len, n);
+		len += n;
+	}
+	if (len < ETHERHDRSIZE || len > sizeof (frame))
+		return (GLD_FAILURE);
+	mutex_enter(&st->net_mtx);
+	rc = virtio_net_tx_inst(st->net_inst, frame, len);
+	mutex_exit(&st->net_mtx);
+	if (rc < 0)
+		return (GLD_FAILURE);
+	st->net_opackets++;
+	st->net_obytes += len;
+	return (GLD_SUCCESS);
+}
+
+static int
+evnet_gld_promisc(gld_mac_info_t *macp, int flags)
+{
+	return (GLD_SUCCESS);
+}
+
+static int
+evnet_gld_stats(gld_mac_info_t *macp, uint32_t *stats)
+{
+	/* GLD passes struct gld_stats * (not uint32_t *); update the counters. */
+	struct gld_stats *gs = (struct gld_stats *)stats;
+	struct evcore_state *st = (struct evcore_state *)macp->gldm_private;
+
+	if (st == NULL)
+		return (GLD_FAILURE);
+	gs->glds_pktxmt64 = st->net_opackets;
+	gs->glds_pktrcv64 = st->net_ipackets;
+	gs->glds_bytexmt64 = st->net_obytes;
+	gs->glds_bytercv64 = st->net_ibytes;
+	gs->glds_speed = 10000000000ULL;
+	gs->glds_duplex = GLD_DUPLEX_FULL;
+	gs->glds_media = GLDM_TP;
+	return (GLD_SUCCESS);
+}
+
+static int
+evnet_gld_mcast(gld_mac_info_t *macp, uint32_t flag, const unsigned char *ep)
+{
+	return (GLD_SUCCESS);
+}
+
+static void
+evnet_poll(void *arg)
+{
+	struct evcore_state *st = arg;
+	uint8_t *buf;
+
+	buf = kmem_alloc(2048, KM_SLEEP);
+	while (!st->net_stopped) {
+		int n;
+
+		if (st->net_inst >= 0 && st->net_started) {
+			for (;;) {
+				mblk_t *mp;
+
+				mutex_enter(&st->net_mtx);
+				n = virtio_net_rx_inst(st->net_inst, buf, 2048);
+				mutex_exit(&st->net_mtx);
+				if (n <= 0)
+					break;
+				mp = allocb(n, BPRI_MED);
+				if (mp == NULL)
+					continue;
+				bcopy(buf, mp->b_wptr, n);
+				mp->b_wptr += n;
+				st->net_ipackets++;
+				st->net_ibytes += n;
+				gld_recv(st->net_mac, mp);
+			}
+		}
+		delay(drv_usectohz(1000));
+	}
+	kmem_free(buf, 2048);
+}
+
+static int
+evnet_attach(struct evcore_state *st, struct BarMap *bars)
+{
+	gld_mac_info_t *macp;
+	uint8_t mac[ETHERADDRL];
+	int inst, rc;
+	char name[32];
+
+	inst = virtio_net_alloc_inst();
+	if (inst < 0)
+		return (-1);
+	st->net_inst = inst;
+	rc = virtio_net_init_pci_inst(inst, &st->hal, bars);
+	if (rc != 0) {
+		dev_err(st->dip, CE_WARN, "virtio_net_init_pci_inst failed rc=%d", rc);
+		virtio_net_free_inst(inst);
+		st->net_inst = -1;
+		return (-1);
+	}
+	if (virtio_net_mac_inst(inst, mac) != 0 ||
+	    (mac[0] == 0 && mac[1] == 0 && mac[2] == 0 &&
+	     mac[3] == 0 && mac[4] == 0 && mac[5] == 0)) {
+		mac[0] = 0x52; mac[1] = 0x54; mac[2] = 0x00;
+		mac[3] = 0x12; mac[4] = 0x34; mac[5] = (uint8_t)(0x40 + inst);
+	}
+	mutex_init(&st->net_mtx, NULL, MUTEX_DRIVER, NULL);
+	memcpy(st->net_addr, mac, ETHERADDRL);
+	memset(st->net_bcast, 0xff, ETHERADDRL);
+	macp = gld_mac_alloc(st->dip);
+	if (macp == NULL) {
+		virtio_net_shutdown_inst(inst);
+		st->net_inst = -1;
+		return (-1);
+	}
+	macp->gldm_devinfo = st->dip;
+	macp->gldm_private = (caddr_t)st;
+	macp->gldm_vendor_addr = st->net_addr;
+	macp->gldm_broadcast_addr = st->net_bcast;
+	macp->gldm_ident = "evnet";
+	macp->gldm_type = DL_ETHER;
+	macp->gldm_minpkt = 0;
+	macp->gldm_maxpkt = ETHERMTU;
+	macp->gldm_addrlen = ETHERADDRL;
+	macp->gldm_saplen = -2;
+	macp->gldm_ppa = inst;
+	macp->gldm_capabilities = GLD_CAP_LINKSTATE;
+	macp->gldm_reset = evnet_gld_reset;
+	macp->gldm_start = evnet_gld_start;
+	macp->gldm_stop = evnet_gld_stop;
+	macp->gldm_set_mac_addr = evnet_gld_setmac;
+	macp->gldm_send = (int (*)())evnet_gld_send;
+	macp->gldm_set_promiscuous = evnet_gld_promisc;
+	macp->gldm_get_stats = (int (*)())evnet_gld_stats;
+	macp->gldm_ioctl = NULL;
+	macp->gldm_set_multicast = (int (*)())evnet_gld_mcast;
+	macp->gldm_intr = NULL;
+	macp->gldm_mctl = NULL;
+	st->net_mac = macp;
+	(void) snprintf(name, sizeof (name), "evnet%d", evnet_next_unit++);
+	rc = gld_register(st->dip, (char *)ddi_driver_name(st->dip), macp);
+	if (rc != DDI_SUCCESS) {
+		dev_err(st->dip, CE_WARN, "gld_register failed %d", rc);
+		gld_mac_free(macp);
+		st->net_mac = NULL;
+		virtio_net_shutdown_inst(inst);
+		st->net_inst = -1;
+		return (-1);
+	}
+	dev_err(st->dip, CE_NOTE, "virtio-net evcore%d mac=%02x:%02x:%02x:%02x:%02x:%02x inst=%d",
+	    macp->gldm_ppa, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], inst);
+	return (0);
+}
+
+static void
+evnet_detach(struct evcore_state *st)
+{
+	if (st->net_mac != NULL) {
+		(void) gld_unregister(st->net_mac);
+		gld_mac_free(st->net_mac);
+		st->net_mac = NULL;
+	}
+	if (st->net_inst >= 0) {
+		virtio_net_shutdown_inst(st->net_inst);
+		st->net_inst = -1;
+	}
+}
+
 /* ---- polling taskq ---- */
 
 /*
@@ -1442,6 +1950,8 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	st->instance = inst;
 	st->stopped = 0;
 	st->poll_exited = 0;
+	st->blk_inst = -1;
+	st->net_inst = -1;
 
 	if (pci_config_setup(dip, &st->pci_h) != DDI_SUCCESS) {
 		dev_err(dip, CE_WARN, "pci_config_setup failed");
@@ -1486,23 +1996,12 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		bars.bases[i] = (size_t)st->bars[i].va;
 
 	if (did == 0x1042) {
-		struct EvBlkTest t;
-
-		ev_blk_selftest(&st->hal, &bars, "BLK-WRITE-TEST-ILLUMOS", &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_blk_init_pci failed rc=%d", t.init_rc);
+		if (evblk_attach(st, &bars) != 0)
 			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "blk cap=%llu blksize=%u feats=0x%llx",
-		    (unsigned long long)t.cap, t.blksize, (unsigned long long)t.feats);
-		dev_err(dip, CE_NOTE, "blk read0=%d write=%d flush=%d readback=%d data=%.24s",
-		    t.rn, t.wn, t.fl, t.rn2, t.data);
-		dev_err(dip, CE_NOTE, t.pass ? "BLK_TEST PASS" : "BLK_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
 		st->blk_mode = 1;
+		st->attached = 1;
 		evcore_ndev++;
+		ddi_report_dev(dip);
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
 	}
@@ -1551,23 +2050,12 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	}
 
 	if (did == 0x1041) {
-		struct EvNetTest t;
-
-		ev_net_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_net_init_pci failed rc=%d", t.init_rc);
+		if (evnet_attach(st, &bars) != 0)
 			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "net feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d",
-		    (unsigned long long)t.feats, t.mac[0], t.mac[1], t.mac[2], t.mac[3], t.mac[4], t.mac[5],
-		    t.link_up, t.tx_rc, t.rx_rc);
-		dev_err(dip, CE_NOTE, t.pass ? "NET_TEST PASS" : "NET_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
 		st->net_mode = 1;
 		st->attached = 1;
 		evcore_ndev++;
+		ddi_report_dev(dip);
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
 	}
@@ -1755,6 +2243,10 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		return (DDI_FAILURE);
 	st = &evcore_states[inst];
 	mutex_enter(&evcore_attach_lock);
+	if (st->blk_mode)
+		evblk_detach(st);
+	if (st->net_mode)
+		evnet_detach(st);
 	if (st->blk_mode || st->rng_mode || st->balloon_mode || st->net_mode ||
 	    st->input_mode || st->p9_mode || st->scsi_mode || st->gpu_mode ||
 	    st->snd_mode || st->vsock_mode) {
@@ -1799,8 +2291,20 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 static int
 evcore_getinfo(dev_info_t *dip, ddi_info_cmd_t infocmd, void *arg, void **result)
 {
-	*result = NULL;
-	return (DDI_FAILURE);
+	minor_t minor = getminor((dev_t)arg);
+	int inst = ddi_get_instance(dip);
+
+	switch (infocmd) {
+	case DDI_INFO_DEVT2DEVINFO:
+		*result = dip;
+		return (DDI_SUCCESS);
+	case DDI_INFO_DEVT2INSTANCE:
+		*result = (void *)(uintptr_t)inst;
+		return (DDI_SUCCESS);
+	default:
+		*result = NULL;
+		return (DDI_FAILURE);
+	}
 }
 
 static struct dev_ops evcore_ops_dev = {
@@ -1812,7 +2316,7 @@ static struct dev_ops evcore_ops_dev = {
 	.devo_attach = evcore_attach,
 	.devo_detach = evcore_detach,
 	.devo_reset = nodev,
-	.devo_cb_ops = NULL,
+	.devo_cb_ops = &evblk_cb_ops,
 	.devo_bus_ops = NULL,
 	.devo_power = NULL,
 	.devo_quiesce = ddi_quiesce_not_supported,
