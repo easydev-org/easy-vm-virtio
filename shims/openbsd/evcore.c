@@ -39,6 +39,24 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/mutex.h>
+#include <sys/buf.h>
+#include <sys/conf.h>
+#include <sys/disk.h>
+#include <sys/disklabel.h>
+#include <sys/dkio.h>
+#include <sys/mbuf.h>
+#include <sys/socket.h>
+#include <sys/sockio.h>
+#include <net/if.h>
+#include <net/if_var.h>
+#include <net/if_arp.h>
+#include <netinet/if_ether.h>
+#include <net/if_media.h>
+#include <net/if_ether.h>
+#include <netinet/in.h>
+#include <netinet/in_systm.h>
+#include <netinet/ip.h>
+#include <net/if_ethersubr.h>
 #include <sys/syscallargs.h>
 #include <uvm/uvm_extern.h>
 #include <machine/vmparam.h>
@@ -94,6 +112,21 @@ struct evcore_softc {
 	struct proc *kproc;
 
 	struct HalTable hal;
+
+	/* Real virtio-blk disk (struct disk + bdevsw) */
+	struct disk blk_dk;
+	struct device blk_dev;
+	int blk_inst;
+	int blk_unit;
+	struct mutex blk_mtx;
+	/* Real virtio-net interface (arpcom/ifnet) */
+	struct arpcom net_ac;
+	struct ifmedia net_media;
+	int net_inst;
+	struct proc *net_proc;
+	volatile int net_stop;
+	volatile int net_done;
+	struct mutex net_mtx;
 };
 
 /* ---- HAL implementation ---- */
@@ -1164,6 +1197,449 @@ static struct FileOpsTable evcore_ops = {
 	.shutdown = ops_shutdown,
 };
 
+
+/* ---- real virtio-blk block device (OpenBSD struct disk + bdevsw) ---- */
+
+#define EVBLK_MAJOR 19	/* first bdevsw slot after the GENERIC built-ins (0..19) */
+
+static int evblk_next_unit;
+static struct evcore_softc *evblk_by_unit[16];
+
+static struct evcore_softc *
+evblk_sc(dev_t dev)
+{
+	int u = DISKUNIT(dev);
+
+	if (u >= 0 && u < (int)nitems(evblk_by_unit))
+		return (evblk_by_unit[u]);
+	return (NULL);
+}
+
+int
+evblk_open(dev_t dev, int oflags, int devtype, struct proc *p)
+{
+	struct evcore_softc *sc = evblk_sc(dev);
+	int error;
+
+	if (sc == NULL)
+		return (ENXIO);
+	if ((error = disk_lock(&sc->blk_dk)) != 0)
+		return (error);
+	if (sc->blk_dk.dk_openmask == 0)
+		sc->blk_dk.dk_label->d_secsize = 512;
+	error = disk_openpart(&sc->blk_dk, DISKPART(dev), devtype, 1);
+	disk_unlock(&sc->blk_dk);
+	return (error);
+}
+
+int
+evblk_close(dev_t dev, int fflag, int devtype, struct proc *p)
+{
+	struct evcore_softc *sc = evblk_sc(dev);
+
+	if (sc == NULL)
+		return (ENXIO);
+	disk_lock_nointr(&sc->blk_dk);
+	disk_closepart(&sc->blk_dk, DISKPART(dev), devtype);
+	disk_unlock(&sc->blk_dk);
+	return (0);
+}
+
+void
+evblk_strategy(struct buf *bp)
+{
+	struct evcore_softc *sc = evblk_sc(bp->b_dev);
+	int rc, s;
+
+	if (sc == NULL || sc->blk_inst < 0) {
+		bp->b_error = ENXIO;
+		bp->b_flags |= B_ERROR;
+		bp->b_resid = bp->b_bcount;
+		goto done;
+	}
+	if (bounds_check_with_label(bp, sc->blk_dk.dk_label) == -1)
+		goto done;
+	mtx_enter(&sc->blk_mtx);
+	if (bp->b_flags & B_READ)
+		rc = virtio_blk_read_inst(sc->blk_inst,
+		    (uint64_t)bp->b_blkno * (DEV_BSIZE / 512),
+		    (uint8_t *)bp->b_data, bp->b_bcount);
+	else
+		rc = virtio_blk_write_inst(sc->blk_inst,
+		    (uint64_t)bp->b_blkno * (DEV_BSIZE / 512),
+		    (const uint8_t *)bp->b_data, bp->b_bcount);
+	mtx_leave(&sc->blk_mtx);
+	if (rc != bp->b_bcount) {
+		bp->b_error = EIO;
+		bp->b_flags |= B_ERROR;
+		bp->b_resid = bp->b_bcount;
+	} else
+		bp->b_resid = 0;
+done:
+	s = splbio();
+	biodone(bp);
+	splx(s);
+}
+
+int
+evblk_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct proc *p)
+{
+	struct evcore_softc *sc = evblk_sc(dev);
+	struct disklabel *lp;
+
+	if (sc == NULL)
+		return (ENXIO);
+	lp = sc->blk_dk.dk_label;
+	switch (cmd) {
+	case DIOCGDINFO:
+		*(struct disklabel *)data = *lp;
+		return (0);
+	case DIOCGPART:
+		((struct partinfo *)data)->disklab = lp;
+		((struct partinfo *)data)->part = &lp->d_partitions[DISKPART(dev)];
+		return (0);
+	case DIOCGDVLABEL:
+	case DIOCGPDINFO:
+		*(struct disklabel *)data = *lp;
+		return (0);
+	case DIOCGFLAGS:
+		*(u_int *)data = 0;
+		return (0);
+	default:
+		return (ENOTTY);
+	}
+}
+
+int
+evblk_dump(dev_t dev, daddr_t blkno, caddr_t va, size_t size)
+{
+	(void)dev; (void)blkno; (void)va; (void)size;
+	return (EIO);
+}
+
+daddr_t
+evblk_size(dev_t dev)
+{
+	struct evcore_softc *sc = evblk_sc(dev);
+	uint64_t cap;
+
+	if (sc == NULL || sc->blk_inst < 0)
+		return (0);
+	cap = virtio_blk_capacity_inst(sc->blk_inst);
+	return ((daddr_t)(cap * 512 / DEV_BSIZE));
+}
+
+static int
+evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
+{
+	struct disklabel *lp;
+	uint64_t cap;
+	uint32_t bs;
+	int inst, rc;
+
+	inst = virtio_blk_alloc_inst();
+	if (inst < 0)
+		return (ENXIO);
+	sc->blk_inst = inst;
+	rc = virtio_blk_init_pci_inst(inst, &sc->hal, bars);
+	if (rc != 0) {
+		printf("evcore: virtio_blk_init_pci_inst failed rc=%d\n", rc);
+		virtio_blk_free_inst(inst);
+		sc->blk_inst = -1;
+		return (ENXIO);
+	}
+	cap = virtio_blk_capacity_inst(inst);
+	bs = virtio_blk_block_size_inst(inst);
+	if (cap == 0 || bs == 0) {
+		virtio_blk_shutdown_inst(inst);
+		sc->blk_inst = -1;
+		return (ENXIO);
+	}
+	mtx_init(&sc->blk_mtx, IPL_BIO);
+	sc->blk_unit = evblk_next_unit++;
+	if (sc->blk_unit < (int)nitems(evblk_by_unit))
+		evblk_by_unit[sc->blk_unit] = sc;
+	memset(&sc->blk_dev, 0, sizeof(sc->blk_dev));
+	snprintf(sc->blk_dev.dv_xname, sizeof(sc->blk_dev.dv_xname),
+	    "evblk%d", sc->blk_unit);
+	sc->blk_dev.dv_unit = sc->blk_unit;
+	sc->blk_dev.dv_class = DV_DISK;
+	sc->blk_dk.dk_name = sc->blk_dev.dv_xname;
+	disk_attach(&sc->blk_dev, &sc->blk_dk);
+	lp = sc->blk_dk.dk_label;
+	memset(lp, 0, sizeof(*lp));
+	lp->d_secsize = 512;
+	lp->d_nsectors = 63;
+	lp->d_ntracks = 16;
+	lp->d_secpercyl = lp->d_nsectors * lp->d_ntracks;
+	lp->d_ncylinders = (u_int)(cap / lp->d_secpercyl);
+	lp->d_type = DTYPE_ESDI;
+	strlcpy(lp->d_typename, "virtio", sizeof(lp->d_typename));
+	DL_SETDSIZE(lp, cap * 512 / DEV_BSIZE);
+	DL_SETPOFFSET(&lp->d_partitions[0], 0);
+	DL_SETPSIZE(&lp->d_partitions[0], DL_GETDSIZE(lp));
+	lp->d_partitions[0].p_fstype = FS_BSDFFS;
+	DL_SETPOFFSET(&lp->d_partitions[RAW_PART], 0);
+	DL_SETPSIZE(&lp->d_partitions[RAW_PART], DL_GETDSIZE(lp));
+	lp->d_partitions[RAW_PART].p_fstype = FS_RAW;
+	lp->d_magic = DISKMAGIC;
+	lp->d_magic2 = DISKMAGIC;
+	lp->d_version = 1;
+	lp->d_checksum = dkcksum(lp);
+	printf("evcore: virtio-blk /dev/evblk%u cap=%llu bs=%u inst=%d\n",
+	    sc->blk_unit, (unsigned long long)cap, bs, inst);
+	return (0);
+}
+
+static void
+evblk_detach(struct evcore_softc *sc)
+{
+	if (sc->blk_inst >= 0) {
+		virtio_blk_shutdown_inst(sc->blk_inst);
+		sc->blk_inst = -1;
+	}
+}
+
+/* ---- real virtio-net network interface (OpenBSD arpcom/ifnet) ---- */
+
+static int evnet_next_unit;
+
+static int
+evnet_tx_one(struct evcore_softc *sc, const uint8_t *frame, size_t len)
+{
+	int rc;
+
+	mtx_enter(&sc->net_mtx);
+	rc = virtio_net_tx_inst(sc->net_inst, frame, len);
+	mtx_leave(&sc->net_mtx);
+	return (rc);
+}
+
+static void
+evnet_start(struct ifnet *ifp)
+{
+	struct evcore_softc *sc = ifp->if_softc;
+	struct mbuf *m;
+
+	if ((ifp->if_flags & IFF_RUNNING) == 0 || sc == NULL || sc->net_inst < 0)
+		return;
+	while ((m = ifq_dequeue(&ifp->if_snd)) != NULL) {
+		uint8_t pad[ETHER_MIN_LEN];
+		const uint8_t *frame;
+		int len, rc;
+
+		if (m->m_pkthdr.len < ETHER_HDR_LEN) {
+			ifp->if_oerrors++;
+			m_freem(m);
+			continue;
+		}
+		len = m->m_pkthdr.len;
+		if (len < ETHER_MIN_LEN) {
+			memset(pad, 0, sizeof(pad));
+			m_copydata(m, 0, len, (caddr_t)pad);
+			frame = pad;
+			len = ETHER_MIN_LEN;
+		} else {
+			if (m->m_next != NULL) {
+				m = m_defrag(m, M_DONTWAIT);
+				if (m == NULL) {
+					ifp->if_oerrors++;
+					continue;
+				}
+			}
+			frame = (const uint8_t *)mtod(m, void *);
+		}
+		rc = evnet_tx_one(sc, frame, len);
+		if (rc < 0)
+			ifp->if_oerrors++;
+		else {
+			ifp->if_opackets++;
+			ifp->if_obytes += len;
+		}
+		m_freem(m);
+	}
+}
+
+static int
+evnet_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
+{
+	struct evcore_softc *sc = ifp->if_softc;
+	struct ifreq *ifr = (struct ifreq *)data;
+
+	switch (cmd) {
+	case SIOCSIFFLAGS:
+		if ((ifp->if_flags & IFF_UP) != 0) {
+			if ((ifp->if_flags & IFF_RUNNING) == 0) {
+				ifp->if_flags |= IFF_RUNNING;
+				ifp->if_link_state = virtio_net_link_up_inst(sc->net_inst) ?
+				    LINK_STATE_UP : LINK_STATE_DOWN;
+				if_link_state_change(ifp);
+			}
+		} else {
+			ifp->if_flags &= ~IFF_RUNNING;
+		}
+		return (0);
+	case SIOCSIFMEDIA:
+	case SIOCGIFMEDIA:
+		return (ifmedia_ioctl(ifp, ifr, &sc->net_media, cmd));
+	default:
+		return (ether_ioctl(ifp, &sc->net_ac, cmd, data));
+	}
+}
+
+static void
+evnet_media_status(struct ifnet *ifp, struct ifmediareq *ifmr)
+{
+	struct evcore_softc *sc = ifp->if_softc;
+
+	ifmr->ifm_status = IFM_AVALID;
+	if (virtio_net_link_up_inst(sc->net_inst))
+		ifmr->ifm_status |= IFM_ACTIVE;
+}
+
+static int
+evnet_media_change(struct ifnet *ifp)
+{
+	(void)ifp;
+	return (0);
+}
+
+static void evnet_poll_proc(void *arg);
+
+static void
+evnet_start_thread(void *arg)
+{
+	struct evcore_softc *sc = arg;
+
+	if (kthread_create(evnet_poll_proc, sc, &sc->net_proc, "evnet") != 0)
+		printf("evcore: kthread_create(evnet) failed\n");
+}
+
+static void
+evnet_poll_proc(void *arg)
+{
+	struct evcore_softc *sc = arg;
+	uint8_t *buf;
+
+	buf = malloc(2048, M_DEVBUF, M_WAITOK);
+	while (!sc->net_stop) {
+		struct ifnet *ifp = &sc->net_ac.ac_if;
+		int n, up;
+
+		if ((ifp->if_flags & IFF_RUNNING) != 0 && sc->net_inst >= 0) {
+			for (;;) {
+				struct mbuf *m;
+				struct mbuf_list ml;
+
+				mtx_enter(&sc->net_mtx);
+				n = virtio_net_rx_inst(sc->net_inst, buf, 2048);
+				mtx_leave(&sc->net_mtx);
+				if (n <= 0)
+					break;
+				if (n > MCLBYTES)
+					continue;
+				MGETHDR(m, M_DONTWAIT, MT_DATA);
+				if (m == NULL)
+					continue;
+				if (n > MHLEN) {
+					MCLGET(m, M_DONTWAIT);
+					if ((m->m_flags & M_EXT) == 0) {
+						m_freem(m);
+						continue;
+					}
+				}
+				memcpy(mtod(m, void *), buf, n);
+				m->m_pkthdr.len = m->m_len = n;
+				m->m_pkthdr.ph_ifidx = ifp->if_index;
+				ifp->if_ipackets++;
+				ifp->if_ibytes += n;
+				ml_init(&ml);
+				ml_enqueue(&ml, m);
+				if_input(ifp, &ml);
+			}
+			up = virtio_net_link_up_inst(sc->net_inst);
+			if (up && ifp->if_link_state != LINK_STATE_UP) {
+				ifp->if_link_state = LINK_STATE_UP;
+				if_link_state_change(ifp);
+			} else if (!up && ifp->if_link_state != LINK_STATE_DOWN) {
+				ifp->if_link_state = LINK_STATE_DOWN;
+				if_link_state_change(ifp);
+			}
+		}
+		tsleep_nsec(sc, PWAIT, "evnet", 1000000);
+	}
+	free(buf, M_DEVBUF, 2048);
+	sc->net_done = 1;
+	kthread_exit(0);
+}
+
+static int
+evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
+{
+	struct ifnet *ifp = &sc->net_ac.ac_if;
+	uint8_t mac[ETHER_ADDR_LEN];
+	int inst, rc;
+
+	inst = virtio_net_alloc_inst();
+	if (inst < 0)
+		return (ENXIO);
+	sc->net_inst = inst;
+	rc = virtio_net_init_pci_inst(inst, &sc->hal, bars);
+	if (rc != 0) {
+		printf("evcore: virtio_net_init_pci_inst failed rc=%d\n", rc);
+		virtio_net_free_inst(inst);
+		sc->net_inst = -1;
+		return (ENXIO);
+	}
+	if (virtio_net_mac_inst(inst, mac) != 0 ||
+	    (mac[0] == 0 && mac[1] == 0 && mac[2] == 0 &&
+	     mac[3] == 0 && mac[4] == 0 && mac[5] == 0)) {
+		mac[0] = 0x52; mac[1] = 0x54; mac[2] = 0x00;
+		mac[3] = 0x12; mac[4] = 0x34; mac[5] = (uint8_t)(0x40 + inst);
+	}
+	memcpy(sc->net_ac.ac_enaddr, mac, ETHER_ADDR_LEN);
+	mtx_init(&sc->net_mtx, IPL_NET);
+	snprintf(ifp->if_xname, IFNAMSIZ, "evnet%d", evnet_next_unit++);
+	ifp->if_softc = sc;
+	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
+	ifp->if_qstart = NULL;
+	ifp->if_start = evnet_start;
+	ifp->if_ioctl = evnet_ioctl;
+	ifp->if_hardmtu = ETHERMTU;
+	ifq_init_maxlen(&ifp->if_snd, 64);
+	ifmedia_init(&sc->net_media, 0, evnet_media_change, evnet_media_status);
+	ifmedia_add(&sc->net_media, IFM_ETHER | IFM_AUTO, 0, NULL);
+	ifmedia_set(&sc->net_media, IFM_ETHER | IFM_AUTO);
+	if_attach(ifp);
+	ether_ifattach(ifp);
+	ifp->if_link_state = virtio_net_link_up_inst(inst) ?
+	    LINK_STATE_UP : LINK_STATE_DOWN;
+	sc->net_stop = 0;
+	sc->net_done = 0;
+	/* Creating a kthread during autoconf is unsafe; defer until autoconf finishes. */
+	kthread_create_deferred(evnet_start_thread, sc);
+	printf("evcore: virtio-net %s mac=%02x:%02x:%02x:%02x:%02x:%02x inst=%d\n",
+	    ifp->if_xname, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], inst);
+	return (0);
+}
+
+static void
+evnet_detach(struct evcore_softc *sc)
+{
+	struct ifnet *ifp = &sc->net_ac.ac_if;
+	int i;
+
+	sc->net_stop = 1;
+	for (i = 0; i < 200 && !sc->net_done && sc->net_proc != NULL; i++)
+		tsleep_nsec(sc, PWAIT, "evnetw", 1000000);
+	ether_ifdetach(ifp);
+	if_detach(ifp);
+	if (sc->net_inst >= 0) {
+		virtio_net_shutdown_inst(sc->net_inst);
+		sc->net_inst = -1;
+	}
+}
+
 /* ---- polling kthread ---- */
 
 static void
@@ -1309,14 +1785,9 @@ evcore_match(struct device *parent, void *match, void *aux)
 
 	if (PCI_VENDOR(pa->pa_id) != PCI_VENDOR_QUMRANET)
 		return (0);
-	/*
-	 * Only claim the virtio-serial function (EVRP).  The block/net/driver functions
-	 * (0x1041, 0x1042, ...) must stay with OpenBSD's native virtio/vioblk/vio drivers so
-	 * the root disk and network keep working.
-	 */
-	if (PCI_PRODUCT(pa->pa_id) != 0x1043)
+	if (PCI_PRODUCT(pa->pa_id) < 0x1040 || PCI_PRODUCT(pa->pa_id) > 0x107f)
 		return (0);
-	/* Beat the generic virtio_pci driver (return 1) for our function. */
+	/* Beat the generic virtio_pci / vioblk / vio drivers (return 1) for our functions. */
 	return (2);
 }
 
@@ -1330,6 +1801,8 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 
 	sc->sc_pa = *pa;
 	sc->dmat = pa->pa_dmat;
+	sc->blk_inst = -1;
+	sc->net_inst = -1;
 	printf("vendor=%x device=%x\n", PCI_VENDOR(pa->pa_id),
 	    PCI_PRODUCT(pa->pa_id));
 
@@ -1362,18 +1835,8 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		bars.bases[i] = (size_t)sc->bar_va[i];
 
 	if (PCI_PRODUCT(pa->pa_id) == 0x1042) {
-		struct EvBlkTest t;
-
-		ev_blk_selftest(&sc->hal, &bars, "BLK-WRITE-TEST-OPENBSD", &t);
-		if (t.init_rc != 0) {
-			printf("evcore: virtio_blk_init_pci failed rc=%d\n", t.init_rc);
+		if (evblk_attach(sc, &bars) != 0)
 			goto fail;
-		}
-		printf("evcore: blk cap=%llu blksize=%u feats=0x%llx\n",
-		    (unsigned long long)t.cap, t.blksize, (unsigned long long)t.feats);
-		printf("evcore: blk read0=%d write=%d flush=%d readback=%d data=%.24s\n",
-		    t.rn, t.wn, t.fl, t.rn2, t.data);
-		printf(t.pass ? "evcore: BLK_TEST PASS\n" : "evcore: BLK_TEST FAIL\n");
 		sc->blk_mode = 1;
 		return;
 	}
@@ -1408,17 +1871,8 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		return;
 	}
 	if (PCI_PRODUCT(pa->pa_id) == 0x1041) {
-		struct EvNetTest t;
-
-		ev_net_selftest(&sc->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			printf("evcore: virtio_net_init_pci failed rc=%d\n", t.init_rc);
+		if (evnet_attach(sc, &bars) != 0)
 			goto fail;
-		}
-		printf("evcore: net feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d\n",
-		    (unsigned long long)t.feats, t.mac[0], t.mac[1], t.mac[2], t.mac[3], t.mac[4], t.mac[5],
-		    t.link_up, t.tx_rc, t.rx_rc);
-		printf(t.pass ? "evcore: NET_TEST PASS\n" : "evcore: NET_TEST FAIL\n");
 		sc->net_mode = 1;
 		return;
 	}
