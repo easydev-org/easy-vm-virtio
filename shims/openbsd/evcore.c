@@ -1376,6 +1376,7 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	DL_SETPOFFSET(&lp->d_partitions[RAW_PART], 0);
 	DL_SETPSIZE(&lp->d_partitions[RAW_PART], DL_GETDSIZE(lp));
 	lp->d_partitions[RAW_PART].p_fstype = FS_UNUSED;
+	lp->d_npartitions = RAW_PART + 1;
 	lp->d_magic = DISKMAGIC;
 	lp->d_magic2 = DISKMAGIC;
 	lp->d_version = 1;
