@@ -45,7 +45,7 @@ extern void free(void *);
 #define EVCORE_DEVICE_NAME	"evcore"
 #define EVCORE_CONTROL_RERUN	0x1000
 
-static const char *sDeviceNames[EVBLK_MAX + 2];
+static const char *sDeviceNames[EVBLK_MAX + 3];
 static char sReport[4096];
 static size_t sReportLen;
 
@@ -1052,195 +1052,140 @@ evblk_attach(struct BarMap *bars)
 	return 0;
 }
 
-/* ---- real virtio-net network device (net_device_module_info) ---- */
+/* ---- real virtio-net network device (legacy /dev/net/evnet + generic ethernet module) ---- */
 
-struct evnet_device {
-	net_device device;
+static struct {
 	int inst;
-	int started;
-	uint64 ipackets, opackets, ibytes, obytes;
-};
-
-static struct evnet_device *sNetDevice;
-static struct net_device_module_info sEvNetModule;
-static struct net_buffer_module_info *sNetBuffer;
+	sem_id link_sem;
+} sEvNet;
+static int sEvNetInst = -1;
 
 static status_t
-evnet_init_device(const char *name, net_device **_device)
+evnet_open(const char *name, uint32 flags, void **cookie)
 {
-	if (sNetDevice == NULL)
-		return B_NAME_NOT_FOUND;
-	/* The network stack asks for the device path (e.g. "/dev/net/evnet"). */
-	if (strncmp(name, "/dev/net/evnet", 14) != 0
-		&& strncmp(name, "net/evnet", 9) != 0)
-		return B_NAME_NOT_FOUND;
-	strlcpy(sNetDevice->device.name, name,
-		sizeof(sNetDevice->device.name));
-	*_device = &sNetDevice->device;
+	(void)name; (void)flags;
+	if (sEvNetInst < 0)
+		return B_ENTRY_NOT_FOUND;
+	*cookie = &sEvNet;
 	return B_OK;
 }
 
 static status_t
-evnet_uninit_device(net_device *device)
+evnet_close(void *cookie)
 {
-	(void)device;
+	(void)cookie;
 	return B_OK;
 }
 
 static status_t
-evnet_up(net_device *device)
+evnet_free(void *cookie)
 {
-	struct evnet_device *d = (struct evnet_device *)device;
-	d->started = 1;
-	device->flags |= IFF_LINK;
+	(void)cookie;
 	return B_OK;
 }
 
-static void
-evnet_down(net_device *device)
-{
-	struct evnet_device *d = (struct evnet_device *)device;
-	d->started = 0;
-	device->flags &= ~IFF_LINK;
-}
-
 static status_t
-evnet_control(net_device *device, int32 op, void *arg, size_t length)
+evnet_read(void *cookie, off_t pos, void *buf, size_t *len)
 {
-	(void)device; (void)op; (void)arg; (void)length;
-	return B_BAD_VALUE;
-}
-
-static status_t
-evnet_send_data(net_device *device, net_buffer *buffer)
-{
-	struct evnet_device *d = (struct evnet_device *)device;
-	uint8 frame[2048];
-	size_t size = buffer->size;
-	if (size > sizeof(frame) || size < ETHER_HEADER_LENGTH)
+	(void)cookie; (void)pos;
+	if (sEvNetInst < 0)
 		return B_BAD_VALUE;
-	if (sNetBuffer->read(buffer, 0, frame, size) != B_OK)
-		return B_ERROR;
-	int rc = virtio_net_tx_inst(d->inst, frame, size);
-	if (rc < 0)
-		return B_ERROR;
-	d->opackets++;
-	d->obytes += size;
-	sNetBuffer->free(buffer);
-	return B_OK;
-}
-
-static status_t
-evnet_receive_data(net_device *device, net_buffer **_buffer)
-{
-	struct evnet_device *d = (struct evnet_device *)device;
-	if (!d->started)
-		return B_NOT_ALLOWED;
 	uint8 frame[2048];
 	int n;
 	for (;;) {
-		n = virtio_net_rx_inst(d->inst, frame, sizeof(frame));
+		n = virtio_net_rx_inst(sEvNetInst, frame, sizeof(frame));
 		if (n > 0)
 			break;
 		snooze(2000);
 	}
-	net_buffer *buffer = sNetBuffer->create(0);
-	if (buffer == NULL)
-		return B_NO_MEMORY;
-	status_t st = sNetBuffer->append(buffer, frame, n);
-	if (st != B_OK) {
-		sNetBuffer->free(buffer);
-		return st;
-	}
-	d->ipackets++;
-	d->ibytes += n;
-	*_buffer = buffer;
+	size_t want = *len < (size_t)n ? *len : (size_t)n;
+	if (user_memcpy(buf, frame, want) != B_OK)
+		return B_BAD_ADDRESS;
+	*len = want;
 	return B_OK;
 }
 
 static status_t
-evnet_set_mtu(net_device *device, size_t mtu)
+evnet_write(void *cookie, off_t pos, const void *buf, size_t *len)
 {
-	if (mtu < 68 || mtu > 1500)
+	(void)cookie; (void)pos;
+	if (sEvNetInst < 0)
 		return B_BAD_VALUE;
-	device->mtu = mtu;
+	uint8 frame[2048];
+	size_t n = *len;
+	if (n < ETHER_HEADER_LENGTH || n > sizeof(frame))
+		return B_BAD_VALUE;
+	if (user_memcpy(frame, buf, n) != B_OK)
+		return B_BAD_ADDRESS;
+	int rc = virtio_net_tx_inst(sEvNetInst, frame, n);
+	if (rc < 0)
+		return B_IO_ERROR;
 	return B_OK;
 }
 
 static status_t
-evnet_set_promiscuous(net_device *device, bool promiscuous)
+evnet_control(void *cookie, uint32 op, void *buf, size_t len)
 {
-	(void)device; (void)promiscuous;
-	return B_OK;
-}
-
-static status_t
-evnet_set_media(net_device *device, uint32 media)
-{
-	(void)device; (void)media;
-	return B_OK;
-}
-
-static status_t
-evnet_add_multicast(net_device *device, const struct sockaddr *address)
-{
-	(void)device; (void)address;
-	return B_OK;
-}
-
-static status_t
-evnet_remove_multicast(net_device *device, const struct sockaddr *address)
-{
-	(void)device; (void)address;
-	return B_OK;
-}
-
-static status_t
-evnet_std_ops(int32 op, ...)
-{
+	(void)cookie;
 	switch (op) {
-	case B_MODULE_INIT:
-		if (get_module(NET_BUFFER_MODULE_NAME,
-		    (module_info **)&sNetBuffer) != B_OK)
-			return B_ERROR;
+	case ETHER_INIT:
 		return B_OK;
-	case B_MODULE_UNINIT:
-		put_module(NET_BUFFER_MODULE_NAME);
+	case ETHER_GETADDR: {
+		uint8 mac[6];
+		if (virtio_net_mac_inst(sEvNetInst, mac) != 0 ||
+		    (mac[0] == 0 && mac[1] == 0 && mac[2] == 0 &&
+		     mac[3] == 0 && mac[4] == 0 && mac[5] == 0)) {
+			mac[0] = 0x52; mac[1] = 0x54; mac[2] = 0x00;
+			mac[3] = 0x12; mac[4] = 0x34; mac[5] = 0x40;
+		}
+		return user_memcpy(buf, mac, 6);
+	}
+	case ETHER_NONBLOCK:
+	case ETHER_SETPROMISC:
 		return B_OK;
+	case ETHER_ADDMULTI:
+	case ETHER_REMMULTI:
+		return B_OK;
+	case ETHER_GETFRAMESIZE: {
+		uint32 fs = ETHER_MAX_FRAME_SIZE;
+		return user_memcpy(buf, &fs, sizeof(fs));
+	}
+	case ETHER_SET_LINK_STATE_SEM:
+		if (user_memcpy(&sEvNet.link_sem, buf, sizeof(sem_id)) != B_OK)
+			return B_BAD_ADDRESS;
+		return B_OK;
+	case ETHER_GET_LINK_STATE: {
+		ether_link_state_t st;
+		st.media = IFM_ETHER | IFM_1000_T | IFM_FULL_DUPLEX;
+		if (virtio_net_link_up_inst(sEvNetInst))
+			st.media |= IFM_ACTIVE;
+		st.quality = 1000;
+		st.speed = 1000000000ULL;
+		if (user_memcpy(buf, &st, sizeof(st)) != B_OK)
+			return B_BAD_ADDRESS;
+		return B_OK;
+	}
+	case ETHER_SEND_NET_BUFFER:
+	case ETHER_RECEIVE_NET_BUFFER:
+		return B_BAD_DATA; /* use read/write path */
 	default:
-		return B_ERROR;
+		return B_BAD_VALUE;
 	}
 }
 
-static struct net_device_module_info sEvNetModule = {
-	{
-		"network/devices/evnet/v1",
-		0,
-		evnet_std_ops
-	},
-	evnet_init_device,
-	evnet_uninit_device,
-	evnet_up,
-	evnet_down,
-	evnet_control,
-	evnet_send_data,
-	evnet_receive_data,
-	evnet_set_mtu,
-	evnet_set_promiscuous,
-	evnet_set_media,
-	evnet_add_multicast,
-	evnet_remove_multicast,
-};
-
-module_info *modules[] = {
-	(module_info *)&sEvNetModule,
-	NULL
+static device_hooks sNetHooks = {
+	.open = evnet_open,
+	.close = evnet_close,
+	.free = evnet_free,
+	.control = evnet_control,
+	.read = evnet_read,
+	.write = evnet_write,
 };
 
 static int
 evnet_attach(struct BarMap *bars)
 {
-	if (sNetDevice != NULL)
+	if (sEvNetInst >= 0)
 		return 0;
 	int inst = virtio_net_alloc_inst();
 	if (inst < 0)
@@ -1250,21 +1195,9 @@ evnet_attach(struct BarMap *bars)
 		virtio_net_free_inst(inst);
 		return -1;
 	}
-	struct evnet_device *d = (struct evnet_device *)malloc(sizeof(*d));
-	if (d == NULL) {
-		virtio_net_shutdown_inst(inst);
-		return -1;
-	}
-	memset(d, 0, sizeof(*d));
-	d->inst = inst;
-	net_device *nd = &d->device;
-	strlcpy(nd->name, "/dev/net/evnet/0", sizeof(nd->name));
-	nd->flags = IFF_BROADCAST | IFF_LINK;
-	nd->type = IFT_ETHER;
-	nd->mtu = 1500;
-	nd->media = IFM_ACTIVE | IFM_ETHER;
-	nd->header_length = ETHER_HEADER_LENGTH;
-	nd->address.length = 6;
+	sEvNetInst = inst;
+	sEvNet.inst = inst;
+	sEvNet.link_sem = -1;
 	uint8 mac[6];
 	if (virtio_net_mac_inst(inst, mac) != 0 ||
 	    (mac[0] == 0 && mac[1] == 0 && mac[2] == 0 &&
@@ -1272,13 +1205,8 @@ evnet_attach(struct BarMap *bars)
 		mac[0] = 0x52; mac[1] = 0x54; mac[2] = 0x00;
 		mac[3] = 0x12; mac[4] = 0x34; mac[5] = 0x40;
 	}
-	memcpy(nd->address.data, mac, 6);
-	sNetDevice = d;
-	/* Validate that the published network/devices module hands out our device. */
-	net_device *probe = NULL;
-	status_t pst = evnet_init_device("/dev/net/evnet", &probe);
-	report("virtio-net %s mac=%02x:%02x:%02x:%02x:%02x:%02x -> real network device (module init=%d)\n",
-		nd->name, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], (int)pst);
+	report("virtio-net /dev/net/evnet mac=%02x:%02x:%02x:%02x:%02x:%02x -> real network device\n",
+		mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 	return 0;
 }
 
@@ -1392,6 +1320,8 @@ publish_devices(void)
 {
 	int n = 1;
 	sDeviceNames[0] = EVCORE_DEVICE_NAME;
+	if (sEvNetInst >= 0)
+		sDeviceNames[n++] = "net/evnet";
 	for (int i = 0; i < sBlkCount; i++)
 		sDeviceNames[n++] = sBlkNames[i];
 	sDeviceNames[n] = NULL;
@@ -1403,6 +1333,8 @@ find_device(const char *name)
 {
 	if (strcmp(name, EVCORE_DEVICE_NAME) == 0)
 		return &sHooks;
+	if (sEvNetInst >= 0 && strcmp(name, "net/evnet") == 0)
+		return &sNetHooks;
 	if (evblk_index(name) >= 0)
 		return &sBlkHooks;
 	return NULL;
