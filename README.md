@@ -36,7 +36,11 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
   and `ifnet` Ethernet interfaces (`evnetN`)
 - `shims/netbsd/` — NetBSD MISC kmod `evcore.kmod`: EVRP, real `dk(4)` disks (`/dev/evblkNd`)
   and `ifnet` Ethernet interfaces (`evnet0`)
-- `shims/openbsd/`, `shims/dragonfly/`, `shims/illumos/` — kernel shims (shared core selftests + EVRP)
+- `shims/openbsd/` — OpenBSD built-in kernel driver `evcore`: EVRP, real `struct disk`/`bdevsw`
+  block devices (`/dev/evblkN`) and `ifnet` Ethernet interfaces (`evnetN`)
+- `shims/dragonfly/` — DragonFly kmod `evcore.ko`: EVRP, real `disk_create` block devices
+  (`/dev/evblkN`) and `ifnet` Ethernet interfaces (`evnetN`)
+- `shims/illumos/` — illumos kernel shim (shared core selftests + EVRP)
 - `shims/haiku/` — Haiku kernel add-on shim (legacy driver + shared core selftests + EVRP)
 - `shims/darwin/` — Darwin/PureDarwin IOKit kext shim (shared core selftests + EVRP)
 - `shims/windows/` — Windows x64 WDM driver shim `evcore.sys` (also ReactOS x64; x86_64 only; selftests + EVRP)

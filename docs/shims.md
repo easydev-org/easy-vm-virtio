@@ -52,10 +52,10 @@ core 实现 11 个 virtio 1.0+ 设备驱动，均通过 C ABI 暴露给各 OS sh
 | 设备 | 文件 | C ABI | 说明 |
 |---|---|---|---|
 | virtio-serial/console (id 3) | `serial.rs` / `serial_dev.rs` / `serial_rpc.rs` | `virtio_serial_init[_pci]` / `poll` / `read` / `write` / `port` / `shutdown`，`virtio_rpc_init` / `virtio_rpc_poll` | 多 port、EVRP 文件 RPC；已接入全部 10 个 shim |
-| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown`；多实例 `virtio_blk_alloc_inst` / `init_pci_inst` / `read_inst` / `write_inst` / `flush_inst` / `capacity_inst` / `block_size_inst` / `shutdown_inst` | 3 描述符链 `[req][data][status]`，同步轮询完成；最多 4 个实例；Linux（blk-mq `/dev/evblkN`）、FreeBSD（GEOM `g_disk` `/dev/evblkN`）、NetBSD（`dk(4)` `/dev/evblkNd`）已作为 OS 真实块设备注册，其余 shim 仍为自测 |
+| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown`；多实例 `virtio_blk_alloc_inst` / `init_pci_inst` / `read_inst` / `write_inst` / `flush_inst` / `capacity_inst` / `block_size_inst` / `shutdown_inst` | 3 描述符链 `[req][data][status]`，同步轮询完成；最多 4 个实例；Linux（blk-mq `/dev/evblkN`）、FreeBSD（GEOM `g_disk` `/dev/evblkN`）、NetBSD（`dk(4)` `/dev/evblkNd`）、OpenBSD（`struct disk` + `bdevsw` `/dev/evblkN`）、DragonFly（`disk_create`/`dev_ops` `/dev/evblkN`）已作为 OS 真实块设备注册，其余 shim 仍为自测 |
 | virtio-rng (id 4) | `rng.rs` / `rng_dev.rs` | `virtio_rng_init[_pci]` / `read` / `features` / `shutdown` | 单队列（8 项）、单 device-writable 描述符（最多 64 字节/次），同步轮询完成；已接入全部 6 OS shim 并 QEMU 验证 |
 | virtio-balloon (id 5) | `balloon.rs` / `balloon_dev.rs` | `virtio_balloon_init[_pci]` / `features` / `num_pages` / `actual` / `config_actual` / `inflate` / `deflate` / `shutdown` | inflateq(0) + deflateq(1) 各 8 项，PFN 数组 device-readable 提交，同步轮询完成并维护配置空间 `actual`（偏移 4）；已接入全部 6 OS shim 并 QEMU 验证 |
-| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown`；多实例 `virtio_net_alloc_inst` / `init_pci_inst` / `mac_inst` / `link_up_inst` / `tx_inst` / `rx_inst` / `shutdown_inst` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；最多 4 个实例；Linux（`net_device` `evnetN`）、FreeBSD（`ifnet` `evnetN`）、NetBSD（`ifnet` `evnet0`）已作为 OS 真实网卡注册，其余 shim 仍为自测 |
+| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown`；多实例 `virtio_net_alloc_inst` / `init_pci_inst` / `mac_inst` / `link_up_inst` / `tx_inst` / `rx_inst` / `shutdown_inst` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；最多 4 个实例；Linux（`net_device` `evnetN`）、FreeBSD（`ifnet` `evnetN`）、NetBSD（`ifnet` `evnet0`）、OpenBSD（`arpcom`/`ifnet` `evnetN`）、DragonFly（`ifnet` `evnetN`）已作为 OS 真实网卡注册，其余 shim 仍为自测 |
 | virtio-input (id 18) | `input.rs` / `input_dev.rs` | `virtio_input_init[_pci]` / `features` / `name` / `devids` / `evbits` / `absinfo` / `read` / `wait` / `shutdown` | eventq(0) 8×64B 缓冲；配置空间 select/size/data 读取 name/ids/EV_BITS/ABS_INFO；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
 | virtio-9p (id 9) | `p9.rs` / `p9_dev.rs` | `virtio_p9_init[_pci]` / `features` / `tag` / `fid` / `version` / `attach` / `walk` / `lopen` / `read` / `write` / `getattr` / `clunk` / `readdir` / `statfs` / `shutdown` | 9P2000.L over 单 virtqueue(0) `[out frame][in buffer]`；Tgetattr mask 是 u64；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
 | virtio-scsi (id 8) | `scsi.rs` / `scsi_dev.rs` | `virtio_scsi_init[_pci]` / `features` / `command` / `test_unit_ready` / `inquiry` / `read_capacity` / `read10` / `write10` / `sync_cache` / `last_resp` / `shutdown` | **requestq 是队列 2**（0=controlq，1=eventq）；链顺序 data-out: `[req][data][resp]`，data-in: `[req][resp][data]`；LUN[0]=1；CDB/sense 默认 32/96；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
@@ -152,6 +152,18 @@ virtio-net 测试（`virtio-net-pci-non-transitional`，1af4:1041；guest 读取
   移除 `virtio* at pv?`/`virtio* at pci?` 与 `include "dev/virtio/virtio.config"`，`vioif0` 不再
   出现，`evnet0` 与 `evblk0d` 独占设备；DAD 期间地址短暂 TENTATIVE 属正常
   （`sysctl -w net.inet.ip.dad_count=0` 可立即使用）。
+- OpenBSD：`shims/openbsd/evcore.c` 把 1af4:1042 注册为 `struct disk` + `bdevsw[19]`
+  （`evblk0` 块设备，`/dev/evblk0`；`disk_attach` + 自带 disklabel，`d_strategy` 转
+  `virtio_blk_*_inst`；实测 `dd` 写/读回 `QQQQQQQQ` 通过），1af4:1041 注册为 `arpcom`/`ifnet`
+  `evnet0`（`if_attach` + `ether_ifattach` + 后台 kthread 收包，实测 `PING_OK` 通过）。
+  `build-in-openbsd.sh` 的 `EASYFSMOD_MP` 已排除所有原生 virtio/vioblk/vio 驱动，并把
+  `evblk_open/close/strategy/ioctl/dump/size` 填入 `sys/arch/amd64/amd64/conf.c` 的
+  `bdevsw` 槽位 19（原型必须在 `bdevsw[]` 声明前）。
+- DragonFly：`shims/dragonfly/evcore.c` 把 1af4:1042 注册为 `disk_create` + `dev_ops`
+  （`evblk0`，`d_strategy` 经 `bkvasync` 转 `virtio_blk_*_inst`；实测 `dd` 写/读回
+  `QQQQQQQQ` 通过），1af4:1041 注册为 `ifnet` `evnet0`（`if_alloc(IFT_ETHER)` +
+  `ether_ifattach` + rx kthread；实测 `PING_OK` 通过）。注意每个 PCI function 必须有独立
+  softc（`device_get_softc`），不能用全局单例。
 
 ### Redox 用户态驱动 shim（`shims/redox`）
 
