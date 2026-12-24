@@ -30,7 +30,7 @@ CFLAGS=(-target x86_64-unknown-haiku -ffreestanding -fno-stack-protector -fno-bu
 	-mno-red-zone -fPIC -D_KERNEL_MODE -D__HAIKU__ -DARCH_x86_64 -nostdinc
 	-isystem "$CLANG_INC"
 	-I"$H" -I"$H/os" -I"$H/os/storage" -I"$H/os/device" -I"$H/os/drivers"
-	-I"$H/os/kernel" -I"$H/os/support" -I"$H/posix" -I"$H/config" -I"$H/private"
+	-I"$H/os/kernel" -I"$H/os/support" -I"$H/posix" -I"$H/config" -I"$H/private" -I"$H/private/net" -I"$H/private/kernel" -I"$H/private/kernel/util" -I"$H/private/kernel/arch/x86"
 	-O2 -Wall)
 
 if [ ! -f virtio_core_kmod.o ]; then
