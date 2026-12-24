@@ -1,0 +1,342 @@
+//! Unified DMA buffer pool, shared by every OS shim.
+//!
+//! The platform `HalTable::dma_alloc` / `dma_free` callbacks are the "raw" contiguous-memory
+//! allocator for one OS (per-call kernel APIs: `dma_alloc_attrs`, `contigmalloc`,
+//! `create_area`, `MmAllocateContiguousMemory`, `IOBufferMemoryDescriptor`,
+//! `memory_fd(phys_contiguous)`, or a pre-mapped region bump on illumos / the BSDs).
+//!
+//! The virtio drivers allocate a ~4 KiB receive buffer for every request and free it on the
+//! next poll, so on platforms whose raw allocator never reclaims memory (a pre-mapped region)
+//! the device would run dry after ~250 replies.  This pool sits between the drivers and the
+//! raw callbacks on every OS: it requests whole chunks (64 KiB) from the platform, carves
+//! aligned buffers out of them, and returns freed buffers to a coalescing free list so they
+//! are reused.  Chunks are released back to the platform only on [`reset`] (driver detach or
+//! shutdown).
+
+use crate::hal::{DmaBuf, HalTable};
+use core::ptr;
+
+const MAX_CHUNKS: usize = 128;
+const MAX_FREE: usize = 256;
+/// Minimum chunk requested from the platform (keeps small allocations from fragmenting).
+const CHUNK_MIN: usize = 64 * 1024;
+const PAGE: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct Chunk {
+    virt: usize,
+    dma: u64,
+    len: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FreeBlk {
+    chunk: u16,
+    off: usize,
+    len: usize,
+}
+
+struct Pool {
+    hal: HalTable,
+    chunks: [Chunk; MAX_CHUNKS],
+    nchunks: usize,
+    free: [FreeBlk; MAX_FREE],
+    nfree: usize,
+}
+
+fn align_up(v: usize, a: usize) -> usize {
+    (v + a - 1) & !(a - 1)
+}
+
+impl Pool {
+    fn empty(hal: HalTable) -> Self {
+        Pool {
+            hal,
+            chunks: [Chunk { virt: 0, dma: 0, len: 0 }; MAX_CHUNKS],
+            nchunks: 0,
+            free: [FreeBlk::default(); MAX_FREE],
+            nfree: 0,
+        }
+    }
+
+    fn insert_free(&mut self, b: FreeBlk) {
+        if b.len == 0 || self.nfree >= MAX_FREE {
+            return;
+        }
+        // keep the free list sorted by (chunk, off)
+        let mut at = self.nfree;
+        while at > 0 {
+            let p = self.free[at - 1];
+            if p.chunk < b.chunk || (p.chunk == b.chunk && p.off <= b.off) {
+                break;
+            }
+            self.free[at] = p;
+            at -= 1;
+        }
+        self.free[at] = b;
+        self.nfree += 1;
+    }
+
+    fn merge_free(&mut self) {
+        let mut out = 0usize;
+        for i in 0..self.nfree {
+            let b = self.free[i];
+            if out > 0 {
+                let p = self.free[out - 1];
+                if p.chunk == b.chunk && p.off + p.len == b.off {
+                    self.free[out - 1].len += b.len;
+                    continue;
+                }
+            }
+            self.free[out] = b;
+            out += 1;
+        }
+        self.nfree = out;
+    }
+
+    fn find_free(&mut self, len: usize, align: usize) -> Option<DmaBuf> {
+        for i in 0..self.nfree {
+            let b = self.free[i];
+            let c = self.chunks[b.chunk as usize];
+            let start = align_up(c.virt + b.off, align) - c.virt;
+            if start >= b.off && start + len <= b.off + b.len {
+                self.free[i] = self.free[self.nfree - 1];
+                self.nfree -= 1;
+                let end = start + len;
+                let b_end = b.off + b.len;
+                if start > b.off {
+                    self.insert_free(FreeBlk { chunk: b.chunk, off: b.off, len: start - b.off });
+                }
+                if end < b_end {
+                    self.insert_free(FreeBlk { chunk: b.chunk, off: end, len: b_end - end });
+                }
+                return Some(DmaBuf {
+                    virt: (c.virt + start) as *mut u8,
+                    dma: c.dma + start as u64,
+                    len,
+                });
+            }
+        }
+        None
+    }
+
+    unsafe fn add_chunk(&mut self, len: usize, align: usize) -> bool {
+        if self.nchunks >= MAX_CHUNKS {
+            return false;
+        }
+        let mut raw = DmaBuf { virt: ptr::null_mut(), dma: 0, len: 0 };
+        if !(self.hal.dma_alloc)(self.hal.ctx, len, align, &mut raw) {
+            return false;
+        }
+        if raw.virt.is_null() || raw.len < len {
+            return false;
+        }
+        let idx = self.nchunks;
+        self.chunks[idx] = Chunk { virt: raw.virt as usize, dma: raw.dma, len: raw.len };
+        self.nchunks += 1;
+        self.insert_free(FreeBlk { chunk: idx as u16, off: 0, len: raw.len });
+        self.merge_free();
+        true
+    }
+
+    unsafe fn alloc(&mut self, len: usize, align: usize) -> Option<DmaBuf> {
+        if len == 0 {
+            return None;
+        }
+        let align = if align < 64 { 64 } else { align };
+        if let Some(b) = self.find_free(len, align) {
+            return Some(b);
+        }
+        // request a whole chunk from the platform allocator, then carve from it
+        let chunk_align = if align > PAGE { align } else { PAGE };
+        let mut chunk_len = align_up(if len > CHUNK_MIN { len } else { CHUNK_MIN }, PAGE);
+        loop {
+            if self.add_chunk(chunk_len, chunk_align) {
+                break;
+            }
+            let min_len = align_up(len, PAGE);
+            if chunk_len <= min_len {
+                return None;
+            }
+            chunk_len = min_len;
+        }
+        self.find_free(len, align)
+    }
+
+    fn free(&mut self, b: DmaBuf) {
+        if b.virt.is_null() || b.len == 0 {
+            return;
+        }
+        let virt = b.virt as usize;
+        let mut ci = None;
+        for i in 0..self.nchunks {
+            let c = self.chunks[i];
+            if virt >= c.virt && virt < c.virt + c.len {
+                ci = Some(i);
+                break;
+            }
+        }
+        let Some(i) = ci else { return };
+        let off = virt - self.chunks[i].virt;
+        for f in 0..self.nfree {
+            if self.free[f].chunk as usize == i && self.free[f].off <= off
+                && off < self.free[f].off + self.free[f].len
+            {
+                return; // already free (double free guard)
+            }
+        }
+        self.insert_free(FreeBlk { chunk: i as u16, off, len: b.len });
+        self.merge_free();
+    }
+
+    unsafe fn release_chunks(&mut self) {
+        for i in 0..self.nchunks {
+            let c = self.chunks[i];
+            let raw = DmaBuf { virt: c.virt as *mut u8, dma: c.dma, len: c.len };
+            (self.hal.dma_free)(self.hal.ctx, &raw);
+        }
+        self.nchunks = 0;
+        self.nfree = 0;
+    }
+}
+
+static mut POOL: Option<Pool> = None;
+
+/// Get the pool, (re)initialising it when the platform HAL changes.
+unsafe fn pool_with(hal: &HalTable) -> &'static mut Pool {
+    let pp = ptr::addr_of_mut!(POOL);
+    let same = match (*pp).as_ref() {
+        Some(p) => p.hal.ctx == hal.ctx
+            && p.hal.dma_alloc as usize == hal.dma_alloc as usize
+            && p.hal.dma_free as usize == hal.dma_free as usize,
+        None => false,
+    };
+    if !same {
+        if let Some(p) = (*pp).as_mut() {
+            p.release_chunks();
+        }
+        *pp = Some(Pool::empty(*hal));
+    }
+    (*pp).as_mut().unwrap()
+}
+
+/// Allocate a DMA buffer through the unified pool.
+pub unsafe fn alloc(hal: &HalTable, len: usize, align: usize) -> Option<DmaBuf> {
+    pool_with(hal).alloc(len, align)
+}
+
+/// Return a DMA buffer to the unified pool (reused by later allocations).
+pub unsafe fn free(hal: &HalTable, buf: DmaBuf) {
+    pool_with(hal).free(buf);
+}
+
+/// Release every chunk back to the platform allocator (driver detach / shutdown).
+pub unsafe fn reset() {
+    let pp = ptr::addr_of_mut!(POOL);
+    if let Some(p) = (*pp).as_mut() {
+        p.release_chunks();
+    }
+}
+
+/// C ABI: release all pooled chunks back to the platform allocator.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_dma_pool_reset() {
+    reset();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hal::DmaBuf as Buf;
+    use core::ffi::c_void;
+
+    static mut BUF: [u8; 1 << 20] = [0; 1 << 20];
+    static mut NEXT: usize = 0;
+    static mut FREES: usize = 0;
+
+    unsafe extern "C" fn t_alloc(_c: *mut c_void, len: usize, align: usize, out: *mut Buf) -> bool {
+        let a = if align < 64 { 64 } else { align };
+        let base = ptr::addr_of_mut!(BUF) as usize;
+        let at = (base + NEXT + a - 1) & !(a - 1);
+        if at - base + len > (1 << 20) {
+            return false;
+        }
+        NEXT = (at - base) + len;
+        *out = Buf { virt: at as *mut u8, dma: at as u64, len };
+        true
+    }
+    unsafe extern "C" fn t_free(_c: *mut c_void, _b: *const Buf) {
+        FREES += 1;
+    }
+    unsafe extern "C" fn t_mm(_c: *mut c_void, _a: usize) -> u8 { 0 }
+    unsafe extern "C" fn t_mw(_c: *mut c_void, _a: usize, _v: u8) {}
+    unsafe extern "C" fn t_r16(_c: *mut c_void, _a: usize) -> u16 { 0 }
+    unsafe extern "C" fn t_w16(_c: *mut c_void, _a: usize, _v: u16) {}
+    unsafe extern "C" fn t_r32(_c: *mut c_void, _a: usize) -> u32 { 0 }
+    unsafe extern "C" fn t_w32(_c: *mut c_void, _a: usize, _v: u32) {}
+    unsafe extern "C" fn t_pc(_c: *mut c_void, _o: u16, _l: u8) -> u32 { 0 }
+    unsafe extern "C" fn t_pw(_c: *mut c_void, _o: u16, _l: u8, _v: u32) {}
+    extern "C" fn t_now(_c: *mut c_void) -> u64 { 0 }
+    extern "C" fn t_delay(_c: *mut c_void, _u: u32) {}
+    extern "C" fn t_ps(_c: *mut c_void) -> usize { 4096 }
+    extern "C" fn t_log(_c: *mut c_void, _l: u8, _m: *const u8, _n: usize) {}
+
+    fn hal() -> HalTable {
+        HalTable {
+            ctx: core::ptr::null_mut(),
+            mmio_read8: t_mm, mmio_write8: t_mw,
+            mmio_read16: t_r16, mmio_write16: t_w16,
+            mmio_read32: t_r32, mmio_write32: t_w32,
+            pci_read_config: t_pc, pci_write_config: t_pw,
+            dma_alloc: t_alloc, dma_free: t_free,
+            dma_sync_for_device: t_free, dma_sync_for_cpu: t_free,
+            now_us: t_now, delay_us: t_delay, page_size: t_ps, log: t_log,
+        }
+    }
+
+    #[test]
+    fn pool_reuses_and_bounds_growth() {
+        unsafe {
+            // NOTE: the pool is a process-global; keep all assertions in one test.
+            reset();
+            NEXT = 0;
+            FREES = 0;
+            let h = hal();
+            // 1) freed blocks are reused before any new chunk is requested
+            let mut live = [Buf { virt: ptr::null_mut(), dma: 0, len: 0 }; 4];
+            for i in 0..4 {
+                live[i] = alloc(&h, 4096, 4096).unwrap();
+                assert_eq!((live[i].virt as usize) & 4095, 0);
+                assert_eq!(live[i].len, 4096);
+            }
+            for i in 0..4 {
+                free(&h, live[i]);
+            }
+            let used_before = NEXT;
+            let mut reused = 0;
+            for _ in 0..4 {
+                let b = alloc(&h, 4096, 4096).unwrap();
+                if live.iter().any(|l| l.virt == b.virt) {
+                    reused += 1;
+                }
+                free(&h, b);
+            }
+            assert_eq!(reused, 4, "freed blocks must be reused");
+            assert_eq!(used_before, NEXT, "no new platform allocations (used={} next={})", used_before, NEXT);
+            assert_eq!(FREES, 0, "no chunk released before reset");
+            reset();
+            assert_eq!(FREES, 1, "one chunk released on reset");
+
+            // 2) 2000 RPC-like alloc/free cycles stay within one 64 KiB chunk
+            NEXT = 0;
+            for _ in 0..2000 {
+                let b = alloc(&h, 4096, 4096).unwrap();
+                assert_eq!(b.len, 4096);
+                free(&h, b);
+            }
+            assert!(NEXT <= CHUNK_MIN + PAGE, "only one chunk should be requested (got {})", NEXT);
+            reset();
+        }
+    }
+
+}

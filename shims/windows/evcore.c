@@ -553,6 +553,13 @@ typedef struct _RTL_USER_PROCESS_PARAMETERS0 {
 	PVOID PackageDependencyData;
 	ULONG ProcessGroupId;
 	ULONG LoaderThreads;
+	/* Newer Win10/11 tail fields; build 10.0.26200 has header size 0x448. */
+	UNICODE_STRING RedirectionDllName;
+	UNICODE_STRING HeapPartitionName;
+	ULONG_PTR DefaultThreadpoolCpuSetMasks;
+	ULONG DefaultThreadpoolCpuSetMaskCount;
+	ULONG DefaultThreadpoolThreadContextFlags;
+	BYTE Reserved[4];
 } RTL_USER_PROCESS_PARAMETERS0;
 
 typedef struct _PS_ATTRIBUTE_X {
@@ -642,6 +649,7 @@ static int wfmt(char *out, size_t cap, const char *fmt, ...)
 static int gSsdtInit;
 static SDT_X *gSsdt;
 static PVOID gNtdllBase;
+
 static SIZE_T gNtdllSize;
 static HANDLE gNtdllSection;
 
@@ -700,9 +708,7 @@ win_init_kernel_ranges(void)
 	PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
 	for (USHORT i = 0; i < nt->FileHeader.NumberOfSections && gExecCount < 24; i++, sec++) {
 		ULONG ch = sec->Characteristics;
-		int is_page = sec->Name[0] == 'P' && sec->Name[1] == 'A' &&
-		    sec->Name[2] == 'G' && sec->Name[3] == 'E';
-		if ((ch & IMAGE_SCN_MEM_EXECUTE) || is_page) {
+		if (ch & IMAGE_SCN_MEM_EXECUTE) {
 			ULONG_PTR lo = (ULONG_PTR)base + sec->VirtualAddress;
 			ULONG len = sec->Misc.VirtualSize;
 			if (len) {
@@ -714,27 +720,53 @@ win_init_kernel_ranges(void)
 	}
 }
 
+static int
+win_sdt_plausible(ULONG_PTR sdtp)
+{
+	if (!gKernelBase || sdtp < gKernelBase || sdtp + 0x18 > gKernelBase + gKernelSize)
+		return 0;
+	/* SDT layout: ServiceTable (qword), Count, Limit (dword at +0x10), ArgumentTable. */
+	ULONG_PTR st = *(ULONG_PTR *)sdtp;
+	ULONG lim = *(ULONG *)(sdtp + 0x10);
+	if (st < gKernelBase || st + 16 * 4 > gKernelBase + gKernelSize)
+		return 0;
+	if (lim < 0x100 || lim > 0x2000)
+		return 0;
+	return win_service_table_plausible(st, 16);
+}
+
 static ULONG_PTR
 win_get_ssdt(void)
 {
 	win_init_kernel_ranges();
 	if (!gExecCount || !gKernelBase)
 		return 0;
-	/* KiServiceTable (array of 32-bit relative offsets) in Windows 11 25H2
-	 * (build 10.0.26200): RVA 0xfd9eb0 in the PAGEDATA section. */
-	{
-		ULONG_PTR known = gKernelBase + 0xfd9eb0;
-		if (win_service_table_plausible(known, 16))
-			return known;
-	}
-	/* Fallback: the .data/PAGE pointer slot that references the table. */
-	{
-		ULONG_PTR pslot = gKernelBase + 0xb2bc60;
-		if (pslot + 8 <= gKernelBase + gKernelSize) {
-			ULONG_PTR t = *(ULONG_PTR *)pslot;
-			if (win_service_table_plausible(t, 16))
-				return t;
+	/* Classic path: KiSystemCall64 loads the service descriptor table with
+	 * `lea r10, [rip+disp32]` (4C 8D 15) and then reads the (sign-extended)
+	 * 32-bit relative service-table entry. */
+	ULONGLONG lstar = __readmsr(0xc0000082);
+	if (lstar && lstar >= gKernelBase && lstar < gKernelBase + gKernelSize) {
+		UCHAR *b = (UCHAR *)(ULONG_PTR)lstar;
+		for (int i = 0; i < 0x2000 - 8; i++) {
+			if (b[i] == 0x4c && b[i + 1] == 0x8d && b[i + 2] == 0x15) {
+				INT32 disp = *(INT32 *)(b + i + 3);
+				ULONG_PTR target = (ULONG_PTR)(b + i + 7 + disp);
+				if (win_sdt_plausible(target))
+					return *(ULONG_PTR *)target;
+			}
 		}
+	}
+	/* Windows 11 25H2 (build 10.0.26200) uses KVA shadowing: LSTAR points at
+	 * KiSystemCall64Shadow in KVASCODE which jumps into .text, and the syscall
+	 * dispatcher loads KeServiceDescriptorTable from the CFGRO section
+	 * (RVA 0x12018c0; entry +0x20 is the shadow SDT). */
+	{
+		ULONG_PTR sdt = gKernelBase + 0x12018c0;
+		if (win_sdt_plausible(sdt))
+			return *(ULONG_PTR *)sdt;
+		ULONG_PTR sdt2 = gKernelBase + 0x12018e0;
+		if (win_sdt_plausible(sdt2))
+			return *(ULONG_PTR *)sdt2;
 	}
 	return 0;
 }
@@ -833,7 +865,7 @@ win_nt_init(void)
 	if (!NT_SUCCESS(ost)) {
 		return;
 	}
-	/* `table` is the KiServiceTable array itself (not an SDT descriptor). */
+	/* `table` is KiServiceTable (from the SDT); the SDT Limit field bounds indices. */
 	gFakeSdt.ServiceTable = (ULONG *)table;
 	gFakeSdt.Count = NULL;
 	gFakeSdt.Limit = 0x2000;
@@ -1172,66 +1204,109 @@ w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	char out_path[200], err_path[200];
 	wfmt(out_path, sizeof(out_path), "\\??\\C:\\Windows\\Temp\\evcore-out-%08x.txt", seq);
 	wfmt(err_path, sizeof(err_path), "\\??\\C:\\Windows\\Temp\\evcore-err-%08x.txt", seq);
-	/* Build a command line for cmd.exe /c that redirects output.  Use the short
-	 * path form; in the oz environment C:\Windows\Temp exists. */
-	char cmd[900];
-	size_t cl = 0;
-	cl += (size_t)wfmt(cmd + cl, sizeof(cmd) - cl, "cmd.exe /c ");
-	if (cwd_len > 0 && cwd_len < 260) {
-		char cd[300];
-		size_t k = cwd_len < sizeof(cd) - 1 ? cwd_len : sizeof(cd) - 1;
-		memcpy(cd, cwd, k); cd[k] = 0;
-		cl += (size_t)wfmt(cmd + cl, sizeof(cmd) - cl, "cd /d \"%s\" & ", cd);
-	}
-	if (shell_len > 0) {
-		size_t k = shell_len < 600 ? shell_len : 600;
-		if (cl + k + 160 < sizeof(cmd)) {
-			memcpy(cmd + cl, shell, k);
-			cl += k;
-		}
-	} else if (argc > 0) {
-		for (size_t i = 0; i < argc && cl + 8 < sizeof(cmd); i++) {
-			if (cl + argv[i].len + 8 >= sizeof(cmd))
-				break;
-			memcpy(cmd + cl, argv[i].p, argv[i].len);
-			cl += argv[i].len;
-			cmd[cl++] = ' ';
-		}
-	} else {
-		return -22;
-	}
-	/* redirect to the DOS path */
-	char dos_out[200], dos_err[200];
+	char dos_out[200], dos_err[200], dos_bat[200];
 	wfmt(dos_out, sizeof(dos_out), "C:\\Windows\\Temp\\evcore-out-%08x.txt", seq);
 	wfmt(dos_err, sizeof(dos_err), "C:\\Windows\\Temp\\evcore-err-%08x.txt", seq);
-	cl += (size_t)wfmt(cmd + cl, sizeof(cmd) - cl, " > %s 2> %s", dos_out, dos_err);
+	wfmt(dos_bat, sizeof(dos_bat), "C:\\Windows\\Temp\\evcore-cmd-%08x.bat", seq);
+	/* Write the user command into a batch file so any redirections the user
+	 * command contains stay intact; our own output capture redirects the whole
+	 * batch file. */
+	{
+		static char bat[1600];
+		size_t bl = 0;
+		#define BATC(s) do { size_t _n = strlen(s); if (bl + _n + 4 < sizeof(bat)) { memcpy(bat + bl, s, _n); bl += _n; } } while (0)
+		BATC("@echo off\r\n");
+		for (size_t i = 0; i < envc; i++) {
+			static char ek[528];
+			size_t k = env[i].len < sizeof(ek) - 8 ? env[i].len : sizeof(ek) - 8;
+			ek[0] = 's'; ek[1] = 'e'; ek[2] = 't'; ek[3] = ' '; ek[4] = '"';
+			memcpy(ek + 5, env[i].p, k);
+			ek[5 + k] = '"'; ek[6 + k] = '\r'; ek[7 + k] = '\n';
+			size_t en = 8 + k;
+			if (bl + en + 4 < sizeof(bat)) { memcpy(bat + bl, ek, en); bl += en; }
+		}
+		if (cwd_len > 0 && cwd_len < 260) {
+			static char cd[300];
+			size_t k = cwd_len < sizeof(cd) - 1 ? cwd_len : sizeof(cd) - 1;
+			memcpy(cd, cwd, k); cd[k] = 0;
+			static char line[340];
+			int ln = ev_vwfmt(line, sizeof(line), "cd /d \"%s\"\r\n", cd);
+			if (ln > 0 && bl + (size_t)ln + 4 < sizeof(bat)) { memcpy(bat + bl, line, (size_t)ln); bl += (size_t)ln; }
+		}
+		if (shell_len > 0) {
+			size_t k = shell_len < 900 ? shell_len : 900;
+			if (bl + k + 8 < sizeof(bat)) {
+				/* normalize lone LF to CRLF for cmd.exe batch parsing */
+				for (size_t i = 0; i < k; i++) {
+					if (shell[i] == '\n' && (i == 0 || shell[i - 1] != '\r'))
+						bat[bl++] = '\r';
+					bat[bl++] = (char)shell[i];
+				}
+				bat[bl++] = '\r'; bat[bl++] = '\n';
+			}
+		} else if (argc > 0) {
+			for (size_t i = 0; i < argc && bl + 8 < sizeof(bat); i++) {
+				size_t k = argv[i].len;
+				if (bl + k + 8 >= sizeof(bat)) break;
+				memcpy(bat + bl, argv[i].p, k);
+				bl += k;
+				bat[bl++] = ' ';
+			}
+			bat[bl++] = '\r'; bat[bl++] = '\n';
+		} else {
+			return -22;
+		}
+		#undef BATC
+		int32_t wr = w_write_file(NULL, (const uint8_t *)dos_bat, strlen(dos_bat), 0,
+		    (const uint8_t *)bat, bl);
+		if (wr < 0)
+			return wr;
+	}
+	/* Build the command line for cmd.exe: run the batch file and capture its
+	 * stdout/stderr into temp files. */
+	static char cmd[900];
+	size_t cl = (size_t)wfmt(cmd, sizeof(cmd), "cmd.exe /c %s > %s 2> %s", dos_bat, dos_out, dos_err);
 	cmd[cl < sizeof(cmd) ? cl : sizeof(cmd) - 1] = 0;
 
-	WCHAR image[64], cmdl[1200];
+	static WCHAR image[64];
 	win_utf8_to_utf16("\\??\\C:\\Windows\\System32\\cmd.exe", image, 64);
-	WCHAR wtmp[1200];
+	static WCHAR wtmp[1200];
 	win_utf8_to_utf16(cmd, wtmp, 1200);
-	(void)cmdl;
 	UNICODE_STRING uimage, ucmd, ucur, udesktop, uempty;
 	RtlInitUnicodeString(&uimage, image);
 	RtlInitUnicodeString(&ucmd, wtmp);
 	RtlInitUnicodeString(&ucur, L"C:\\Windows\\System32");
 	RtlInitUnicodeString(&udesktop, L"WinSta0\\Default");
 	RtlInitUnicodeString(&uempty, L"");
-	RTL_USER_PROCESS_PARAMETERS0 *params = NULL;
+	/* Build the environment block (UTF-16, double NUL terminated).  Without an
+	 * environment the child exits early (STATUS_NO_MEMORY / boot failure). */
+	static const WCHAR base_env[] =
+	    L"SystemRoot=C:\\Windows\0"
+	    L"windir=C:\\Windows\0"
+	    L"SystemDrive=C:\0"
+	    L"ComSpec=C:\\Windows\\System32\\cmd.exe\0"
+	    L"PATH=C:\\Windows\\System32;C:\\Windows\0"
+	    L"TEMP=C:\\Windows\\Temp\0"
+	    L"TMP=C:\\Windows\\Temp\0";
+	ULONG env_chars = (ULONG)(sizeof(base_env) / sizeof(WCHAR));
+	for (size_t i = 0; i < envc; i++)
+		env_chars += (ULONG)(env[i].len + 3);
+	ULONG env_bytes = env_chars * 2 + 16;
+	ULONG str_len = (ULONG)(((uimage.Length + 2 + 7) & ~7u) +
+		((ucmd.Length + 2 + 7) & ~7u) + ((ucur.Length + 2 + 7) & ~7u) +
+		((udesktop.Length + 2 + 7) & ~7u));
 	ULONG header = (ULONG)((sizeof(RTL_USER_PROCESS_PARAMETERS0) + 7) & ~7u);
-	ULONG total = header + 512 + (ULONG)((uimage.Length + 2 + 7) & ~7u) +
-		(ULONG)((ucmd.Length + 2 + 7) & ~7u) + (ULONG)((ucur.Length + 2 + 7) & ~7u) +
-		(ULONG)((udesktop.Length + 2 + 7) & ~7u);
-	params = (RTL_USER_PROCESS_PARAMETERS0 *)ExAllocatePoolWithTag(PagedPool, total, 'PRVE');
+	ULONG len_hdr = header + str_len;
+	ULONG total = len_hdr + ((env_bytes + 7) & ~7u);
+	RTL_USER_PROCESS_PARAMETERS0 *params =
+	    (RTL_USER_PROCESS_PARAMETERS0 *)ExAllocatePoolWithTag(PagedPool, total, 'PRVE');
 	if (!params)
 		return -12;
 	memset(params, 0, total);
-	params->MaximumLength = total;
-	params->Length = total;
+	params->MaximumLength = len_hdr;
+	params->Length = len_hdr;
 	params->Flags = 1; /* RTL_USER_PROC_PARAMS_NORMALIZED */
 	BYTE *bp = (BYTE *)params + header;
-	/* copy helper */
 	#define COPY_US(dst, src) do { \
 		(dst).Length = (src).Length; \
 		(dst).MaximumLength = (src).Length + 2; \
@@ -1245,6 +1320,29 @@ w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	COPY_US(params->DesktopInfo, udesktop);
 	#undef COPY_US
 	(void)uempty;
+	{
+		WCHAR *ep = (WCHAR *)bp;
+		params->Environment = (PVOID)ep;
+		ULONG ecap = env_bytes / 2;
+		ULONG pos = 0;
+		for (size_t i = 0; i < sizeof(base_env) / sizeof(WCHAR) && pos + 2 < ecap; i++)
+			ep[pos++] = base_env[i];
+		for (size_t i = 0; i < envc; i++) {
+			char tmp[300];
+			size_t k = env[i].len < sizeof(tmp) - 1 ? env[i].len : sizeof(tmp) - 1;
+			memcpy(tmp, env[i].p, k);
+			tmp[k] = 0;
+			WCHAR we[320];
+			win_utf8_to_utf16(tmp, we, 320);
+			for (int j = 0; we[j] && pos + 3 < ecap; j++)
+				ep[pos++] = we[j];
+			ep[pos++] = 0;
+		}
+		ep[pos++] = 0; /* double NUL ends the environment block */
+		ep[pos++] = 0;
+		params->EnvironmentSize = (ULONG_PTR)(pos * sizeof(WCHAR));
+		params->EnvironmentVersion = 1;
+	}
 
 	PS_CREATE_INFO_X ci;
 	memset(&ci, 0, sizeof(ci));
@@ -1252,33 +1350,26 @@ w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	ci.State = 0;
 	PS_ATTRIBUTE_LIST_X al;
 	memset(&al, 0, sizeof(al));
-	al.TotalLength = sizeof(al);
+	al.TotalLength = offsetof(PS_ATTRIBUTE_LIST_X, Attributes) + sizeof(PS_ATTRIBUTE_X);
 	/* PS_ATTRIBUTE_IMAGE_NAME = 5 | 0x20000 */
 	al.Attributes[0].Attribute = 0x00020005;
 	al.Attributes[0].Size = uimage.Length;
 	al.Attributes[0].ValuePtr = uimage.Buffer;
 
 	HANDLE hp = NULL, ht = NULL;
-	/* Initial thread is created suspended; the 7th/8th args are process/thread
-	 * create flags and the initial thread flags (THREAD_CREATE_FLAGS_CREATE_SUSPENDED = 1). */
 	NTSTATUS st = gNtCreateUserProcess(&hp, &ht, 0x1fffff, 0x1fffff, NULL, NULL, 0, 1,
 		params, &ci, &al);
-	ExFreePoolWithTag(params, 'PRVE');
 	if (!NT_SUCCESS(st)) {
-		ev_report("evrp exec: NtCreateUserProcess failed 0x%08x\n", (unsigned)st);
+		ExFreePoolWithTag(params, 'PRVE');
+		ev_report("evrp exec: NtCreateUserProcess failed 0x%08x state=%u\n",
+		    (unsigned)st, (unsigned)ci.State);
 		return -5;
 	}
 	gNtResumeThread(ht, NULL);
+	/* The kernel may still reference the normalized parameter block while the
+	 * initial thread is being resumed, so free it only now. */
+	ExFreePoolWithTag(params, 'PRVE');
 	ZwClose(ht);
-	/* process handle must stay open to poll exit; store its pid */
-	uint64_t pid = seq;
-	{
-		PROCESS_BASIC_INFORMATION_X pbi;
-		ULONG ret = 0;
-		memset(&pbi, 0, sizeof(pbi));
-		if (NT_SUCCESS(gNtQueryInformationProcess(hp, 0, &pbi, sizeof(pbi), &ret)))
-			pid = (uint64_t)(ULONG_PTR)pbi.UniqueProcessId;
-	}
 	wprocs[slot].used = 1;
 	wprocs[slot].pid = seq;
 	wprocs[slot].off_out = 0;
@@ -1289,7 +1380,6 @@ w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	wprocs[slot].handle = hp;
 	strcpy(wprocs[slot].out_path, out_path);
 	strcpy(wprocs[slot].err_path, err_path);
-	/* store process handle in high bits? keep simple: we leak handle, leak is bounded */
 	*out_pid = seq;
 	return 0;
 }
@@ -1322,7 +1412,15 @@ w_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outlen
 		NTSTATUS st = ZwWaitForSingleObject((HANDLE)p->handle, FALSE, &zero);
 		if (st != STATUS_TIMEOUT) {
 			p->reaped = 1;
-			p->code = NT_SUCCESS(st) ? 0 : -1;
+			p->code = 0;
+			if (gNtQueryInformationProcess) {
+				PROCESS_BASIC_INFORMATION_X pbi;
+				ULONG ret = 0;
+				memset(&pbi, 0, sizeof(pbi));
+				if (NT_SUCCESS(gNtQueryInformationProcess((HANDLE)p->handle, 0,
+				    &pbi, sizeof(pbi), &ret)))
+					p->code = (int32_t)(NTSTATUS)(ULONG_PTR)pbi.Reserved1;
+			}
 			/* final drain */
 			*outlen += (size_t)w_read_new(p->out_path, &p->off_out, out + *outlen,
 				outcap - *outlen);

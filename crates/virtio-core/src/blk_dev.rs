@@ -17,7 +17,7 @@ use crate::pci::{BarMap, VirtioPci};
 use crate::queue::{SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 use crate::serial_dev::HalPtr;
 use crate::transport::DevTransport;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Where the virtio-blk device lives.
 #[derive(Clone, Copy)]
@@ -43,8 +43,11 @@ struct BlkState {
     last_status: u8,
 }
 
-static mut BLK: Option<BlkState> = None;
-static IN_USE: AtomicBool = AtomicBool::new(false);
+/// Maximum number of simultaneously initialised virtio-blk instances.
+pub const MAX_BLK_INSTANCES: usize = 4;
+
+static mut BLKS: [Option<BlkState>; MAX_BLK_INSTANCES] = [None, None, None, None];
+static INST_USED: AtomicU32 = AtomicU32::new(0);
 
 fn transport<'a>(hal: &'a HalPtr, cfg: &BlkTransportCfg) -> Option<DevTransport<'a>> {
     match *cfg {
@@ -296,6 +299,26 @@ impl BlkState {
         let req = Request::new(req_type::FLUSH, 0);
         self.submit(&req, core::ptr::null_mut(), 0, false)
     }
+
+    fn shutdown(self) {
+        unsafe {
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.reset();
+        }
+        if let Some(q) = self.queue {
+            self.hal.dma_free(*q.buffer());
+        }
+        if let Some(b) = self.req_buf {
+            self.hal.dma_free(b);
+        }
+        if let Some(b) = self.data_buf {
+            self.hal.dma_free(b);
+        }
+        if let Some(b) = self.status_buf {
+            self.hal.dma_free(b);
+        }
+        }
+    }
 }
 
 fn rd32_pci(p: &VirtioPci, off: usize) -> u32 {
@@ -306,17 +329,56 @@ fn rd32_pci(p: &VirtioPci, off: usize) -> u32 {
     u32::from_le_bytes(b)
 }
 
-fn with_dev<R>(f: impl FnOnce(&mut BlkState) -> R) -> Option<R> {
+fn with_inst<R>(inst: i32, f: impl FnOnce(&mut BlkState) -> R) -> Option<R> {
+    if inst < 0 || inst as usize >= MAX_BLK_INSTANCES {
+        return None;
+    }
     unsafe {
-        let ptr = core::ptr::addr_of_mut!(BLK);
-        (*ptr).as_mut().map(f)
+        let arr = &mut *core::ptr::addr_of_mut!(BLKS);
+        arr[inst as usize].as_mut().map(f)
     }
 }
 
-/// C ABI: initialise a virtio-blk PCI modern device. Returns 0 on success, negative on error.
+fn alloc_inst() -> i32 {
+    for i in 0..MAX_BLK_INSTANCES {
+        let bit = 1u32 << i;
+        if INST_USED.fetch_or(bit, Ordering::SeqCst) & bit == 0 {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+fn free_inst(inst: i32) {
+    if inst >= 0 && (inst as usize) < MAX_BLK_INSTANCES {
+        INST_USED.fetch_and(!(1u32 << (inst as usize)), Ordering::SeqCst);
+    }
+}
+
+/// C ABI: allocate a virtio-blk instance handle (0..MAX_BLK_INSTANCES-1) or a negative error.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_blk_init_pci(hal: *const crate::hal::HalTable, bars: *const BarMap) -> i32 {
-    if hal.is_null() || bars.is_null() || IN_USE.swap(true, Ordering::SeqCst) {
+pub unsafe extern "C" fn virtio_blk_alloc_inst() -> i32 {
+    alloc_inst()
+}
+
+/// C ABI: release an instance handle without touching the device (used after init failure).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_free_inst(inst: i32) {
+    let arr = &mut *core::ptr::addr_of_mut!(BLKS);
+    if inst >= 0 && (inst as usize) < MAX_BLK_INSTANCES {
+        arr[inst as usize] = None;
+    }
+    free_inst(inst);
+}
+
+/// C ABI: initialise a virtio-blk PCI modern device on instance `inst`. Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_init_pci_inst(
+    inst: i32,
+    hal: *const crate::hal::HalTable,
+    bars: *const BarMap,
+) -> i32 {
+    if hal.is_null() || bars.is_null() || inst < 0 || (inst as usize) >= MAX_BLK_INSTANCES {
         return -1;
     }
     let mut st = BlkState {
@@ -333,17 +395,22 @@ pub unsafe extern "C" fn virtio_blk_init_pci(hal: *const crate::hal::HalTable, b
         last_status: 0,
     };
     if !st.init() {
-        IN_USE.store(false, Ordering::SeqCst);
+        st.shutdown();
         return -2;
     }
-    BLK = Some(st);
+    let arr = &mut *core::ptr::addr_of_mut!(BLKS);
+    arr[inst as usize] = Some(st);
     0
 }
 
-/// C ABI: initialise a virtio-blk MMIO device at `base`. Returns 0 on success, negative on error.
+/// C ABI: initialise a virtio-blk MMIO device at `base` on instance `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_blk_init(hal: *const crate::hal::HalTable, base: usize) -> i32 {
-    if hal.is_null() || IN_USE.swap(true, Ordering::SeqCst) {
+pub unsafe extern "C" fn virtio_blk_init_mmio_inst(
+    inst: i32,
+    hal: *const crate::hal::HalTable,
+    base: usize,
+) -> i32 {
+    if hal.is_null() || inst < 0 || (inst as usize) >= MAX_BLK_INSTANCES {
         return -1;
     }
     let mut st = BlkState {
@@ -360,84 +427,151 @@ pub unsafe extern "C" fn virtio_blk_init(hal: *const crate::hal::HalTable, base:
         last_status: 0,
     };
     if !st.init() {
-        IN_USE.store(false, Ordering::SeqCst);
+        st.shutdown();
         return -2;
     }
-    BLK = Some(st);
+    let arr = &mut *core::ptr::addr_of_mut!(BLKS);
+    arr[inst as usize] = Some(st);
     0
 }
 
-/// C ABI: capacity in 512-byte sectors (0 when not initialised).
+/// C ABI: capacity in 512-byte sectors for instance `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_blk_capacity() -> u64 {
-    with_dev(|d| d.config.capacity).unwrap_or(0)
+pub unsafe extern "C" fn virtio_blk_capacity_inst(inst: i32) -> u64 {
+    with_inst(inst, |d| d.config.capacity).unwrap_or(0)
 }
 
-/// C ABI: logical block size in bytes (defaults to 512).
+/// C ABI: logical block size in bytes for instance `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_blk_block_size() -> u32 {
-    with_dev(|d| if d.config.blk_size == 0 { 512 } else { d.config.blk_size }).unwrap_or(512)
+pub unsafe extern "C" fn virtio_blk_block_size_inst(inst: i32) -> u32 {
+    with_inst(inst, |d| if d.config.blk_size == 0 { 512 } else { d.config.blk_size }).unwrap_or(512)
 }
 
-/// C ABI: negotiated feature bits (low 64).
+/// C ABI: negotiated feature bits for instance `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_blk_features() -> u64 {
-    with_dev(|d| d.negotiated).unwrap_or(0)
+pub unsafe extern "C" fn virtio_blk_features_inst(inst: i32) -> u64 {
+    with_inst(inst, |d| d.negotiated).unwrap_or(0)
 }
 
-/// C ABI: synchronous read of `len` bytes at `sector` (512-byte units). Returns bytes read or negative.
+/// C ABI: synchronous read on instance `inst`. Returns bytes read or negative.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_blk_read(sector: u64, buf: *mut u8, len: usize) -> i32 {
+pub unsafe extern "C" fn virtio_blk_read_inst(inst: i32, sector: u64, buf: *mut u8, len: usize) -> i32 {
     if buf.is_null() || len == 0 {
         return -1;
     }
     let out = core::slice::from_raw_parts_mut(buf, len);
-    with_dev(|d| d.read(sector, out)).unwrap_or(-1)
+    with_inst(inst, |d| d.read(sector, out)).unwrap_or(-1)
 }
 
-/// C ABI: synchronous write of `len` bytes at `sector` (512-byte units). Returns bytes written or negative.
+/// C ABI: synchronous write on instance `inst`. Returns bytes written or negative.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_blk_write(sector: u64, buf: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn virtio_blk_write_inst(inst: i32, sector: u64, buf: *const u8, len: usize) -> i32 {
     if buf.is_null() || len == 0 {
         return -1;
     }
     let data = core::slice::from_raw_parts(buf, len);
-    with_dev(|d| d.write(sector, data)).unwrap_or(-1)
+    with_inst(inst, |d| d.write(sector, data)).unwrap_or(-1)
 }
 
-/// C ABI: flush the device write cache. Returns 0 on success or negative.
+/// C ABI: flush the device write cache on instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_flush_inst(inst: i32) -> i32 {
+    with_inst(inst, |d| d.flush()).unwrap_or(-1)
+}
+
+/// C ABI: last request status byte for instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_last_status_inst(inst: i32) -> u8 {
+    with_inst(inst, |d| d.last_status).unwrap_or(0xff)
+}
+
+/// C ABI: tear down and release instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_shutdown_inst(inst: i32) {
+    if inst < 0 || (inst as usize) >= MAX_BLK_INSTANCES {
+        return;
+    }
+    let arr = &mut *core::ptr::addr_of_mut!(BLKS);
+    if let Some(d) = arr[inst as usize].take() {
+        d.shutdown();
+    }
+    free_inst(inst);
+}
+
+/// C ABI: initialise a virtio-blk PCI modern device on the default instance 0.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_init_pci(hal: *const crate::hal::HalTable, bars: *const BarMap) -> i32 {
+    let inst = alloc_inst();
+    if inst < 0 {
+        return -1;
+    }
+    let rc = virtio_blk_init_pci_inst(inst, hal, bars);
+    if rc != 0 {
+        free_inst(inst);
+    }
+    rc
+}
+
+/// C ABI: initialise a virtio-blk MMIO device at `base` on default instance 0.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_init(hal: *const crate::hal::HalTable, base: usize) -> i32 {
+    let inst = alloc_inst();
+    if inst < 0 {
+        return -1;
+    }
+    let rc = virtio_blk_init_mmio_inst(inst, hal, base);
+    if rc != 0 {
+        free_inst(inst);
+    }
+    rc
+}
+
+/// C ABI: capacity in 512-byte sectors (default instance 0).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_capacity() -> u64 {
+    virtio_blk_capacity_inst(0)
+}
+
+/// C ABI: logical block size in bytes (default instance 0).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_block_size() -> u32 {
+    virtio_blk_block_size_inst(0)
+}
+
+/// C ABI: negotiated feature bits (default instance 0).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_features() -> u64 {
+    virtio_blk_features_inst(0)
+}
+
+/// C ABI: synchronous read (default instance 0).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_read(sector: u64, buf: *mut u8, len: usize) -> i32 {
+    virtio_blk_read_inst(0, sector, buf, len)
+}
+
+/// C ABI: synchronous write (default instance 0).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_write(sector: u64, buf: *const u8, len: usize) -> i32 {
+    virtio_blk_write_inst(0, sector, buf, len)
+}
+
+/// C ABI: flush (default instance 0).
 #[no_mangle]
 pub unsafe extern "C" fn virtio_blk_flush() -> i32 {
-    with_dev(|d| d.flush()).unwrap_or(-1)
+    virtio_blk_flush_inst(0)
 }
 
-/// C ABI: last request status byte (0 = OK).
+/// C ABI: last request status byte (default instance 0).
 #[no_mangle]
 pub unsafe extern "C" fn virtio_blk_last_status() -> u8 {
-    with_dev(|d| d.last_status).unwrap_or(0xff)
+    virtio_blk_last_status_inst(0)
 }
 
-/// C ABI: tear down the device.
+/// C ABI: tear down the default instance 0.
 #[no_mangle]
 pub unsafe extern "C" fn virtio_blk_shutdown() {
-    if let Some(d) = BLK.take() {
-        if let Some(t) = transport(&d.hal, &d.cfg) {
-            t.reset();
-        }
-        if let Some(q) = d.queue {
-            d.hal.dma_free(*q.buffer());
-        }
-        if let Some(b) = d.req_buf {
-            d.hal.dma_free(b);
-        }
-        if let Some(b) = d.data_buf {
-            d.hal.dma_free(b);
-        }
-        if let Some(b) = d.status_buf {
-            d.hal.dma_free(b);
-        }
-    }
-    IN_USE.store(false, Ordering::SeqCst);
+    virtio_blk_shutdown_inst(0);
 }
 
 #[cfg(test)]

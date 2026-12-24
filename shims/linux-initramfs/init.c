@@ -414,11 +414,20 @@ static void h_pci_write_config(void *c, uint16_t o, uint8_t l, uint32_t v) {
 static int h_dma_alloc(void *c, size_t len, size_t align, struct DmaBuf *out) {
     (void)c;
     if (align < 4096) align = 4096;
-    size_t total = len + align;
+    size_t mapsz = (len + 4095) & ~(size_t)4095;
+    size_t total = mapsz + align;
     void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
     if (p == MAP_FAILED) return 0;
     memset(p, 0, total);
     uintptr_t aligned = ((uintptr_t)p + align - 1) & ~(align - 1);
+    /* Map the aligned address onto a fresh region so h_dma_free() can unmap exactly it. */
+    if (aligned != (uintptr_t)p) {
+        munmap(p, total);
+        p = mmap(NULL, mapsz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
+        if (p == MAP_FAILED) return 0;
+        memset(p, 0, mapsz);
+        aligned = (uintptr_t)p;
+    }
     /* Translate the aligned virtual address to a guest physical address via pagemap. */
     int pm = open("/proc/self/pagemap", O_RDONLY);
     if (pm < 0) return 0;
@@ -433,7 +442,11 @@ static int h_dma_alloc(void *c, size_t len, size_t align, struct DmaBuf *out) {
     out->len = len;
     return 1;
 }
-static void h_dma_free(void *c, const struct DmaBuf *b) { (void)c; if (b && b->virt) munmap((void *)((uintptr_t)b->virt & ~(uintptr_t)0xfff), 0x1000); }
+static void h_dma_free(void *c, const struct DmaBuf *b) {
+    (void)c;
+    if (b && b->virt && b->len)
+        munmap((void *)((uintptr_t)b->virt & ~(uintptr_t)0xfff), (b->len + 4095) & ~(size_t)4095);
+}
 static void h_dma_sync_for_device(void *c, const struct DmaBuf *b) { (void)c; (void)b; }
 static void h_dma_sync_for_cpu(void *c, const struct DmaBuf *b) { (void)c; (void)b; }
 static uint64_t h_now_us(void *c) { (void)c; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000; }

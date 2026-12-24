@@ -65,7 +65,7 @@ struct EvHalCtx {
 	IOPCIDevice *pci;
 	IOMemoryMap *maps[6];
 	bool is64[6];
-	EvDmaAlloc dma[64];
+	EvDmaAlloc dma[256];
 	int ndma;
 };
 
@@ -118,7 +118,7 @@ static int ev_dma_alloc(void *cookie, size_t len, size_t align, struct DmaBuf *o
 {
 	EvHalCtx *c = (EvHalCtx *)cookie;
 	(void)align;
-	if (c->ndma >= 64)
+	if (c->ndma >= 256)
 		return 0;
 	size_t size = (len + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
 	IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(

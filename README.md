@@ -11,6 +11,7 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
 
 - `crates/virtio-core/` — `no_std` Rust library (default feature `std` is only for host tests):
   - `hal.rs` — platform abstraction (`Hal` trait, C ABI `HalTable`)
+  - `dma_pool.rs` — unified DMA buffer pool shared by every OS shim (64 KiB chunks from the platform allocator, coalescing free list, released on detach)
   - `queue.rs` — split virtqueue (descriptor / avail / used rings)
   - `mmio.rs` — virtio-mmio version 2 transport (QEMU microvm)
   - `pci.rs` — virtio-pci **modern** transport (capability parsing, BAR map, notify)
@@ -28,6 +29,14 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
   - `gpu.rs` / `gpu_dev.rs` — virtio-gpu 2D (pure software linear framebuffer, no 3D/virgl)
   - `snd.rs` / `snd_dev.rs` — virtio-snd protocol + driver (controlq PCM info/setup/start/stop, txq playback)
   - `rpc.rs` — private "extra" host↔guest frame protocol (EVRP, replaces the userspace agent)
+- `shims/linux/` — Linux loadable PCI driver `evcore.ko`: EVRP over virtio-serial, plus real
+  `blk-mq` block devices (`/dev/evblkN`, 1af4:1042) and `net_device` NICs (`evnetN`, 1af4:1041)
+  backed by the shared core
+- `shims/freebsd/` — FreeBSD kmod `evcore.ko`: EVRP, real GEOM `g_disk` disks (`/dev/evblkN`)
+  and `ifnet` Ethernet interfaces (`evnetN`)
+- `shims/netbsd/` — NetBSD MISC kmod `evcore.kmod`: EVRP, real `dk(4)` disks (`/dev/evblkNd`)
+  and `ifnet` Ethernet interfaces (`evnet0`)
+- `shims/openbsd/`, `shims/dragonfly/`, `shims/illumos/` — kernel shims (shared core selftests + EVRP)
 - `shims/haiku/` — Haiku kernel add-on shim (legacy driver + shared core selftests + EVRP)
 - `shims/darwin/` — Darwin/PureDarwin IOKit kext shim (shared core selftests + EVRP)
 - `shims/windows/` — Windows x64 WDM driver shim `evcore.sys` (also ReactOS x64; x86_64 only; selftests + EVRP)

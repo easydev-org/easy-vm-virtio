@@ -18,7 +18,7 @@ use crate::pci::{BarMap, VirtioPci};
 use crate::queue::{SplitQueue, DESC_F_WRITE};
 use crate::serial_dev::HalPtr;
 use crate::transport::DevTransport;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Maximum Ethernet frame accepted for TX (without the virtio-net header).
 pub const MAX_FRAME: usize = 1522;
@@ -50,8 +50,11 @@ struct NetState {
     in_use: bool,
 }
 
-static mut NET: Option<NetState> = None;
-static LOCK: AtomicBool = AtomicBool::new(false);
+/// Maximum number of simultaneously initialised virtio-net instances.
+pub const MAX_NET_INSTANCES: usize = 4;
+
+static mut NETS: [Option<NetState>; MAX_NET_INSTANCES] = [None, None, None, None];
+static NET_USED: AtomicU32 = AtomicU32::new(0);
 
 fn transport<'a>(hal: &'a HalPtr, cfg: &NetTransportCfg) -> Option<DevTransport<'a>> {
     match *cfg {
@@ -242,17 +245,69 @@ impl NetState {
         self.post_rx();
         0
     }
-}
 
-fn with_dev<R>(f: impl FnOnce(&mut NetState) -> R) -> Option<R> {
-    unsafe {
-        let ptr = core::ptr::addr_of_mut!(NET);
-        (*ptr).as_mut().map(f)
+    fn shutdown(self) {
+        unsafe {
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.reset();
+        }
+        for q in [self.rxq, self.txq].into_iter().flatten() {
+            self.hal.dma_free(*q.buffer());
+        }
+        for b in self.rx_bufs.into_iter().flatten() {
+            self.hal.dma_free(b);
+        }
+        if let Some(b) = self.tx_buf {
+            self.hal.dma_free(b);
+        }
+        }
     }
 }
 
-unsafe fn init_with(cfg: NetTransportCfg, hal: *const crate::hal::HalTable) -> i32 {
-    if hal.is_null() || LOCK.swap(true, Ordering::SeqCst) {
+fn with_inst<R>(inst: i32, f: impl FnOnce(&mut NetState) -> R) -> Option<R> {
+    if inst < 0 || inst as usize >= MAX_NET_INSTANCES {
+        return None;
+    }
+    unsafe {
+        let arr = &mut *core::ptr::addr_of_mut!(NETS);
+        arr[inst as usize].as_mut().map(f)
+    }
+}
+
+fn alloc_inst() -> i32 {
+    for i in 0..MAX_NET_INSTANCES {
+        let bit = 1u32 << i;
+        if NET_USED.fetch_or(bit, Ordering::SeqCst) & bit == 0 {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+fn free_inst(inst: i32) {
+    if inst >= 0 && (inst as usize) < MAX_NET_INSTANCES {
+        NET_USED.fetch_and(!(1u32 << (inst as usize)), Ordering::SeqCst);
+    }
+}
+
+/// C ABI: allocate a virtio-net instance handle (0..MAX_NET_INSTANCES-1) or a negative error.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_alloc_inst() -> i32 {
+    alloc_inst()
+}
+
+/// C ABI: release an instance handle without touching the device.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_free_inst(inst: i32) {
+    let arr = &mut *core::ptr::addr_of_mut!(NETS);
+    if inst >= 0 && (inst as usize) < MAX_NET_INSTANCES {
+        arr[inst as usize] = None;
+    }
+    free_inst(inst);
+}
+
+unsafe fn init_with(cfg: NetTransportCfg, hal: *const crate::hal::HalTable, inst: i32) -> i32 {
+    if hal.is_null() || inst < 0 || (inst as usize) >= MAX_NET_INSTANCES {
         return -1;
     }
     let mut st = NetState {
@@ -270,54 +325,60 @@ unsafe fn init_with(cfg: NetTransportCfg, hal: *const crate::hal::HalTable) -> i
         in_use: false,
     };
     if !st.init() {
-        LOCK.store(false, Ordering::SeqCst);
+        st.shutdown();
         return -2;
     }
-    NET = Some(st);
+    let arr = &mut *core::ptr::addr_of_mut!(NETS);
+    arr[inst as usize] = Some(st);
     0
 }
 
-/// C ABI: initialise a virtio-net PCI modern device. Returns 0 on success, negative on error.
+/// C ABI: initialise a virtio-net PCI modern device on instance `inst`. Returns 0 on success.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_net_init_pci(
+pub unsafe extern "C" fn virtio_net_init_pci_inst(
+    inst: i32,
     hal: *const crate::hal::HalTable,
     bars: *const BarMap,
 ) -> i32 {
     if bars.is_null() {
         return -1;
     }
-    init_with(NetTransportCfg::Pci { bars: *bars }, hal)
+    init_with(NetTransportCfg::Pci { bars: *bars }, hal, inst)
 }
 
-/// C ABI: initialise a virtio-net MMIO device at `base`.
+/// C ABI: initialise a virtio-net MMIO device at `base` on instance `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_net_init(hal: *const crate::hal::HalTable, base: usize) -> i32 {
-    init_with(NetTransportCfg::Mmio { base }, hal)
+pub unsafe extern "C" fn virtio_net_init_mmio_inst(
+    inst: i32,
+    hal: *const crate::hal::HalTable,
+    base: usize,
+) -> i32 {
+    init_with(NetTransportCfg::Mmio { base }, hal, inst)
 }
 
-/// C ABI: negotiated feature bits (low 64).
+/// C ABI: negotiated feature bits for instance `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_net_features() -> u64 {
-    with_dev(|d| d.negotiated).unwrap_or(0)
+pub unsafe extern "C" fn virtio_net_features_inst(inst: i32) -> u64 {
+    with_inst(inst, |d| d.negotiated).unwrap_or(0)
 }
 
-/// C ABI: copy the 6-byte MAC address into `out`. Returns 0 on success.
+/// C ABI: copy the 6-byte MAC address of instance `inst` into `out`. Returns 0 on success.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_net_mac(out: *mut u8) -> i32 {
+pub unsafe extern "C" fn virtio_net_mac_inst(inst: i32, out: *mut u8) -> i32 {
     if out.is_null() {
         return -1;
     }
-    let Some(mac) = with_dev(|d| d.mac) else { return -1 };
+    let Some(mac) = with_inst(inst, |d| d.mac) else { return -1 };
     for i in 0..6 {
         *out.add(i) = mac[i];
     }
     0
 }
 
-/// C ABI: 1 when the device reports link up (or STATUS was not offered), 0 otherwise.
+/// C ABI: 1 when instance `inst` reports link up (or STATUS was not offered), 0 otherwise.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_net_link_up() -> i32 {
-    with_dev(|d| {
+pub unsafe extern "C" fn virtio_net_link_up_inst(inst: i32) -> i32 {
+    with_inst(inst, |d| {
         if d.negotiated & feat::STATUS == 0 || d.link_up {
             1
         } else {
@@ -327,45 +388,104 @@ pub unsafe extern "C" fn virtio_net_link_up() -> i32 {
     .unwrap_or(0)
 }
 
-/// C ABI: transmit one Ethernet frame. Returns the frame length or a negative errno.
+/// C ABI: transmit one Ethernet frame on instance `inst`. Returns the frame length or negative.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_net_tx(frame: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn virtio_net_tx_inst(inst: i32, frame: *const u8, len: usize) -> i32 {
     if frame.is_null() || len == 0 {
         return -1;
     }
     let slice = core::slice::from_raw_parts(frame, len);
-    with_dev(|d| d.tx(slice)).unwrap_or(-1)
+    with_inst(inst, |d| d.tx(slice)).unwrap_or(-1)
 }
 
-/// C ABI: receive one Ethernet frame if available. Returns the frame length, 0 when no frame
-/// is pending, or a negative errno.
+/// C ABI: receive one Ethernet frame on instance `inst` if available.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_net_rx(buf: *mut u8, len: usize) -> i32 {
+pub unsafe extern "C" fn virtio_net_rx_inst(inst: i32, buf: *mut u8, len: usize) -> i32 {
     if buf.is_null() || len == 0 {
         return -1;
     }
     let out = core::slice::from_raw_parts_mut(buf, len);
-    with_dev(|d| d.rx(out)).unwrap_or(-1)
+    with_inst(inst, |d| d.rx(out)).unwrap_or(-1)
 }
 
-/// C ABI: tear down the device.
+/// C ABI: tear down and release instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_shutdown_inst(inst: i32) {
+    if inst < 0 || (inst as usize) >= MAX_NET_INSTANCES {
+        return;
+    }
+    let arr = &mut *core::ptr::addr_of_mut!(NETS);
+    if let Some(d) = arr[inst as usize].take() {
+        d.shutdown();
+    }
+    free_inst(inst);
+}
+
+/// C ABI: initialise a virtio-net PCI modern device on default instance 0.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_init_pci(
+    hal: *const crate::hal::HalTable,
+    bars: *const BarMap,
+) -> i32 {
+    let inst = alloc_inst();
+    if inst < 0 {
+        return -1;
+    }
+    let rc = virtio_net_init_pci_inst(inst, hal, bars);
+    if rc != 0 {
+        free_inst(inst);
+    }
+    rc
+}
+
+/// C ABI: initialise a virtio-net MMIO device at `base` on default instance 0.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_init(hal: *const crate::hal::HalTable, base: usize) -> i32 {
+    let inst = alloc_inst();
+    if inst < 0 {
+        return -1;
+    }
+    let rc = virtio_net_init_mmio_inst(inst, hal, base);
+    if rc != 0 {
+        free_inst(inst);
+    }
+    rc
+}
+
+/// C ABI: negotiated feature bits (default instance 0).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_features() -> u64 {
+    virtio_net_features_inst(0)
+}
+
+/// C ABI: copy the 6-byte MAC address into `out` (default instance 0).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_mac(out: *mut u8) -> i32 {
+    virtio_net_mac_inst(0, out)
+}
+
+/// C ABI: 1 when link is up (default instance 0).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_link_up() -> i32 {
+    virtio_net_link_up_inst(0)
+}
+
+/// C ABI: transmit one Ethernet frame (default instance 0).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_tx(frame: *const u8, len: usize) -> i32 {
+    virtio_net_tx_inst(0, frame, len)
+}
+
+/// C ABI: receive one Ethernet frame (default instance 0).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_rx(buf: *mut u8, len: usize) -> i32 {
+    virtio_net_rx_inst(0, buf, len)
+}
+
+/// C ABI: tear down the default instance 0.
 #[no_mangle]
 pub unsafe extern "C" fn virtio_net_shutdown() {
-    if let Some(d) = NET.take() {
-        if let Some(t) = transport(&d.hal, &d.cfg) {
-            t.reset();
-        }
-        for q in [d.rxq, d.txq].into_iter().flatten() {
-            d.hal.dma_free(*q.buffer());
-        }
-        for b in d.rx_bufs.into_iter().flatten() {
-            d.hal.dma_free(b);
-        }
-        if let Some(b) = d.tx_buf {
-            d.hal.dma_free(b);
-        }
-    }
-    LOCK.store(false, Ordering::SeqCst);
+    virtio_net_shutdown_inst(0);
 }
 
 #[cfg(test)]

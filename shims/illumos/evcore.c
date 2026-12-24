@@ -83,6 +83,7 @@ struct evcore_state {
 	uint64_t dma_pa;
 	int attached;
 	int stopped;
+	int poll_exited;
 	int blk_mode;
 	int input_mode;
 	int p9_mode;
@@ -151,14 +152,14 @@ h_pci_write_config(void *ctx, uint16_t off, uint8_t len, uint32_t v)
 }
 
 /*
- * DMA.
+ * Raw DMA allocator.
  *
- * The Rust core allocates many small buffers (queues, control messages, port rx/tx). Each
- * dma_alloc is satisfied from one large pre-allocated contiguous DMA region (a bump allocator),
- * so every buffer is physically contiguous and has a stable device-visible address. dma_free
- * is a no-op (the region is released at detach).
+ * The shared Rust dma_pool (crates/virtio-core/src/dma_pool.rs) asks this callback only for
+ * whole contiguous chunks (64 KiB) and returns them on reset.  Every chunk is carved out of
+ * one pre-mapped contiguous region (bump allocator); individual buffers inside a chunk are
+ * managed and recycled by the Rust pool, not here.
  */
-#define EVCORE_DMA_SIZE (1024 * 1024)
+#define EVCORE_DMA_SIZE (4 * 1024 * 1024)
 static kmutex_t evcore_dma_lock;
 static struct EvDmaBump evcore_dma_bump;
 
@@ -177,6 +178,7 @@ h_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
 static void
 h_dma_free(void *ctx, const struct DmaBuf *b)
 {
+	/* Raw chunks are only released when the whole region is freed at detach. */
 	(void)ctx;
 	(void)b;
 }
@@ -1188,6 +1190,7 @@ evcore_poll_loop(void *arg)
 	for (;;) {
 		mutex_enter(&st->lock);
 		if (st->stopped) {
+			st->poll_exited = 1;
 			cv_broadcast(&st->cv);
 			mutex_exit(&st->lock);
 			break;
@@ -1384,11 +1387,31 @@ ev_alloc_dma(struct evcore_state *st)
 		dev_err(dip, CE_WARN, "ddi_dma_addr_bind_handle failed %d", r);
 		return (DDI_FAILURE);
 	}
+	mutex_enter(&evcore_dma_lock);
 	evcore_dma_bump.base = (uint8_t *)st->dma_va;
 	evcore_dma_bump.pa = (uint64_t)cookie.dmac_laddress;
 	evcore_dma_bump.off = 0;
 	evcore_dma_bump.limit = EVCORE_DMA_SIZE;
+	mutex_exit(&evcore_dma_lock);
 	return (DDI_SUCCESS);
+}
+
+/*
+ * Unbind + free the contiguous DMA region allocated in ev_alloc_dma().  ddi_dma_free_handle()
+ * asserts that the handle is not bound (!dma->dp_inuse), so an attached handle MUST be
+ * unbound first or the kernel panics (rootnex_coredma_freehdl: assertion failed !dma->dp_inuse).
+ */
+static void
+ev_free_dma(struct evcore_state *st)
+{
+	if (st->dma_h != NULL) {
+		(void) ddi_dma_unbind_handle(st->dma_h);
+		if (st->dma_va != NULL)
+			ddi_dma_mem_free(&st->dma_acc);
+		ddi_dma_free_handle(&st->dma_h);
+		st->dma_h = NULL;
+		st->dma_va = NULL;
+	}
 }
 
 /* ---- dev_ops ---- */
@@ -1417,6 +1440,8 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	cv_init(&st->cv, NULL, CV_DRIVER, NULL);
 	st->dip = dip;
 	st->instance = inst;
+	st->stopped = 0;
+	st->poll_exited = 0;
 
 	if (pci_config_setup(dip, &st->pci_h) != DDI_SUCCESS) {
 		dev_err(dip, CE_WARN, "pci_config_setup failed");
@@ -1474,10 +1499,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    t.rn, t.wn, t.fl, t.rn2, t.data);
 		dev_err(dip, CE_NOTE, t.pass ? "BLK_TEST PASS" : "BLK_TEST FAIL");
 		ev_unmap_bars(st);
-		if (st->dma_h != NULL) {
-			ddi_dma_free_handle(&st->dma_h);
-			st->dma_h = NULL;
-		}
+		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
 		st->blk_mode = 1;
 		evcore_ndev++;
@@ -1498,10 +1520,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    t.data[0], t.data[1], t.data[2], t.data[3]);
 		dev_err(dip, CE_NOTE, t.pass ? "RNG_TEST PASS" : "RNG_TEST FAIL");
 		ev_unmap_bars(st);
-		if (st->dma_h != NULL) {
-			ddi_dma_free_handle(&st->dma_h);
-			st->dma_h = NULL;
-		}
+		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
 		st->rng_mode = 1;
 		evcore_ndev++;
@@ -1522,10 +1541,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    t.def_rc, t.actual_after_def);
 		dev_err(dip, CE_NOTE, t.pass ? "BALLOON_TEST PASS" : "BALLOON_TEST FAIL");
 		ev_unmap_bars(st);
-		if (st->dma_h != NULL) {
-			ddi_dma_free_handle(&st->dma_h);
-			st->dma_h = NULL;
-		}
+		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
 		st->balloon_mode = 1;
 		st->attached = 1;
@@ -1547,10 +1563,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    t.link_up, t.tx_rc, t.rx_rc);
 		dev_err(dip, CE_NOTE, t.pass ? "NET_TEST PASS" : "NET_TEST FAIL");
 		ev_unmap_bars(st);
-		if (st->dma_h != NULL) {
-			ddi_dma_free_handle(&st->dma_h);
-			st->dma_h = NULL;
-		}
+		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
 		st->net_mode = 1;
 		st->attached = 1;
@@ -1571,10 +1584,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    t.name, t.has_key, (unsigned long long)t.feats);
 		dev_err(dip, CE_NOTE, t.pass ? "INPUT_TEST PASS" : "INPUT_TEST FAIL");
 		ev_unmap_bars(st);
-		if (st->dma_h != NULL) {
-			ddi_dma_free_handle(&st->dma_h);
-			st->dma_h = NULL;
-		}
+		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
 		st->input_mode = 1;
 		st->attached = 1;
@@ -1594,10 +1604,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    t.tag, t.ver_rc, t.attach_rc, t.read_rc, t.data);
 		dev_err(dip, CE_NOTE, t.pass ? "P9_TEST PASS" : "P9_TEST FAIL");
 		ev_unmap_bars(st);
-		if (st->dma_h != NULL) {
-			ddi_dma_free_handle(&st->dma_h);
-			st->dma_h = NULL;
-		}
+		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
 		st->p9_mode = 1;
 		st->attached = 1;
@@ -1618,10 +1625,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    t.read_rc, t.data);
 		dev_err(dip, CE_NOTE, t.pass ? "SCSI_TEST PASS" : "SCSI_TEST FAIL");
 		ev_unmap_bars(st);
-		if (st->dma_h != NULL) {
-			ddi_dma_free_handle(&st->dma_h);
-			st->dma_h = NULL;
-		}
+		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
 		st->scsi_mode = 1;
 		st->attached = 1;
@@ -1641,10 +1645,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    t.disp_w, t.disp_h, t.width, t.height, t.flush_rc);
 		dev_err(dip, CE_NOTE, t.pass ? "GPU_TEST PASS" : "GPU_TEST FAIL");
 		ev_unmap_bars(st);
-		if (st->dma_h != NULL) {
-			ddi_dma_free_handle(&st->dma_h);
-			st->dma_h = NULL;
-		}
+		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
 		st->gpu_mode = 1;
 		st->attached = 1;
@@ -1664,10 +1665,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    t.streams, t.direction, t.setup_rc, t.play_rc);
 		dev_err(dip, CE_NOTE, t.pass ? "SND_TEST PASS" : "SND_TEST FAIL");
 		ev_unmap_bars(st);
-		if (st->dma_h != NULL) {
-			ddi_dma_free_handle(&st->dma_h);
-			st->dma_h = NULL;
-		}
+		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
 		st->snd_mode = 1;
 		st->attached = 1;
@@ -1687,10 +1685,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    (unsigned long long)t.guest_cid, t.state, t.send_rc, t.recv_rc, t.data);
 		dev_err(dip, CE_NOTE, t.pass ? "VSOCK_TEST PASS" : "VSOCK_TEST FAIL");
 		ev_unmap_bars(st);
-		if (st->dma_h != NULL) {
-			ddi_dma_free_handle(&st->dma_h);
-			st->dma_h = NULL;
-		}
+		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
 		st->vsock_mode = 1;
 		st->attached = 1;
@@ -1741,10 +1736,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 
 fail:
 	ev_unmap_bars(st);
-	if (st->dma_h != NULL) {
-		ddi_dma_free_handle(&st->dma_h);
-		st->dma_h = NULL;
-	}
+	ev_free_dma(st);
 	pci_config_teardown(&st->pci_h);
 	mutex_exit(&evcore_attach_lock);
 	return (DDI_FAILURE);
@@ -1781,23 +1773,20 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		return (DDI_SUCCESS);
 	}
 	if (st->attached) {
-		mutex_enter(&st->lock);
-		st->attached = 0;
-		st->stopped = 1;
-		cv_broadcast(&st->cv);
-		mutex_exit(&st->lock);
-		/* Give the poll process time to observe the stop flag. */
-		delay(drv_usectohz(50000));
-	} else {
-		st->attached = 0;
+		/*
+		 * The EVRP RPC server is running on this device: refuse detach so the poll
+		 * process, BAR mappings and DMA stay alive until reboot.
+		 */
+		mutex_exit(&evcore_attach_lock);
+		return (DDI_FAILURE);
 	}
-	if (st->port > 0)
+	st->attached = 0;
+	if (st->port > 0) {
 		virtio_serial_shutdown();
-	ev_unmap_bars(st);
-	if (st->dma_h != NULL) {
-		ddi_dma_free_handle(&st->dma_h);
-		st->dma_h = NULL;
+		st->port = 0;
 	}
+	ev_unmap_bars(st);
+	ev_free_dma(st);
 	if (st->pci_h != NULL) {
 		pci_config_teardown(&st->pci_h);
 		st->pci_h = NULL;

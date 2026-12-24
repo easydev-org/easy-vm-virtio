@@ -102,10 +102,9 @@ impl Hal for HalTableAdapter {
     unsafe fn pci_read_config(&self, o: u16, l: u8) -> u32 { (self.0.pci_read_config)(self.0.ctx, o, l) }
     unsafe fn pci_write_config(&self, o: u16, l: u8, v: u32) { (self.0.pci_write_config)(self.0.ctx, o, l, v) }
     unsafe fn dma_alloc(&self, len: usize, align: usize) -> Option<DmaBuf> {
-        let mut b = DmaBuf { virt: core::ptr::null_mut(), dma: 0, len: 0 };
-        if (self.0.dma_alloc)(self.0.ctx, len, align, &mut b) { Some(b) } else { None }
+        crate::dma_pool::alloc(&self.0, len, align)
     }
-    unsafe fn dma_free(&self, b: DmaBuf) { (self.0.dma_free)(self.0.ctx, &b) }
+    unsafe fn dma_free(&self, b: DmaBuf) { crate::dma_pool::free(&self.0, b) }
     unsafe fn dma_sync_for_device(&self, b: &DmaBuf) { (self.0.dma_sync_for_device)(self.0.ctx, b) }
     unsafe fn dma_sync_for_cpu(&self, b: &DmaBuf) { (self.0.dma_sync_for_cpu)(self.0.ctx, b) }
     fn now_us(&self) -> u64 { (self.0.now_us)(self.0.ctx) }

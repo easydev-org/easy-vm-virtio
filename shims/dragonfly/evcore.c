@@ -67,7 +67,7 @@
 /* ---- device softc ---- */
 
 #define EVCORE_BARS 6
-#define EVCORE_DMA_SIZE (1024 * 1024)
+#define EVCORE_DMA_SIZE (4 * 1024 * 1024)
 
 struct evcore_softc {
 	device_t dev;
@@ -153,6 +153,7 @@ h_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
 static void
 h_dma_free(void *ctx, const struct DmaBuf *b)
 {
+	/* Raw chunks are only released when the whole region is freed at detach. */
 	(void)ctx;
 	(void)b;
 }

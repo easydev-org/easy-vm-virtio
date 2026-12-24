@@ -26,6 +26,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 pub mod device;
+pub mod dma_pool;
 pub mod hal;
 pub mod mmio;
 pub mod net;

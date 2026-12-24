@@ -102,6 +102,16 @@ extern int32_t virtio_net_link_up(void);
 extern int32_t virtio_net_tx(const uint8_t *frame, size_t len);
 extern int32_t virtio_net_rx(uint8_t *buf, size_t len);
 extern void virtio_net_shutdown(void);
+extern int32_t virtio_net_alloc_inst(void);
+extern void virtio_net_free_inst(int32_t inst);
+extern int32_t virtio_net_init_pci_inst(int32_t inst, const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_net_init_mmio_inst(int32_t inst, const struct HalTable *hal, size_t base);
+extern uint64_t virtio_net_features_inst(int32_t inst);
+extern int32_t virtio_net_mac_inst(int32_t inst, uint8_t *out);
+extern int32_t virtio_net_link_up_inst(int32_t inst);
+extern int32_t virtio_net_tx_inst(int32_t inst, const uint8_t *frame, size_t len);
+extern int32_t virtio_net_rx_inst(int32_t inst, uint8_t *buf, size_t len);
+extern void virtio_net_shutdown_inst(int32_t inst);
 
 extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern uint64_t virtio_blk_capacity(void);
@@ -112,6 +122,18 @@ extern int32_t virtio_blk_write(uint64_t sector, const uint8_t *buf, size_t len)
 extern int32_t virtio_blk_flush(void);
 extern uint8_t virtio_blk_last_status(void);
 extern void virtio_blk_shutdown(void);
+extern int32_t virtio_blk_alloc_inst(void);
+extern void virtio_blk_free_inst(int32_t inst);
+extern int32_t virtio_blk_init_pci_inst(int32_t inst, const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_blk_init_mmio_inst(int32_t inst, const struct HalTable *hal, size_t base);
+extern uint64_t virtio_blk_capacity_inst(int32_t inst);
+extern uint32_t virtio_blk_block_size_inst(int32_t inst);
+extern uint64_t virtio_blk_features_inst(int32_t inst);
+extern int32_t virtio_blk_read_inst(int32_t inst, uint64_t sector, uint8_t *buf, size_t len);
+extern int32_t virtio_blk_write_inst(int32_t inst, uint64_t sector, const uint8_t *buf, size_t len);
+extern int32_t virtio_blk_flush_inst(int32_t inst);
+extern uint8_t virtio_blk_last_status_inst(int32_t inst);
+extern void virtio_blk_shutdown_inst(int32_t inst);
 
 extern int32_t virtio_input_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern int32_t virtio_input_init(const struct HalTable *hal, size_t base);
@@ -236,8 +258,13 @@ static inline void ev_mmio_write32(void *ctx, size_t a, uint32_t v)
 	*(volatile uint32_t *)a = v;
 }
 
-/* ---- bump DMA allocator over one pre-mapped contiguous region ---- */
-
+/* ---- raw bump DMA allocator over one pre-mapped contiguous region ----
+ *
+ * The shared Rust dma_pool (crates/virtio-core/src/dma_pool.rs) manages individual buffers
+ * and recycling for every OS; the platform only provides raw contiguous chunks.  On the
+ * platforms whose kernel API is a single pre-mapped region (illumos/NetBSD/OpenBSD/DragonFly)
+ * this bump allocator hands out the whole chunks the Rust pool asks for.
+ */
 struct EvDmaBump {
 	uint8_t *base;
 	uint64_t pa;

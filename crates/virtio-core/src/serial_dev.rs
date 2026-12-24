@@ -43,10 +43,9 @@ impl Hal for HalPtr {
     unsafe fn pci_read_config(&self, o: u16, l: u8) -> u32 { (self.t().pci_read_config)(self.t().ctx, o, l) }
     unsafe fn pci_write_config(&self, o: u16, l: u8, v: u32) { (self.t().pci_write_config)(self.t().ctx, o, l, v) }
     unsafe fn dma_alloc(&self, len: usize, align: usize) -> Option<DmaBuf> {
-        let mut b = DmaBuf { virt: core::ptr::null_mut(), dma: 0, len: 0 };
-        if (self.t().dma_alloc)(self.t().ctx, len, align, &mut b) { Some(b) } else { None }
+        crate::dma_pool::alloc(self.t(), len, align)
     }
-    unsafe fn dma_free(&self, b: DmaBuf) { (self.t().dma_free)(self.t().ctx, &b) }
+    unsafe fn dma_free(&self, b: DmaBuf) { crate::dma_pool::free(self.t(), b) }
     unsafe fn dma_sync_for_device(&self, b: &DmaBuf) { (self.t().dma_sync_for_device)(self.t().ctx, b) }
     unsafe fn dma_sync_for_cpu(&self, b: &DmaBuf) { (self.t().dma_sync_for_cpu)(self.t().ctx, b) }
     fn now_us(&self) -> u64 { (self.t().now_us)(self.t().ctx) }
@@ -575,6 +574,7 @@ pub unsafe extern "C" fn virtio_serial_shutdown() {
         drop(d);
     }
     IN_USE.store(false, Ordering::SeqCst);
+    crate::dma_pool::reset();
 }
 
 /// C ABI: create a virtio-serial device on a virtio-pci modern function using `hal` and the
