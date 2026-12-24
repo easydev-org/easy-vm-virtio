@@ -1041,10 +1041,20 @@ static struct FileOpsTable evcore_ops = {
 static int evblk_next_unit;
 
 static int
+evblk_sc(cdev_t dev)
+{
+	struct disk *dp = dev->si_disk;
+
+	if (dp != NULL && dp->d_unused01 != NULL)
+		return (struct evcore_softc *)dp->d_unused01;
+	return (struct evcore_softc *)dev->si_drv1;
+}
+
+static int
 evblk_open(struct dev_open_args *ap)
 {
 	cdev_t dev = ap->a_head.a_dev;
-	struct evcore_softc *sc = dev->si_drv1;
+	struct evcore_softc *sc = evblk_sc(dev);
 
 	if (sc == NULL || sc->blk_inst < 0)
 		return (ENXIO);
@@ -1070,7 +1080,7 @@ evblk_strategy(struct dev_strategy_args *ap)
 	cdev_t dev = ap->a_head.a_dev;
 	struct bio *bio = ap->a_bio;
 	struct buf *bp = bio->bio_buf;
-	struct evcore_softc *sc = dev->si_drv1;
+	struct evcore_softc *sc = evblk_sc(dev);
 	int rc;
 
 	if (sc == NULL || sc->blk_inst < 0) {
@@ -1170,7 +1180,12 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	info.d_secpercyl = info.d_secpertrack * info.d_nheads;
 	info.d_ncylinders = (u_int)(info.d_media_blocks / info.d_secpercyl);
 	info.d_dsflags = DSO_MBRQUIET;
-	disk_create(sc->blk_unit, &sc->blk_disk, &evblk_ops);
+	{
+		cdev_t rawdev = disk_create(sc->blk_unit, &sc->blk_disk, &evblk_ops);
+		sc->blk_disk.d_unused01 = sc;
+		if (rawdev != NULL)
+			rawdev->si_drv1 = sc;
+	}
 	sc->blk_disk.d_info = info;
 	sc->blk_disk.d_info.d_media_blksize = bs;
 	disk_setdiskinfo(&sc->blk_disk, &info);
