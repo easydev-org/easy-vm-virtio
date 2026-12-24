@@ -22,3 +22,7 @@ codegen-units = 1
 strip = true
 
 [workspace]
+
+[[bin]]
+name = "evcore09"
+path = "src/main09.rs"

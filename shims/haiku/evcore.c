@@ -310,6 +310,10 @@ ops_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 		slen += (size_t)snprintf(script + slen, sizeof(script) - slen,
 			"cd %s || exit 126\n", q);
 	}
+	/* Wrap the command in a group so the trailing redirection captures the entire
+	 * shell line (Haiku's /bin/sh binds a trailing redirect to the last command only
+	 * when the line is an && list). */
+	slen += (size_t)snprintf(script + slen, sizeof(script) - slen, "{\n");
 	if (shell_len > 0) {
 		if (slen + shell_len + 8 < sizeof(script)) {
 			memcpy(script + slen, shell, shell_len);
@@ -331,7 +335,7 @@ ops_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 		return -22;
 	}
 	slen += (size_t)snprintf(script + slen, sizeof(script) - slen,
-		" > %s 2>&1\n", out_path);
+		"\n} > %s 2>&1\n", out_path);
 	slen += (size_t)snprintf(script + slen, sizeof(script) - slen,
 		"echo $? > %s\n", rc_path);
 	script[slen < sizeof(script) ? slen : sizeof(script) - 1] = '\0';
