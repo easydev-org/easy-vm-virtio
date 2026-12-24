@@ -894,10 +894,30 @@ evblk_read(void *cookie, off_t pos, void *buf, size_t *len)
 	size_t n = *len;
 	if ((uint64)pos + n > total)
 		n = (size_t)(total - (uint64)pos);
-	int rc = virtio_blk_read_inst(sBlkInst[idx], (uint64)pos / 512,
-		(uint8 *)buf, n);
-	if (rc < 0)
-		return B_IO_ERROR;
+	uint8 *bounce = (uint8 *)malloc(32768);
+	if (bounce == NULL)
+		return B_NO_MEMORY;
+	size_t done = 0;
+	status_t status = B_OK;
+	while (done < n) {
+		size_t chunk = n - done;
+		if (chunk > 32768)
+			chunk = 32768;
+		int rc = virtio_blk_read_inst(sBlkInst[idx], ((uint64)pos + done) / 512,
+			bounce, chunk);
+		if (rc < 0) {
+			status = B_IO_ERROR;
+			break;
+		}
+		if (user_memcpy((uint8 *)buf + done, bounce, chunk) != B_OK) {
+			status = B_BAD_ADDRESS;
+			break;
+		}
+		done += chunk;
+	}
+	free(bounce);
+	if (status != B_OK)
+		return status;
 	*len = n;
 	return B_OK;
 }
@@ -914,10 +934,30 @@ evblk_write(void *cookie, off_t pos, const void *buf, size_t *len)
 	size_t n = *len;
 	if ((uint64)pos + n > total)
 		n = (size_t)(total - (uint64)pos);
-	int rc = virtio_blk_write_inst(sBlkInst[idx], (uint64)pos / 512,
-		(const uint8 *)buf, n);
-	if (rc < 0)
-		return B_IO_ERROR;
+	uint8 *bounce = (uint8 *)malloc(32768);
+	if (bounce == NULL)
+		return B_NO_MEMORY;
+	size_t done = 0;
+	status_t status = B_OK;
+	while (done < n) {
+		size_t chunk = n - done;
+		if (chunk > 32768)
+			chunk = 32768;
+		if (user_memcpy(bounce, (const uint8 *)buf + done, chunk) != B_OK) {
+			status = B_BAD_ADDRESS;
+			break;
+		}
+		int rc = virtio_blk_write_inst(sBlkInst[idx], ((uint64)pos + done) / 512,
+			bounce, chunk);
+		if (rc < 0) {
+			status = B_IO_ERROR;
+			break;
+		}
+		done += chunk;
+	}
+	free(bounce);
+	if (status != B_OK)
+		return status;
 	*len = n;
 	return B_OK;
 }
@@ -1028,8 +1068,13 @@ static struct net_buffer_module_info *sNetBuffer;
 static status_t
 evnet_init_device(const char *name, net_device **_device)
 {
-	if (sNetDevice == NULL || strcmp(name, "net/evnet/0") != 0)
+	if (sNetDevice == NULL)
 		return B_NAME_NOT_FOUND;
+	if (strcmp(name, "/dev/net/evnet/0") != 0
+		&& strcmp(name, "net/evnet/0") != 0)
+		return B_NAME_NOT_FOUND;
+	strlcpy(sNetDevice->device.name, name,
+		sizeof(sNetDevice->device.name));
 	*_device = &sNetDevice->device;
 	return B_OK;
 }
@@ -1212,7 +1257,7 @@ evnet_attach(struct BarMap *bars)
 	memset(d, 0, sizeof(*d));
 	d->inst = inst;
 	net_device *nd = &d->device;
-	strlcpy(nd->name, "net/evnet/0", sizeof(nd->name));
+	strlcpy(nd->name, "/dev/net/evnet/0", sizeof(nd->name));
 	nd->flags = IFF_BROADCAST | IFF_LINK;
 	nd->type = IFT_ETHER;
 	nd->mtu = 1500;
