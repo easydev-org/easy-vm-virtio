@@ -1041,7 +1041,7 @@ static struct FileOpsTable evcore_ops = {
 static int evblk_next_unit;
 static struct evcore_softc *evblk_by_unit[16];
 
-static int
+static struct evcore_softc *
 evblk_sc(cdev_t dev)
 {
 	int u = dkunit(dev);
