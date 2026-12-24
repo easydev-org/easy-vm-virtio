@@ -1039,14 +1039,18 @@ static struct FileOpsTable evcore_ops = {
 /* ---- real virtio-blk block device (DragonFly disk_create / dev_ops) ---- */
 
 static int evblk_next_unit;
+static struct evcore_softc *evblk_by_unit[16];
 
 static int
 evblk_sc(cdev_t dev)
 {
 	struct disk *dp = dev->si_disk;
+	int u = dkunit(dev);
 
 	if (dp != NULL && dp->d_unused01 != NULL)
 		return (struct evcore_softc *)dp->d_unused01;
+	if (u >= 0 && u < (int)nitems(evblk_by_unit) && evblk_by_unit[u] != NULL)
+		return (evblk_by_unit[u]);
 	return (struct evcore_softc *)dev->si_drv1;
 }
 
@@ -1183,6 +1187,8 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	{
 		cdev_t rawdev = disk_create(sc->blk_unit, &sc->blk_disk, &evblk_ops);
 		sc->blk_disk.d_unused01 = sc;
+		if (sc->blk_unit >= 0 && sc->blk_unit < (int)nitems(evblk_by_unit))
+			evblk_by_unit[sc->blk_unit] = sc;
 		if (rawdev != NULL)
 			rawdev->si_drv1 = sc;
 	}
