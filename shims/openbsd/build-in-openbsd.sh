@@ -14,27 +14,16 @@ awk 'BEGIN{n=split("inteldrm intagp radeondrm amdgpu iwm iwx athn rtw rtwn bwfm 
 # Register evblk in bdevsw (last slot) so /dev/evblk0 (block) works.
 CONFC=/usr/src/sys/arch/amd64/amd64/conf.c
 if ! grep -q evblk_open "$CONFC"; then
-    python3 - "$CONFC" <<'PYEOF'
-import sys
-p=sys.argv[1]
-s=open(p).read()
-decl='''
-/* evcore real virtio-blk block device */
-extern int evblk_open(dev_t, int, int, struct proc *);
-extern int evblk_close(dev_t, int, int, struct proc *);
-extern void evblk_strategy(struct buf *);
-extern int evblk_ioctl(dev_t, u_long, caddr_t, int, struct proc *);
-extern int evblk_dump(dev_t, daddr_t, caddr_t, size_t);
-extern daddr_t evblk_size(dev_t);
-'''
-s=s.replace('struct bdevsw\tbdevsw[] =', decl+'\nstruct bdevsw\tbdevsw[] =',1)
-old='''\tbdev_notdef(),\t\t\t/* 19 was: RAIDframe disk driver */'''
-new='''\t{ evblk_open, evblk_close, evblk_strategy, evblk_ioctl, evblk_dump, evblk_size, D_DISK }, /* 19: evblk */'''
-if old not in s:
-    raise SystemExit("conf.c pattern not found")
-s=s.replace(old,new,1)
-open(p,'w').write(s)
-PYEOF
+    sed -i 's#\tbdev_notdef(),\t\t\t/\* 19 was: RAIDframe disk driver \*/#\t{ evblk_open, evblk_close, evblk_strategy, evblk_ioctl, evblk_dump, evblk_size, D_DISK }, /* 19: evblk */#' "$CONFC"
+    grep -q '^extern int evblk_open' "$CONFC" || cat >> "$CONFC" <<'EOF'
+/* evcore real virtio-blk block device (prototypes) */
+int evblk_open(dev_t, int, int, struct proc *);
+int evblk_close(dev_t, int, int, struct proc *);
+void evblk_strategy(struct buf *);
+int evblk_ioctl(dev_t, u_long, caddr_t, int, struct proc *);
+int evblk_dump(dev_t, daddr_t, caddr_t, size_t);
+daddr_t evblk_size(dev_t);
+EOF
 fi
 cd /usr/src/sys/arch/amd64/conf && config EASYFSMOD_MP
 O=/usr/obj/sys/arch/amd64/compile/EASYFSMOD_MP
