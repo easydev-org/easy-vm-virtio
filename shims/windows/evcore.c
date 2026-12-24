@@ -1548,7 +1548,7 @@ static void run_device(struct HalCtx *c, u16 did)
 		ev_report("serial id=%04x init=%d port=%d -> SERIAL_TEST %s\n",
 			(unsigned)did, (int)rc, (int)port,
 			(rc == 0 && port > 0) ? "PASS" : "FAIL");
-
+	}
 }
 
 static void run_all(void)
