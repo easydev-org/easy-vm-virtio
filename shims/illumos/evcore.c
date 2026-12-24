@@ -1271,7 +1271,7 @@ evblk_ioctl(dev_t dev, int cmd, intptr_t arg, int mode, cred_t *credp, int *rval
 		ci.dki_space = 0;
 		ci.dki_prio = 0;
 		ci.dki_vec = 0;
-		(void) strncpy(ci.dki_unit, "evblk", sizeof (ci.dki_unit) - 1);
+		ci.dki_unit = (uint_t)st->blk_unit;
 		ci.dki_slave = st->blk_unit;
 		ci.dki_partition = 0;
 		ci.dki_maxtransfer = maxphys / DEV_BSIZE;
