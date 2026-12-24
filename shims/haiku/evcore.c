@@ -1243,8 +1243,6 @@ evcore_open(const char *name, uint32 flags, void **cookie)
 	(void)name;
 	(void)flags;
 	*cookie = NULL;
-	/* Re-scan on open so hot-plugged virtio devices are included in the report. */
-	run_all();
 	return B_OK;
 }
 
