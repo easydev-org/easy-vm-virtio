@@ -59,9 +59,8 @@
 #include <sys/buf.h>
 #include <sys/open.h>
 #include <sys/stat.h>
-#include <sys/note.h>
-#include <sys/kstat.h>
 #include <sys/dkio.h>
+#include <sys/kstat.h>
 #include <sys/disp.h>
 
 #include "evcore_abi.h"
@@ -107,17 +106,16 @@ struct evcore_state {
 	kcondvar_t cv;
 	struct HalTable hal;
 
-	/* Real virtio-blk block device (cb_ops + bdevsw node) */
+	/* Real virtio-blk block device (cb_ops + minor nodes) */
 	int blk_inst;
 	int blk_unit;
 	kmutex_t blk_mtx;
 	dev_t blk_dev;
-	/* Real virtio-net GLD MAC */
 };
 
 static struct evcore_state evcore_states[EVCORE_MAX];
 
-/* Real block/network device entry points. */
+/* Real block device entry points. */
 static int evblk_open(dev_t *, int, int, struct cred *);
 static int evblk_close(dev_t, int, int, struct cred *);
 static int evblk_strategy(struct buf *);
@@ -126,7 +124,6 @@ static int evblk_write(dev_t, struct uio *, cred_t *);
 static int evblk_ioctl(dev_t, int, intptr_t, int, struct cred *, int *);
 static int evblk_attach(struct evcore_state *st, struct BarMap *bars);
 static void evblk_detach(struct evcore_state *st);
-
 static int evcore_ndev;
 /* Serialises attach()/detach(): devfsadm and add_drv can probe/attach concurrently. */
 static kmutex_t evcore_attach_lock;
@@ -1153,7 +1150,6 @@ static struct FileOpsTable evcore_ops = {
 	.proc_kill = ops_proc_kill,
 	.shutdown = ops_shutdown,
 };
-
 
 /* ---- real virtio-blk block device (cb_ops, major/minor nodes) ---- */
 
