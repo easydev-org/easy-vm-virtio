@@ -14,16 +14,7 @@ awk 'BEGIN{n=split("inteldrm intagp radeondrm amdgpu iwm iwx athn rtw rtwn bwfm 
 # Register evblk in bdevsw slot 19 (was the unused RAIDframe placeholder).
 CONFC=/usr/src/sys/arch/amd64/amd64/conf.c
 if ! grep -q evblk_open "$CONFC"; then
-    awk 'BEGIN{old="\tbdev_notdef(),\t\t\t/* 19 was: RAIDframe disk driver */"; new="\t{ evblk_open, evblk_close, evblk_strategy, evblk_ioctl, evblk_dump, evblk_size, D_DISK }, /* 19: evblk */"} {line=$0; if (line == old) print new; else print line}' "$CONFC" > "$CONFC.new" && mv "$CONFC.new" "$CONFC"
-    cat >> "$CONFC" <<'EOF'
-/* evcore real virtio-blk block device (prototypes) */
-int evblk_open(dev_t, int, int, struct proc *);
-int evblk_close(dev_t, int, int, struct proc *);
-void evblk_strategy(struct buf *);
-int evblk_ioctl(dev_t, u_long, caddr_t, int, struct proc *);
-int evblk_dump(dev_t, daddr_t, caddr_t, size_t);
-daddr_t evblk_size(dev_t);
-EOF
+    awk 'BEGIN{old="\tbdev_notdef(),\t\t\t/* 19 was: RAIDframe disk driver */"; new="\t{ evblk_open, evblk_close, evblk_strategy, evblk_ioctl, evblk_dump, evblk_size, D_DISK }, /* 19: evblk */"; decl="/* evcore real virtio-blk block device */\nextern int evblk_open(dev_t, int, int, struct proc *);\nextern int evblk_close(dev_t, int, int, struct proc *);\nextern void evblk_strategy(struct buf *);\nextern int evblk_ioctl(dev_t, u_long, caddr_t, int, struct proc *);\nextern int evblk_dump(dev_t, daddr_t, caddr_t, size_t);\nextern daddr_t evblk_size(dev_t);"} {line=$0; if (line == "struct bdevsw\tbdevsw[] =") {print decl} if (line == old) print new; else print line}' "$CONFC" > "$CONFC.new" && mv "$CONFC.new" "$CONFC"
 fi
 cd /usr/src/sys/arch/amd64/conf && config EASYFSMOD_MP
 O=/usr/obj/sys/arch/amd64/compile/EASYFSMOD_MP
