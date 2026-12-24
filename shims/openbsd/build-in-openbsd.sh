@@ -14,7 +14,7 @@ awk 'BEGIN{n=split("inteldrm intagp radeondrm amdgpu iwm iwx athn rtw rtwn bwfm 
 # Register evblk in bdevsw slot 19 (was the unused RAIDframe placeholder).
 CONFC=/usr/src/sys/arch/amd64/amd64/conf.c
 if ! grep -q evblk_open "$CONFC"; then
-    sed -i 's#\tbdev_notdef(),\t\t\t/\* 19 was: RAIDframe disk driver \*/#\t{ evblk_open, evblk_close, evblk_strategy, evblk_ioctl, evblk_dump, evblk_size, D_DISK }, /* 19: evblk */#' "$CONFC"
+    awk 'BEGIN{old="\tbdev_notdef(),\t\t\t/* 19 was: RAIDframe disk driver */"; new="\t{ evblk_open, evblk_close, evblk_strategy, evblk_ioctl, evblk_dump, evblk_size, D_DISK }, /* 19: evblk */"} {line=$0; if (line == old) print new; else print line}' "$CONFC" > "$CONFC.new" && mv "$CONFC.new" "$CONFC"
     cat >> "$CONFC" <<'EOF'
 /* evcore real virtio-blk block device (prototypes) */
 int evblk_open(dev_t, int, int, struct proc *);
