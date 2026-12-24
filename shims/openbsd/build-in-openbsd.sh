@@ -28,8 +28,8 @@ extern int evblk_dump(dev_t, daddr_t, caddr_t, size_t);
 extern daddr_t evblk_size(dev_t);
 '''
 s=s.replace('struct bdevsw\tbdevsw[] =', decl+'\nstruct bdevsw\tbdevsw[] =',1)
-old='''\tbdev_notdef(),\t\t\t/* 19 was: RAIDframe disk driver */\n};'''
-new='''\tbdev_notdef(),\t\t\t/* 19 was: RAIDframe disk driver */\n\t{ evblk_open, evblk_close, evblk_strategy, evblk_ioctl, evblk_dump, evblk_size, D_DISK },\n};'''
+old='''\tbdev_notdef(),\t\t\t/* 19 was: RAIDframe disk driver */'''
+new='''\t{ evblk_open, evblk_close, evblk_strategy, evblk_ioctl, evblk_dump, evblk_size, D_DISK }, /* 19: evblk */'''
 if old not in s:
     raise SystemExit("conf.c pattern not found")
 s=s.replace(old,new,1)
