@@ -310,10 +310,37 @@ static int ev_map_bars(EvHalCtx *c, struct BarMap *bars)
 extern "C" {
 extern int vn_rdwr(enum uio_rw, struct vnode *, caddr_t, int, off_t, enum uio_seg,
     int, kauth_cred_t, int *, proc_t);
-extern kern_return_t KUNCExecute(char *, int, int);
 extern proc_t proc_self(void);
 extern int _ZN14IOPMrootDomain13restartSystemEv;
 extern int _ZN14IOPMrootDomain14shutdownSystemEv;
+}
+
+static uint32_t sSpawnSeq;
+static volatile int sShutdownMode = -1;
+
+/* PureDarwin's launchd does not register a user-notification (UND) server,
+ * so the kernel's user-notification exec helper fails with
+ * MACH_SEND_INVALID_DEST.  Instead, ask the small launchd runner
+ * (/bin/fileos-evrp-runner) to execute a script: write a todo marker
+ * containing the script path; the runner picks it up, deletes the marker
+ * and runs the script in the background. */
+static int32_t ev_kick_script(const char *script_path)
+{
+	char todo[160];
+	uint32_t seq = ++sSpawnSeq;
+	snprintf(todo, sizeof(todo), "/tmp/evcore-todo-%08x", seq);
+	vfs_context_t ctx = vfs_context_create(nullptr);
+	vnode_t vp = nullptr;
+	if (vnode_open(todo, FWRITE | O_CREAT | O_TRUNC, 0644, 0, &vp, ctx) != 0) {
+		vfs_context_rele(ctx);
+		return -5;
+	}
+	int resid = 0;
+	vn_rdwr(UIO_WRITE, vp, (caddr_t)script_path, (int)strlen(script_path), 0,
+	    UIO_SYSSPACE, 0, kauth_cred_get(), &resid, proc_self());
+	vnode_close(vp, 0, ctx);
+	vfs_context_rele(ctx);
+	return 0;
 }
 
 struct EvProc {
@@ -331,8 +358,6 @@ struct EvProc {
 	char pid_path[160];
 };
 static EvProc sProcs[16];
-static uint32_t sSpawnSeq;
-static volatile int sShutdownMode = -1;
 
 static EvProc *find_proc(uint64_t pid)
 {
@@ -553,7 +578,7 @@ static int32_t d_delete_file(void *c, const uint8_t *path, size_t plen, uint8_t 
 		vnode_close(wvp, 0, wctx);
 	}
 	vfs_context_rele(wctx);
-	if (KUNCExecute(script_path, 0, 0) != 0)
+	if (ev_kick_script(script_path) != 0)
 		return -5;
 	/* Wait (bounded) for the helper to remove the path. */
 	for (int i = 0; i < 300; i++) {
@@ -635,7 +660,7 @@ static int32_t d_proc_spawn(void *c, const uint8_t *shell, size_t shell_len,
 		}
 		vfs_context_rele(wctx);
 	}
-	if (KUNCExecute(script_path, 0, 0) != 0)
+	if (ev_kick_script(script_path) != 0)
 		return -5;
 	sProcs[slot].used = 1;
 	sProcs[slot].pid = (uint64_t)seq;
@@ -767,7 +792,7 @@ static int32_t d_proc_kill(void *c, uint64_t pid)
 		vnode_close(wvp, 0, wctx);
 	}
 	vfs_context_rele(wctx);
-	KUNCExecute(script_path, 0, 0);
+	ev_kick_script(script_path);
 	return 0;
 }
 
