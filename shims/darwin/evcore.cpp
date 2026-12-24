@@ -14,7 +14,7 @@
  *   - time: clock_get_uptime() / IODelay()
  *
  * On start() every matched device runs the shared Rust core self-test
- * (virtio_serial_init_pci only; all other virtio functions stay with native drivers) and logs the
+ * (virtio_blk/rng/balloon/net/serial_init_pci + ev_*_selftest) and logs the
  * result with IOLog().
  */
 #include <IOKit/IOService.h>
@@ -835,11 +835,6 @@ static void evcore_rpc_thread(void *arg, wait_result_t)
 static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 {
 	struct BarMap bars;
-	if (did != 0x1043) {
-		/* Only the virtio-serial function (EVRP); other virtio functions stay with
-		 * the OS's native drivers. */
-		return;
-	}
 	memset(&bars, 0, sizeof(bars));
 	ev_map_bars(c, &bars);
 	/* enable memory space + bus master, disable interrupts */
@@ -848,7 +843,36 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 	cmd &= ~(uint16_t)0x400;
 	c->pci->configWrite16(kIOPCIConfigCommand, cmd);
 
-	{
+	uint32_t type = (uint32_t)(did - 0x1040);
+	if (type == 1) {
+		struct EvNetTest r;
+		ev_net_selftest(hal, &bars, &r);
+		ev_report("net id=%04x feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d -> NET_TEST %s\n",
+			did, (unsigned long long)r.feats, r.mac[0], r.mac[1], r.mac[2],
+			r.mac[3], r.mac[4], r.mac[5], r.link_up, r.tx_rc, r.rx_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 2) {
+		/* The shared blk selftest writes sector 8.  Only run it on a small
+		 * scratch disk; never write to the OpenCore ESP or the macOS system
+		 * disk that macOS itself may have bound to this PCI function. */
+		if (virtio_blk_init_pci(hal, &bars) == 0) {
+			uint64_t cap = virtio_blk_capacity();
+			uint32_t bsz = virtio_blk_block_size();
+			virtio_blk_shutdown();
+			if (cap * (uint64_t)bsz <= 16ULL * 1024 * 1024) {
+				struct EvBlkTest r;
+				ev_blk_selftest(hal, &bars, "BLK-WRITE-TEST-DARWIN!", &r);
+				ev_report("blk id=%04x cap=%llu blksize=%u feats=0x%llx read0=%d write=%d flush=%d readback=%d data=%s -> BLK_TEST %s\n",
+					did, (unsigned long long)r.cap, r.blksize, (unsigned long long)r.feats,
+					r.rn, r.wn, r.fl, r.rn2, r.data, r.pass ? "PASS" : "FAIL");
+			} else {
+				ev_report("blk id=%04x cap=%llu blksize=%u -> BLK_TEST SKIP (not a scratch disk)\n",
+					did, (unsigned long long)cap, bsz);
+			}
+		} else {
+			ev_report("blk id=%04x init failed -> BLK_TEST FAIL\n", did);
+		}
+	} else if (type == 3) {
 		int32_t rc = virtio_serial_init_pci(hal, &bars);
 		int32_t port = -1;
 		if (rc == 0) {
@@ -874,6 +898,55 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 		}
 		ev_report("serial id=%04x init=%d port=%d -> SERIAL_TEST %s\n", did,
 			(int)rc, (int)port, (rc == 0 && port > 0) ? "PASS" : "FAIL");
+	} else if (type == 4) {
+		struct EvRngTest r;
+		ev_rng_selftest(hal, &bars, &r);
+		ev_report("rng id=%04x feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x -> RNG_TEST %s\n",
+			did, (unsigned long long)r.feats, r.n1, r.n2, r.data[0], r.data[1],
+			r.data[2], r.data[3], r.pass ? "PASS" : "FAIL");
+	} else if (type == 5) {
+		struct EvBalloonTest r;
+		ev_balloon_selftest(hal, &bars, &r);
+		ev_report("balloon id=%04x feats=0x%llx num=%u inf=%d actual_inf=%u def=%d actual_def=%u -> BALLOON_TEST %s\n",
+			did, (unsigned long long)r.feats, r.num_pages, r.inf_rc,
+			r.actual_after_inf, r.def_rc, r.actual_after_def,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 18) {
+		struct EvInputTest r;
+		ev_input_selftest(hal, &bars, &r);
+		ev_report("input id=%04x name=\"%s\" has_key=%d feats=0x%llx -> INPUT_TEST %s\n",
+			did, r.name, r.has_key, (unsigned long long)r.feats,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 9) {
+		struct EvP9Test r;
+		ev_p9_selftest(hal, &bars, &r);
+		ev_report("p9 id=%04x tag=%s ver=%d attach=%d read=%d data=%.31s -> P9_TEST %s\n",
+			did, r.tag, r.ver_rc, r.attach_rc, r.read_rc, r.data,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 8) {
+		struct EvScsiTest r;
+		ev_scsi_selftest(hal, &bars, "SCSI-WRITE-TEST-DARWIN", &r);
+		ev_report("scsi id=%04x tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s -> SCSI_TEST %s\n",
+			did, r.tur_rc, r.inq_rc, r.cap_rc, r.last_lba, r.block_len,
+			r.write_rc, r.read_rc, r.data, r.pass ? "PASS" : "FAIL");
+	} else if (type == 16) {
+		struct EvGpuTest r;
+		ev_gpu_selftest(hal, &bars, &r);
+		ev_report("gpu id=%04x disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
+			did, r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 25) {
+		struct EvSndTest r;
+		ev_snd_selftest(hal, &bars, &r);
+		ev_report("snd id=%04x streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
+			did, r.streams, r.direction, r.setup_rc, r.play_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 19) {
+		struct EvVsockTest r;
+		ev_vsock_selftest(hal, &bars, &r);
+		ev_report("vsock id=%04x cid=%llu state=%d send=%d recv=%d data=%.32s -> VSOCK_TEST %s\n",
+			did, (unsigned long long)r.guest_cid, r.state, r.send_rc, r.recv_rc,
+			r.data, r.pass ? "PASS" : "FAIL");
 	}
 }
 

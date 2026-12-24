@@ -9,7 +9,7 @@
  *   - DMA: create_area(B_CONTIGUOUS) + get_memory_map() -> physical address
  *   - time: system_time() / snooze()
  *
- * On init_driver() it looks for the virtio-serial PCI function (1af4:1043),
+ * On init_driver() it scans every virtio PCI function (1af4:1040..107f),
  * initialises it with the shared Rust core (virtio_{blk,rng,balloon,net,
  * serial}_init_pci) and runs the shared self-tests. The report is both
  * logged via dprintf() and published as `/dev/misc/evcore` (cat it).
@@ -684,13 +684,24 @@ run_device(struct HalCtx *c, const pci_info *info)
 	c->pci->write_pci_config(c->bus, c->dev, c->func, 0x04, 2, cmd);
 
 	uint32 type = info->device_id - 0x1040;
-	if (type != 3)
-		return;
-	if (sSerialActive) {
+	if (type == 3 && sSerialActive) {
 		report("serial already serving EVRP on port %d\n", sSerialPort);
 		return;
 	}
-	{
+	if (type == 1) {
+		struct EvNetTest r;
+		ev_net_selftest(&sHal, &bars, &r);
+		report("net feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d -> NET_TEST %s\n",
+			(unsigned long long)r.feats, r.mac[0], r.mac[1], r.mac[2], r.mac[3],
+			r.mac[4], r.mac[5], r.link_up, r.tx_rc, r.rx_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 2) {
+		struct EvBlkTest r;
+		ev_blk_selftest(&sHal, &bars, "BLK-WRITE-TEST-HAIKU-OS!", &r);
+		report("blk cap=%llu blksize=%u feats=0x%llx read0=%d write=%d flush=%d readback=%d data=%s -> BLK_TEST %s\n",
+			(unsigned long long)r.cap, r.blksize, (unsigned long long)r.feats,
+			r.rn, r.wn, r.fl, r.rn2, r.data, r.pass ? "PASS" : "FAIL");
+	} else if (type == 3) {
 		int32 rc = virtio_serial_init_pci(&sHal, &bars);
 		int32 port = -1;
 		if (rc == 0) {
@@ -724,8 +735,56 @@ run_device(struct HalCtx *c, const pci_info *info)
 		}
 		report("serial init=%d port=%d -> SERIAL_TEST %s\n", (int)rc, (int)port,
 			(rc == 0 && port > 0) ? "PASS" : "FAIL");
+	} else if (type == 4) {
+		struct EvRngTest r;
+		ev_rng_selftest(&sHal, &bars, &r);
+		report("rng feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x -> RNG_TEST %s\n",
+			(unsigned long long)r.feats, r.n1, r.n2, r.data[0], r.data[1],
+			r.data[2], r.data[3], r.pass ? "PASS" : "FAIL");
+	} else if (type == 5) {
+		struct EvBalloonTest r;
+		ev_balloon_selftest(&sHal, &bars, &r);
+		report("balloon feats=0x%llx num=%u inf=%d actual_inf=%u def=%d actual_def=%u -> BALLOON_TEST %s\n",
+			(unsigned long long)r.feats, r.num_pages, r.inf_rc,
+			r.actual_after_inf, r.def_rc, r.actual_after_def,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 18) {
+		struct EvInputTest r;
+		ev_input_selftest(&sHal, &bars, &r);
+		report("input name=\"%s\" has_key=%d feats=0x%llx -> INPUT_TEST %s\n",
+			r.name, r.has_key, (unsigned long long)r.feats,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 9) {
+		struct EvP9Test r;
+		ev_p9_selftest(&sHal, &bars, &r);
+		report("p9 tag=%s ver=%d attach=%d read=%d data=%.31s -> P9_TEST %s\n",
+			r.tag, r.ver_rc, r.attach_rc, r.read_rc, r.data,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 8) {
+		struct EvScsiTest r;
+		ev_scsi_selftest(&sHal, &bars, "SCSI-WRITE-TEST-HAIKU", &r);
+		report("scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s -> SCSI_TEST %s\n",
+			r.tur_rc, r.inq_rc, r.cap_rc, r.last_lba, r.block_len,
+			r.write_rc, r.read_rc, r.data, r.pass ? "PASS" : "FAIL");
+	} else if (type == 16) {
+		struct EvGpuTest r;
+		ev_gpu_selftest(&sHal, &bars, &r);
+		report("gpu disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
+			r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 25) {
+		struct EvSndTest r;
+		ev_snd_selftest(&sHal, &bars, &r);
+		report("snd streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
+			r.streams, r.direction, r.setup_rc, r.play_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 19) {
+		struct EvVsockTest r;
+		ev_vsock_selftest(&sHal, &bars, &r);
+		report("vsock cid=%llu state=%d send=%d recv=%d data=%.32s -> VSOCK_TEST %s\n",
+			(unsigned long long)r.guest_cid, r.state, r.send_rc, r.recv_rc,
+			r.data, r.pass ? "PASS" : "FAIL");
 	}
-
 }
 
 static void
@@ -760,9 +819,8 @@ run_all(void)
 		memset(&info, 0, sizeof(info));
 		if (sPci->get_nth_pci_info(index, &info) != B_OK)
 			break;
-		/* Only the virtio-serial function (EVRP); other virtio functions stay with
-		 * the OS's native drivers. */
-		if (info.vendor_id != 0x1af4 || info.device_id != 0x1043)
+		if (info.vendor_id != 0x1af4 || info.device_id < 0x1040
+			|| info.device_id > 0x107f)
 			continue;
 		sCtx.bus = info.bus;
 		sCtx.dev = info.device;

@@ -84,6 +84,16 @@ struct evcore_softc {
 
 	int attached;
 	int stopped;
+	int blk_mode;
+	int rng_mode;
+	int balloon_mode;
+	int net_mode;
+	int input_mode;
+	int p9_mode;
+	int scsi_mode;
+	int gpu_mode;
+	int snd_mode;
+	int vsock_mode;
 	int port;
 	thread_t td;
 	/* simple serialisation of the single poll thread vs detach */
@@ -1074,13 +1084,31 @@ evcore_probe(device_t dev)
 {
 	if (pci_get_vendor(dev) != 0x1af4)
 		return (ENXIO);
-	/*
-	 * Only claim the modern virtio-serial function (EVRP).  All other virtio functions
-	 * (blk/net/rng/balloon/gpu/...) stay with the OS's native drivers.
-	 */
-	if (pci_get_device(dev) != 0x1043)
+	if (pci_get_device(dev) < 0x1040 || pci_get_device(dev) > 0x107f)
 		return (ENXIO);
-	device_set_desc(dev, "easy-vm-virtio Rust core virtio-serial");
+	if (pci_get_device(dev) == 0x1042)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-blk");
+	else if (pci_get_device(dev) == 0x1044)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-rng");
+	else if (pci_get_device(dev) == 0x1045)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-balloon");
+	else if (pci_get_device(dev) == 0x1041)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-net");
+	else if (pci_get_device(dev) == 0x1052)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-input");
+	else if (pci_get_device(dev) == 0x1049)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-9p");
+	else if (pci_get_device(dev) == 0x1048)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-scsi");
+	else if (pci_get_device(dev) == 0x1050)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-gpu");
+	else if (pci_get_device(dev) == 0x1059)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-snd");
+	else if (pci_get_device(dev) == 0x1053)
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-vsock");
+	else
+		device_set_desc(dev, "easy-vm-virtio Rust core virtio-serial");
+	/* Modern virtio-gpu exposes a VGA-compatible class 0x030000 device; beat vgapci. */
 	return (BUS_PROBE_SPECIFIC);
 }
 
@@ -1199,6 +1227,164 @@ evcore_attach(device_t dev)
 	for (i = 0; i < EVCORE_BARS; i++)
 		bars.bases[i] = (size_t)sc->bar_va[i];
 
+	if (pci_get_device(dev) == 0x1042) {
+		struct EvBlkTest t;
+
+		ev_blk_selftest(&sc->hal, &bars, "BLK-WRITE-TEST-DRAGONFLY", &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_blk_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "blk cap=%llu blksize=%u feats=0x%llx\n",
+		    (unsigned long long)t.cap, t.blksize, (unsigned long long)t.feats);
+		device_printf(dev, "blk read0=%d write=%d flush=%d readback=%d data=%.24s\n",
+		    t.rn, t.wn, t.fl, t.rn2, t.data);
+		device_printf(dev, t.pass ? "BLK_TEST PASS\n" : "BLK_TEST FAIL\n");
+		sc->attached = 1;
+		sc->blk_mode = 1;
+		return (0);
+	}
+	if (pci_get_device(dev) == 0x1044) {
+		struct EvRngTest t;
+
+		ev_rng_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_rng_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "rng feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x\n",
+		    (unsigned long long)t.feats, t.n1, t.n2,
+		    t.data[0], t.data[1], t.data[2], t.data[3]);
+		device_printf(dev, t.pass ? "RNG_TEST PASS\n" : "RNG_TEST FAIL\n");
+		sc->attached = 1;
+		sc->rng_mode = 1;
+		return (0);
+	}
+	if (pci_get_device(dev) == 0x1045) {
+		struct EvBalloonTest t;
+
+		ev_balloon_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_balloon_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "balloon feats=0x%llx num=%u inf=%d actual_inf=%u def=%d actual_def=%u\n",
+		    (unsigned long long)t.feats, t.num_pages, t.inf_rc, t.actual_after_inf,
+		    t.def_rc, t.actual_after_def);
+		device_printf(dev, t.pass ? "BALLOON_TEST PASS\n" : "BALLOON_TEST FAIL\n");
+		sc->attached = 1;
+		sc->balloon_mode = 1;
+		return (0);
+	}
+	if (pci_get_device(dev) == 0x1041) {
+		struct EvNetTest t;
+
+		ev_net_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_net_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "net feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d\n",
+		    (unsigned long long)t.feats, t.mac[0], t.mac[1], t.mac[2], t.mac[3], t.mac[4], t.mac[5],
+		    t.link_up, t.tx_rc, t.rx_rc);
+		device_printf(dev, t.pass ? "NET_TEST PASS\n" : "NET_TEST FAIL\n");
+		sc->attached = 1;
+		sc->net_mode = 1;
+		return (0);
+	}
+
+	if (pci_get_device(dev) == 0x1052) {
+		struct EvInputTest t;
+
+		ev_input_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_input_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "input name=\"%s\" has_key=%d feats=0x%llx\n",
+		    t.name, t.has_key, (unsigned long long)t.feats);
+		device_printf(dev, t.pass ? "INPUT_TEST PASS\n" : "INPUT_TEST FAIL\n");
+		sc->attached = 1;
+		sc->input_mode = 1;
+		return (0);
+	}
+	if (pci_get_device(dev) == 0x1049) {
+		struct EvP9Test t;
+
+		ev_p9_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_p9_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "p9 tag=%s ver=%d attach=%d read=%d data=%.31s\n",
+		    t.tag, t.ver_rc, t.attach_rc, t.read_rc, t.data);
+		device_printf(dev, t.pass ? "P9_TEST PASS\n" : "P9_TEST FAIL\n");
+		sc->attached = 1;
+		sc->p9_mode = 1;
+		return (0);
+	}
+	if (pci_get_device(dev) == 0x1048) {
+		struct EvScsiTest t;
+
+		ev_scsi_selftest(&sc->hal, &bars, "SCSI-WRITE-TEST-DRAGONFLY", &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_scsi_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s\n",
+		    t.tur_rc, t.inq_rc, t.cap_rc, t.last_lba, t.block_len, t.write_rc,
+		    t.read_rc, t.data);
+		device_printf(dev, t.pass ? "SCSI_TEST PASS\n" : "SCSI_TEST FAIL\n");
+		sc->attached = 1;
+		sc->scsi_mode = 1;
+		return (0);
+	}
+	if (pci_get_device(dev) == 0x1050) {
+		struct EvGpuTest t;
+
+		ev_gpu_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_gpu_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "gpu disp=%ux%u fb=%ux%u flush=%d\n",
+		    t.disp_w, t.disp_h, t.width, t.height, t.flush_rc);
+		device_printf(dev, t.pass ? "GPU_TEST PASS\n" : "GPU_TEST FAIL\n");
+		sc->attached = 1;
+		sc->gpu_mode = 1;
+		return (0);
+	}
+	if (pci_get_device(dev) == 0x1059) {
+		struct EvSndTest t;
+
+		ev_snd_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_snd_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "snd streams=%u dir=%u setup=%d play=%d\n",
+		    t.streams, t.direction, t.setup_rc, t.play_rc);
+		device_printf(dev, t.pass ? "SND_TEST PASS\n" : "SND_TEST FAIL\n");
+		sc->attached = 1;
+		sc->snd_mode = 1;
+		return (0);
+	}
+	if (pci_get_device(dev) == 0x1053) {
+		struct EvVsockTest t;
+
+		ev_vsock_selftest(&sc->hal, &bars, &t);
+		if (t.init_rc != 0) {
+			device_printf(dev, "virtio_vsock_init_pci failed rc=%d\n", t.init_rc);
+			goto fail;
+		}
+		device_printf(dev, "vsock cid=%llu state=%d send=%d recv=%d data=%.32s\n",
+		    (unsigned long long)t.guest_cid, t.state, t.send_rc, t.recv_rc, t.data);
+		device_printf(dev, t.pass ? "VSOCK_TEST PASS\n" : "VSOCK_TEST FAIL\n");
+		sc->attached = 1;
+		sc->vsock_mode = 1;
+		return (0);
+	}
+
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
 	if (rc != 0) {
 		device_printf(dev, "virtio_serial_init_pci failed rc=%d\n", rc);
@@ -1252,7 +1438,20 @@ evcore_detach(device_t dev)
 	wakeup(sc);
 	sc->attached = 0;
 	sc->port = 0;
-	virtio_serial_shutdown();
+	if (!sc->blk_mode && !sc->rng_mode && !sc->balloon_mode && !sc->net_mode &&
+	    !sc->input_mode && !sc->p9_mode && !sc->scsi_mode && !sc->gpu_mode &&
+	    !sc->snd_mode && !sc->vsock_mode)
+		virtio_serial_shutdown();
+	sc->blk_mode = 0;
+	sc->rng_mode = 0;
+	sc->balloon_mode = 0;
+	sc->net_mode = 0;
+	sc->input_mode = 0;
+	sc->p9_mode = 0;
+	sc->scsi_mode = 0;
+	sc->gpu_mode = 0;
+	sc->snd_mode = 0;
+	sc->vsock_mode = 0;
 	evcore_unmap_bars(sc);
 	if (sc->dma_va != NULL) {
 		bus_dmamem_free(sc->dmat, sc->dma_va, sc->dmap);
@@ -1265,10 +1464,29 @@ evcore_detach(device_t dev)
 static int
 evcore_modevent(module_t mod, int type, void *data)
 {
+	device_t dev;
 	(void)mod;
 	(void)data;
 	switch (type) {
 	case MOD_LOAD:
+		/* vgapci claims modern virtio-gpu first (class 0x030000); detach it so our
+		 * BUS_PROBE_SPECIFIC probe gets a chance. */
+		dev = pci_find_device(0x1af4, 0x1050);
+		if (dev != NULL) {
+			device_t *kids = NULL;
+			int nkids = 0;
+			device_get_children(dev, &kids, &nkids);
+			for (int ki = 0; ki < nkids; ki++)
+				(void)device_detach(kids[ki]);
+			if (kids != NULL)
+				kfree(kids, M_TEMP);
+			/*
+			 * vgapci(4) has no device_detach method, so device_detach() returns
+			 * ENXIO.  Drive the GPU directly through evcore_attach(); it only uses
+			 * the generic PCI/bus methods which vgapci forwards to the parent.
+			 */
+			evcore_attach(dev);
+		}
 		return (0);
 	case MOD_UNLOAD:
 	case MOD_SHUTDOWN:

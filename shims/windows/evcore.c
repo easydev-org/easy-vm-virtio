@@ -1478,11 +1478,8 @@ ev_rpc_thread(PVOID ctx)
 static void run_device(struct HalCtx *c, u16 did)
 {
 	struct BarMap bars;
+	u32 type = (u32)(did - 0x1040);
 
-	/* Only the virtio-serial function (EVRP); every other virtio function stays with
-	 * the OS's native drivers. */
-	if (did != 0x1043)
-		return;
 	memset(&bars, 0, sizeof(bars));
 	map_bars(c, &bars);
 	if (bars.bases[4] == 0) {
@@ -1496,7 +1493,21 @@ static void run_device(struct HalCtx *c, u16 did)
 		unmap_bars(c);
 		return;
 	}
-	{
+	if (type == 1) {
+		struct EvNetTest r;
+		ev_net_selftest(&sHal, &bars, &r);
+		ev_report("net id=%04x feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d -> NET_TEST %s\n",
+			(unsigned)did, (unsigned long long)r.feats, r.mac[0], r.mac[1],
+			r.mac[2], r.mac[3], r.mac[4], r.mac[5], (int)r.link_up,
+			(int)r.tx_rc, (int)r.rx_rc, r.pass ? "PASS" : "FAIL");
+	} else if (type == 2) {
+		struct EvBlkTest r;
+		ev_blk_selftest(&sHal, &bars, "BLK-WRITE-TEST-WINDOWS-OS!", &r);
+		ev_report("blk id=%04x init=%d cap=%llu blksize=%u feats=0x%llx read0=%d write=%d flush=%d readback=%d data=%s -> BLK_TEST %s\n",
+			(unsigned)did, (int)r.init_rc, (unsigned long long)r.cap, (unsigned)r.blksize,
+			(unsigned long long)r.feats, (int)r.rn, (int)r.wn, (int)r.fl,
+			(int)r.rn2, r.data, r.pass ? "PASS" : "FAIL");
+	} else if (type == 3) {
 		i32 rc = virtio_serial_init_pci(&sHal, &bars);
 		i32 port = -1;
 		if (rc == 0) {
@@ -1548,7 +1559,61 @@ static void run_device(struct HalCtx *c, u16 did)
 		ev_report("serial id=%04x init=%d port=%d -> SERIAL_TEST %s\n",
 			(unsigned)did, (int)rc, (int)port,
 			(rc == 0 && port > 0) ? "PASS" : "FAIL");
-
+	} else if (type == 4) {
+		struct EvRngTest r;
+		ev_rng_selftest(&sHal, &bars, &r);
+		ev_report("rng id=%04x feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x -> RNG_TEST %s\n",
+			(unsigned)did, (unsigned long long)r.feats, (int)r.n1, (int)r.n2,
+			r.data[0], r.data[1], r.data[2], r.data[3],
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 5) {
+		struct EvBalloonTest r;
+		ev_balloon_selftest(&sHal, &bars, &r);
+		ev_report("balloon id=%04x feats=0x%llx num=%u inf=%d actual_inf=%u def=%d actual_def=%u -> BALLOON_TEST %s\n",
+			(unsigned)did, (unsigned long long)r.feats, (unsigned)r.num_pages,
+			(int)r.inf_rc, (unsigned)r.actual_after_inf, (int)r.def_rc,
+			(unsigned)r.actual_after_def, r.pass ? "PASS" : "FAIL");
+	} else if (type == 18) {
+		struct EvInputTest r;
+		ev_input_selftest(&sHal, &bars, &r);
+		ev_report("input id=%04x name=\"%s\" has_key=%d feats=0x%llx -> INPUT_TEST %s\n",
+			(unsigned)did, r.name, r.has_key, (unsigned long long)r.feats,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 9) {
+		struct EvP9Test r;
+		ev_p9_selftest(&sHal, &bars, &r);
+		ev_report("p9 id=%04x tag=%s ver=%d attach=%d read=%d data=%.31s -> P9_TEST %s\n",
+			(unsigned)did, r.tag, (int)r.ver_rc, (int)r.attach_rc, (int)r.read_rc,
+			r.data, r.pass ? "PASS" : "FAIL");
+	} else if (type == 8) {
+		struct EvScsiTest r;
+		ev_scsi_selftest(&sHal, &bars, "SCSI-WRITE-TEST-WINDOWS", &r);
+		ev_report("scsi id=%04x tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s -> SCSI_TEST %s\n",
+			(unsigned)did, (int)r.tur_rc, (int)r.inq_rc, (int)r.cap_rc,
+			(unsigned)r.last_lba, (unsigned)r.block_len, (int)r.write_rc,
+			(int)r.read_rc, r.data, r.pass ? "PASS" : "FAIL");
+	} else if (type == 16) {
+		struct EvGpuTest r;
+		ev_gpu_selftest(&sHal, &bars, &r);
+		ev_report("gpu id=%04x disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
+			(unsigned)did, (unsigned)r.disp_w, (unsigned)r.disp_h,
+			(unsigned)r.width, (unsigned)r.height, (int)r.flush_rc,
+			r.pass ? "PASS" : "FAIL");
+	} else if (type == 25) {
+		struct EvSndTest r;
+		ev_snd_selftest(&sHal, &bars, &r);
+		ev_report("snd id=%04x streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
+			(unsigned)did, (unsigned)r.streams, (unsigned)r.direction,
+			(int)r.setup_rc, (int)r.play_rc, r.pass ? "PASS" : "FAIL");
+	} else if (type == 19) {
+		struct EvVsockTest r;
+		ev_vsock_selftest(&sHal, &bars, &r);
+		ev_report("vsock id=%04x cid=%llu state=%d send=%d recv=%d data=%.32s -> VSOCK_TEST %s\n",
+			(unsigned)did, (unsigned long long)r.guest_cid, (int)r.state,
+			(int)r.send_rc, (int)r.recv_rc, r.data, r.pass ? "PASS" : "FAIL");
+	}
+	if (!sEvKeepBars)
+		unmap_bars(c);
 }
 
 static void run_all(void)
@@ -1595,7 +1660,7 @@ static void run_all(void)
 					continue;
 				ven = (u16)(id & 0xffff);
 				did = (u16)(id >> 16);
-				if (ven != 0x1af4 || did != 0x1043) {
+				if (ven != 0x1af4 || did < 0x1040 || did > 0x107f) {
 					if (fn == 0)
 						break; /* no multi-function device */
 					continue;
@@ -1635,7 +1700,7 @@ static BOOLEAN ev_bar_ready(void)
 				continue;
 			ven = (u16)(id & 0xffff);
 			did = (u16)(id >> 16);
-			if (ven != 0x1af4 || did != 0x1043)
+			if (ven != 0x1af4 || did < 0x1040 || did > 0x107f)
 				continue;
 			h_pci_read_config(&c, 0x20, 4);
 			pci_read_bytes(&c, 0x20, 4, &bar4);
