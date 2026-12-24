@@ -136,7 +136,6 @@ struct evcore_softc {
 	struct lock net_lk;
 };
 
-static struct evcore_softc evcore_sc;
 
 /* ---- HAL implementation ---- */
 
@@ -1605,7 +1604,7 @@ evcore_alloc_dma(struct evcore_softc *sc)
 static int
 evcore_attach(device_t dev)
 {
-	struct evcore_softc *sc = &evcore_sc;
+	struct evcore_softc *sc = device_get_softc(dev);
 	struct BarMap bars;
 	int i, rc;
 
@@ -1827,7 +1826,7 @@ fail:
 static int
 evcore_detach(device_t dev)
 {
-	struct evcore_softc *sc = &evcore_sc;
+	struct evcore_softc *sc = device_get_softc(dev);
 
 	(void)dev;
 	if (!sc->attached)
