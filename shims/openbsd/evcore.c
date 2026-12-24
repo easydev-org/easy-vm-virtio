@@ -1379,7 +1379,7 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	lp->d_partitions[0].p_fstype = FS_BSDFFS;
 	DL_SETPOFFSET(&lp->d_partitions[RAW_PART], 0);
 	DL_SETPSIZE(&lp->d_partitions[RAW_PART], DL_GETDSIZE(lp));
-	lp->d_partitions[RAW_PART].p_fstype = FS_RAW;
+	lp->d_partitions[RAW_PART].p_fstype = FS_UNUSED;
 	lp->d_magic = DISKMAGIC;
 	lp->d_magic2 = DISKMAGIC;
 	lp->d_version = 1;
@@ -1439,9 +1439,9 @@ evnet_start(struct ifnet *ifp)
 			len = ETHER_MIN_LEN;
 		} else {
 			if (m->m_next != NULL) {
-				m = m_defrag(m, M_DONTWAIT);
-				if (m == NULL) {
+				if (m_defrag(m, M_DONTWAIT) != 0) {
 					ifp->if_oerrors++;
+					m_freem(m);
 					continue;
 				}
 			}
