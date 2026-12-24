@@ -16,8 +16,8 @@
 use crate::hal::{DmaBuf, HalTable};
 use core::ptr;
 
-const MAX_CHUNKS: usize = 128;
-const MAX_FREE: usize = 256;
+const MAX_CHUNKS: usize = 32;
+const MAX_FREE: usize = 128;
 /// Minimum chunk requested from the platform (keeps small allocations from fragmenting).
 const CHUNK_MIN: usize = 64 * 1024;
 const PAGE: usize = 4096;
@@ -38,27 +38,66 @@ struct FreeBlk {
 
 struct Pool {
     hal: HalTable,
+    ready: bool,
     chunks: [Chunk; MAX_CHUNKS],
     nchunks: usize,
     free: [FreeBlk; MAX_FREE],
     nfree: usize,
 }
 
+const ZERO_CHUNK: Chunk = Chunk { virt: 0, dma: 0, len: 0 };
+const ZERO_HAL: HalTable = HalTable {
+    ctx: core::ptr::null_mut(),
+    mmio_read8: dummy_mmio_read8,
+    mmio_write8: dummy_mmio_write8,
+    mmio_read16: dummy_mmio_read16,
+    mmio_write16: dummy_mmio_write16,
+    mmio_read32: dummy_mmio_read32,
+    mmio_write32: dummy_mmio_write32,
+    pci_read_config: dummy_pci_read,
+    pci_write_config: dummy_pci_write,
+    dma_alloc: dummy_dma_alloc,
+    dma_free: dummy_dma_free,
+    dma_sync_for_device: dummy_dma_free,
+    dma_sync_for_cpu: dummy_dma_free,
+    now_us: dummy_now,
+    delay_us: dummy_delay,
+    page_size: dummy_page_size,
+    log: dummy_log,
+};
+
+static mut POOL: Pool = Pool {
+    hal: ZERO_HAL,
+    ready: false,
+    chunks: [ZERO_CHUNK; MAX_CHUNKS],
+    nchunks: 0,
+    free: [FreeBlk { chunk: 0, off: 0, len: 0 }; MAX_FREE],
+    nfree: 0,
+};
+
+unsafe extern "C" fn dummy_mmio_read8(_c: *mut core::ffi::c_void, _a: usize) -> u8 { 0 }
+unsafe extern "C" fn dummy_mmio_write8(_c: *mut core::ffi::c_void, _a: usize, _v: u8) {}
+unsafe extern "C" fn dummy_mmio_read16(_c: *mut core::ffi::c_void, _a: usize) -> u16 { 0 }
+unsafe extern "C" fn dummy_mmio_write16(_c: *mut core::ffi::c_void, _a: usize, _v: u16) {}
+unsafe extern "C" fn dummy_mmio_read32(_c: *mut core::ffi::c_void, _a: usize) -> u32 { 0 }
+unsafe extern "C" fn dummy_mmio_write32(_c: *mut core::ffi::c_void, _a: usize, _v: u32) {}
+unsafe extern "C" fn dummy_pci_read(_c: *mut core::ffi::c_void, _o: u16, _l: u8) -> u32 { 0 }
+unsafe extern "C" fn dummy_pci_write(_c: *mut core::ffi::c_void, _o: u16, _l: u8, _v: u32) {}
+unsafe extern "C" fn dummy_dma_alloc(_c: *mut core::ffi::c_void, _len: usize, _a: usize, out: *mut DmaBuf) -> bool {
+    *out = DmaBuf { virt: core::ptr::null_mut(), dma: 0, len: 0 };
+    false
+}
+unsafe extern "C" fn dummy_dma_free(_c: *mut core::ffi::c_void, _b: *const DmaBuf) {}
+extern "C" fn dummy_now(_c: *mut core::ffi::c_void) -> u64 { 0 }
+extern "C" fn dummy_delay(_c: *mut core::ffi::c_void, _u: u32) {}
+extern "C" fn dummy_page_size(_c: *mut core::ffi::c_void) -> usize { 4096 }
+extern "C" fn dummy_log(_c: *mut core::ffi::c_void, _l: u8, _m: *const u8, _n: usize) {}
+
 fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) & !(a - 1)
 }
 
 impl Pool {
-    fn empty(hal: HalTable) -> Self {
-        Pool {
-            hal,
-            chunks: [Chunk { virt: 0, dma: 0, len: 0 }; MAX_CHUNKS],
-            nchunks: 0,
-            free: [FreeBlk::default(); MAX_FREE],
-            nfree: 0,
-        }
-    }
-
     fn insert_free(&mut self, b: FreeBlk) {
         if b.len == 0 || self.nfree >= MAX_FREE {
             return;
@@ -200,24 +239,24 @@ impl Pool {
     }
 }
 
-static mut POOL: Option<Pool> = None;
-
-/// Get the pool, (re)initialising it when the platform HAL changes.
+/// Get the pool, (re)initialising it in place when the platform HAL changes.
+/// (No large stack temporaries: kernel poll threads have small stacks.)
 unsafe fn pool_with(hal: &HalTable) -> &'static mut Pool {
     let pp = ptr::addr_of_mut!(POOL);
-    let same = match (*pp).as_ref() {
-        Some(p) => p.hal.ctx == hal.ctx
-            && p.hal.dma_alloc as usize == hal.dma_alloc as usize
-            && p.hal.dma_free as usize == hal.dma_free as usize,
-        None => false,
-    };
+    let same = (*pp).ready
+        && (*pp).hal.ctx == hal.ctx
+        && (*pp).hal.dma_alloc as usize == hal.dma_alloc as usize
+        && (*pp).hal.dma_free as usize == hal.dma_free as usize;
     if !same {
-        if let Some(p) = (*pp).as_mut() {
-            p.release_chunks();
+        if (*pp).ready {
+            (*pp).release_chunks();
         }
-        *pp = Some(Pool::empty(*hal));
+        (*pp).hal = *hal;
+        (*pp).nchunks = 0;
+        (*pp).nfree = 0;
+        (*pp).ready = true;
     }
-    (*pp).as_mut().unwrap()
+    &mut *pp
 }
 
 /// Allocate a DMA buffer through the unified pool.
@@ -232,9 +271,9 @@ pub unsafe fn free(hal: &HalTable, buf: DmaBuf) {
 
 /// Release every chunk back to the platform allocator (driver detach / shutdown).
 pub unsafe fn reset() {
-    let pp = ptr::addr_of_mut!(POOL);
-    if let Some(p) = (*pp).as_mut() {
-        p.release_chunks();
+    let p = ptr::addr_of_mut!(POOL);
+    if (*p).ready {
+        (*p).release_chunks();
     }
 }
 
