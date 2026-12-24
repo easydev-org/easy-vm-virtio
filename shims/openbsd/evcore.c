@@ -1309,9 +1309,14 @@ evcore_match(struct device *parent, void *match, void *aux)
 
 	if (PCI_VENDOR(pa->pa_id) != PCI_VENDOR_QUMRANET)
 		return (0);
-	if (PCI_PRODUCT(pa->pa_id) < 0x1040 || PCI_PRODUCT(pa->pa_id) > 0x107f)
+	/*
+	 * Only claim the virtio-serial function (EVRP).  The block/net/driver functions
+	 * (0x1041, 0x1042, ...) must stay with OpenBSD's native virtio/vioblk/vio drivers so
+	 * the root disk and network keep working.
+	 */
+	if (PCI_PRODUCT(pa->pa_id) != 0x1043)
 		return (0);
-	/* Beat the generic virtio_pci / vioblk drivers (return 1) for our functions. */
+	/* Beat the generic virtio_pci driver (return 1) for our function. */
 	return (2);
 }
 
