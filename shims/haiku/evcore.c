@@ -1070,8 +1070,9 @@ evnet_init_device(const char *name, net_device **_device)
 {
 	if (sNetDevice == NULL)
 		return B_NAME_NOT_FOUND;
-	if (strcmp(name, "/dev/net/evnet/0") != 0
-		&& strcmp(name, "net/evnet/0") != 0)
+	/* The network stack asks for the device path (e.g. "/dev/net/evnet"). */
+	if (strncmp(name, "/dev/net/evnet", 14) != 0
+		&& strncmp(name, "net/evnet", 9) != 0)
 		return B_NAME_NOT_FOUND;
 	strlcpy(sNetDevice->device.name, name,
 		sizeof(sNetDevice->device.name));
@@ -1273,8 +1274,11 @@ evnet_attach(struct BarMap *bars)
 	}
 	memcpy(nd->address.data, mac, 6);
 	sNetDevice = d;
-	report("virtio-net %s mac=%02x:%02x:%02x:%02x:%02x:%02x -> real network device\n",
-		nd->name, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	/* Validate that the published network/devices module hands out our device. */
+	net_device *probe = NULL;
+	status_t pst = evnet_init_device("/dev/net/evnet", &probe);
+	report("virtio-net %s mac=%02x:%02x:%02x:%02x:%02x:%02x -> real network device (module init=%d)\n",
+		nd->name, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], (int)pst);
 	return 0;
 }
 
