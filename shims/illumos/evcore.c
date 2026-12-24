@@ -121,8 +121,8 @@ static struct evcore_state evcore_states[EVCORE_MAX];
 static int evblk_open(dev_t *, int, int, struct cred *);
 static int evblk_close(dev_t, int, int, struct cred *);
 static int evblk_strategy(struct buf *);
-static int evblk_read(dev_t, struct uio *, enum cred_amt);
-static int evblk_write(dev_t, struct uio *, enum cred_amt);
+static int evblk_read(dev_t, struct uio *, cred_t *);
+static int evblk_write(dev_t, struct uio *, cred_t *);
 static int evblk_ioctl(dev_t, int, intptr_t, int, struct cred *, int *);
 static int evblk_attach(struct evcore_state *st, struct BarMap *bars);
 static void evblk_detach(struct evcore_state *st);
@@ -1271,7 +1271,7 @@ evblk_ioctl(dev_t dev, int cmd, intptr_t arg, int mode, cred_t *credp, int *rval
 		ci.dki_space = 0;
 		ci.dki_prio = 0;
 		ci.dki_vec = 0;
-		(void) strcpy(ci.dki_unit, "evblk");
+		(void) strncpy(ci.dki_unit, "evblk", sizeof (ci.dki_unit) - 1);
 		ci.dki_slave = st->blk_unit;
 		ci.dki_partition = 0;
 		ci.dki_maxtransfer = maxphys / DEV_BSIZE;
@@ -2050,7 +2050,6 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 static int
 evcore_getinfo(dev_info_t *dip, ddi_info_cmd_t infocmd, void *arg, void **result)
 {
-	minor_t minor = getminor((dev_t)arg);
 	int inst = ddi_get_instance(dip);
 
 	switch (infocmd) {
