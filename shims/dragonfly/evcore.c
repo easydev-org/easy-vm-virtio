@@ -1044,14 +1044,11 @@ static struct evcore_softc *evblk_by_unit[16];
 static int
 evblk_sc(cdev_t dev)
 {
-	struct disk *dp = dev->si_disk;
 	int u = dkunit(dev);
 
-	if (dp != NULL && dp->d_unused01 != NULL)
-		return (struct evcore_softc *)dp->d_unused01;
-	if (u >= 0 && u < (int)nitems(evblk_by_unit) && evblk_by_unit[u] != NULL)
+	if (u >= 0 && u < (int)nitems(evblk_by_unit))
 		return (evblk_by_unit[u]);
-	return (struct evcore_softc *)dev->si_drv1;
+	return (NULL);
 }
 
 static int
@@ -1184,14 +1181,9 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	info.d_secpercyl = info.d_secpertrack * info.d_nheads;
 	info.d_ncylinders = (u_int)(info.d_media_blocks / info.d_secpercyl);
 	info.d_dsflags = DSO_MBRQUIET;
-	{
-		cdev_t rawdev = disk_create(sc->blk_unit, &sc->blk_disk, &evblk_ops);
-		sc->blk_disk.d_unused01 = sc;
-		if (sc->blk_unit >= 0 && sc->blk_unit < (int)nitems(evblk_by_unit))
-			evblk_by_unit[sc->blk_unit] = sc;
-		if (rawdev != NULL)
-			rawdev->si_drv1 = sc;
-	}
+	if (sc->blk_unit >= 0 && sc->blk_unit < (int)nitems(evblk_by_unit))
+		evblk_by_unit[sc->blk_unit] = sc;
+	disk_create(sc->blk_unit, &sc->blk_disk, &evblk_ops);
 	sc->blk_disk.d_info = info;
 	sc->blk_disk.d_info.d_media_blksize = bs;
 	disk_setdiskinfo(&sc->blk_disk, &info);
