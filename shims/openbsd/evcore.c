@@ -52,11 +52,9 @@
 #include <net/if_arp.h>
 #include <netinet/if_ether.h>
 #include <net/if_media.h>
-#include <net/if_ether.h>
 #include <netinet/in.h>
 #include <netinet/in_systm.h>
 #include <netinet/ip.h>
-#include <net/if_ethersubr.h>
 #include <sys/syscallargs.h>
 #include <uvm/uvm_extern.h>
 #include <machine/vmparam.h>
