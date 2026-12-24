@@ -9,6 +9,8 @@
 //! Build: see build.sh (needs the Redox relibc static sysroot from the support bundle).
 //! Run as root: `evcore` (all present devices) or `evcore blk|rng|balloon|net|serial`.
 
+use std::cell::Cell;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,11 +79,16 @@ fn acquire_ioport_rights() {
     let _ = unsafe { raw_syscall(110, 3, 0, 0, 0, 0) };
 }
 
+#[derive(Clone, Copy)]
 struct PciDev {
     bus: u8,
     dev: u8,
     func: u8,
     device_id: u16,
+}
+
+thread_local! {
+    static CUR_PCI: Cell<u32> = Cell::new(0);
 }
 
 struct HalCtx {
@@ -109,8 +116,13 @@ unsafe extern "C" fn h_mmio_write32(_ctx: *mut core::ffi::c_void, a: usize, v: u
     core::ptr::write_volatile(a as *mut u32, v);
 }
 unsafe extern "C" fn h_pci_read_config(ctx: *mut core::ffi::c_void, off: u16, len: u8) -> u32 {
-    let c = &*(ctx as *const HalCtx);
-    let raw = cfg_read32(c.bus, c.dev, c.func, off & !3);
+    let cur = CUR_PCI.with(|c| c.get());
+    let raw = if cur != 0 {
+        cfg_read32((cur & 0xff) as u8, ((cur >> 8) & 0xff) as u8, ((cur >> 16) & 0xff) as u8, off & !3)
+    } else {
+        let c = &*(ctx as *const HalCtx);
+        cfg_read32(c.bus, c.dev, c.func, off & !3)
+    };
     let shift = ((off & 3) * 8) as u32;
     match len {
         1 => (raw >> shift) & 0xff,
@@ -119,16 +131,22 @@ unsafe extern "C" fn h_pci_read_config(ctx: *mut core::ffi::c_void, off: u16, le
     }
 }
 unsafe extern "C" fn h_pci_write_config(ctx: *mut core::ffi::c_void, off: u16, len: u8, val: u32) {
-    let c = &*(ctx as *const HalCtx);
+    let cur = CUR_PCI.with(|c| c.get());
+    let (b, d, f) = if cur != 0 {
+        ((cur & 0xff) as u8, ((cur >> 8) & 0xff) as u8, ((cur >> 16) & 0xff) as u8)
+    } else {
+        let c = &*(ctx as *const HalCtx);
+        (c.bus, c.dev, c.func)
+    };
     let aligned = off & !3;
     let shift = ((off & 3) * 8) as u32;
-    let mut raw = cfg_read32(c.bus, c.dev, c.func, aligned);
+    let mut raw = cfg_read32(b, d, f, aligned);
     match len {
         1 => raw = (raw & !(0xff << shift)) | ((val & 0xff) << shift),
         2 => raw = (raw & !(0xffff << shift)) | ((val & 0xffff) << shift),
         _ => raw = val,
     }
-    cfg_write32(c.bus, c.dev, c.func, aligned, raw);
+    cfg_write32(b, d, f, aligned, raw);
 }
 
 /// Open a file relative to a scheme root fd via SYS_OPENAT_INTO... but relibc's `open` on the
@@ -149,7 +167,7 @@ unsafe extern "C" fn h_dma_alloc(
     align: usize,
     out: *mut DmaBuf,
 ) -> bool {
-    let c = &*(ctx as *const HalCtx);
+    let _ = ctx;
     let page = 4096usize;
     let size = (len.max(align).max(page) + page - 1) & !(page - 1);
     let fd = open_memory_file("zeroed@wb?phys_contiguous", libc::O_RDWR);
@@ -806,6 +824,806 @@ fn make_hal(ctx_ptr: *mut HalCtx) -> HalTable {
     }
 }
 
+/* ---- real block + network schemes (Redox 0.9) ----
+ *
+ * We register the schemes by opening ":<name>" with O_CREAT|O_FSYNC (the kernel RootScheme
+ * creates a v2 user scheme and delivers Sqe/Cqe frames on that fd).  Everything else is
+ * kernel-facing protocol code shared with the core ABI (`virtio_blk_*_inst` /
+ * `virtio_net_*_inst`).
+ */
+
+const OP_OPEN: u8 = 0;
+const OP_CLOSE: u8 = 3;
+const OP_DUP: u8 = 4;
+const OP_READ: u8 = 5;
+const OP_WRITE: u8 = 6;
+const OP_FSIZE: u8 = 7;
+const OP_FCNTL: u8 = 10;
+const OP_FEVENT: u8 = 11;
+const OP_FPATH: u8 = 13;
+const OP_FSTAT: u8 = 15;
+const OP_FSTATVFS: u8 = 16;
+const OP_FSYNC: u8 = 17;
+const OP_FTRUNCATE: u8 = 18;
+const OP_FUTIMENS: u8 = 19;
+const OP_CANCEL: u8 = 25;
+
+const ERR_EINTR: i32 = 4;
+const ERR_EPERM: i32 = 1;
+const ERR_ENOENT: i32 = 2;
+const ERR_EIO: i32 = 5;
+const ERR_EBADF: i32 = 9;
+const ERR_EACCES: i32 = 13;
+const ERR_EEXIST: i32 = 17;
+const ERR_ENOTDIR: i32 = 20;
+const ERR_EISDIR: i32 = 21;
+const ERR_EINVAL: i32 = 22;
+const ERR_ENOSPC: i32 = 28;
+const ERR_ESPIPE: i32 = 29;
+const ERR_ENOSYS: i32 = 38;
+const ERR_EWOULDBLOCK: i32 = 41;
+
+const FLAG_O_NONBLOCK: u32 = 0x0004_0000;
+const FLAG_O_DIRECTORY: u32 = 0x1000_0000;
+const FLAG_O_STAT: u32 = 0x2000_0000;
+const FLAG_O_WRONLY: u32 = 0x0002_0000;
+const FLAG_O_RDWR: u32 = 0x0003_0000;
+
+const MODE_FILE: u16 = 0x8000;
+const MODE_DIR: u16 = 0x4000;
+const NEWFD_POSITIONED: u8 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Sqe {
+    opcode: u8,
+    sqe_flags: u8,
+    _rsvd: u16,
+    tag: u32,
+    args: [u64; 6],
+    caller: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Cqe {
+    flags: u8,
+    extra_raw: [u8; 3],
+    tag: u32,
+    result: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct RStat {
+    st_dev: u64,
+    st_ino: u64,
+    st_mode: u16,
+    st_nlink: u32,
+    st_uid: u32,
+    st_gid: u32,
+    st_size: u64,
+    st_blksize: u32,
+    st_blocks: u64,
+    st_mtime: u64,
+    st_mtime_nsec: u32,
+    st_atime: u64,
+    st_atime_nsec: u32,
+    st_ctime: u64,
+    st_ctime_nsec: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct RStatVfs {
+    f_bsize: u32,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+}
+
+static CORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn pci_pack(dev: &PciDev) -> u32 {
+    (dev.bus as u32) | ((dev.dev as u32) << 8) | ((dev.func as u32) << 16)
+}
+
+/// Run one call into the shared Rust core while holding the global core lock and selecting the
+/// PCI function that the HAL config-space callbacks should address (the core probes PCI config
+/// space on every transport construction).
+fn with_core<T>(bus: u8, dev: u8, func: u8, f: impl FnOnce() -> T) -> T {
+    let _g = CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    CUR_PCI.with(|c| c.set((bus as u32) | ((dev as u32) << 8) | ((func as u32) << 16)));
+    f()
+}
+
+fn emux(r: Result<usize, i32>) -> u64 {
+    match r {
+        Ok(v) => v as u64,
+        Err(e) => (-(e as i64)) as u64,
+    }
+}
+
+fn send_cqe(fd: i32, cqe: &Cqe) {
+    let p = cqe as *const Cqe as *const libc::c_void;
+    let _ = unsafe { libc::write(fd, p, core::mem::size_of::<Cqe>()) };
+}
+
+fn reply(fd: i32, req: &Sqe, res: Result<usize, i32>, extra: u8) {
+    let cqe = Cqe {
+        flags: 0, // RespondRegular
+        extra_raw: [extra, 0, 0],
+        tag: req.tag,
+        result: emux(res),
+    };
+    send_cqe(fd, &cqe);
+}
+
+/// Read one Sqe from a scheme fd.  Returns false on EAGAIN/EOF/error (caller retries/sleeps).
+fn read_sqe(fd: i32, nonblock: bool, out: &mut Sqe) -> bool {
+    let p = out as *mut Sqe as *mut libc::c_void;
+    let sz = core::mem::size_of::<Sqe>();
+    loop {
+        let n = unsafe { libc::read(fd, p, sz) };
+        if n == sz as isize {
+            return true;
+        }
+        if n < 0 {
+            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if e == ERR_EINTR {
+                continue;
+            }
+            if nonblock && (e == ERR_EWOULDBLOCK || e == 11) {
+                return false;
+            }
+            // Blocking scheme fd should not return EAGAIN; treat any error as transient.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            return false;
+        }
+        if n == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            return false;
+        }
+    }
+}
+
+fn open_scheme(name: &str, nonblock: bool) -> i32 {
+    let c = CString::new(format!(":{}", name)).unwrap();
+    let mut flags = libc::O_RDWR | libc::O_CREAT | libc::O_FSYNC | libc::O_CLOEXEC;
+    if nonblock {
+        flags |= 0x0004_0000; // O_NONBLOCK
+    }
+    unsafe { libc::open(c.as_ptr(), flags, 0) as i32 }
+}
+
+fn sqe_path(req: &Sqe) -> Option<String> {
+    let ptr = req.args[0] as *const u8;
+    let len = req.args[1] as usize;
+    if ptr.is_null() || len == 0 || len > 4096 {
+        if len == 0 {
+            return Some(String::new());
+        }
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn copy_to_user(dst: u64, src: &[u8]) -> Result<usize, i32> {
+    if dst == 0 {
+        return Err(ERR_EINVAL);
+    }
+    if src.is_empty() {
+        return Ok(0);
+    }
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, src.len()) };
+    Ok(src.len())
+}
+
+fn fill_stat(dst: u64, dst_len: u64, mode: u16, size: u64, blocks: u64) -> Result<usize, i32> {
+    if dst == 0 || (dst_len as usize) < core::mem::size_of::<RStat>() {
+        return Err(ERR_EINVAL);
+    }
+    let st = RStat {
+        st_dev: 0,
+        st_ino: 1,
+        st_mode: mode,
+        st_nlink: 1,
+        st_uid: 0,
+        st_gid: 0,
+        st_size: size,
+        st_blksize: 512,
+        st_blocks: blocks,
+        ..Default::default()
+    };
+    unsafe { core::ptr::write(dst as *mut RStat, st) };
+    Ok(0)
+}
+
+/* ---- virtio-blk scheme ---- */
+
+struct BlkDev {
+    bus: u8,
+    dev: u8,
+    func: u8,
+    inst: i32,
+    cap: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum BlkHandle {
+    List,
+    Disk,
+}
+
+fn blk_read_range(d: &BlkDev, off: u64, dst: u64, len: usize) -> Result<usize, i32> {
+    let total = d.cap.saturating_mul(512);
+    if off >= total || len == 0 {
+        return Ok(0);
+    }
+    let want = (len as u64).min(total - off) as usize;
+    if dst == 0 {
+        return Err(ERR_EINVAL);
+    }
+    let mut bounce = vec![0u8; 32768];
+    let mut done = 0usize;
+    while done < want {
+        let cur = off + done as u64;
+        let sec = cur / 512;
+        let skip = (cur % 512) as usize;
+        let mut take = (want - done).min(32768 - skip);
+        let nbytes = (skip + take + 511) / 512 * 512;
+        let rc = with_core(d.bus, d.dev, d.func, || unsafe {
+            virtio_core::blk_dev::virtio_blk_read_inst(d.inst, sec, bounce.as_mut_ptr(), nbytes)
+        });
+        if rc < 0 {
+            return if done > 0 { Ok(done) } else { Err(ERR_EIO) };
+        }
+        let got = (rc as usize).min(nbytes);
+        if got <= skip {
+            break;
+        }
+        take = take.min(got - skip);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bounce.as_ptr().add(skip),
+                (dst as *mut u8).add(done),
+                take,
+            );
+        }
+        done += take;
+        if got < nbytes {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+fn blk_write_range(d: &BlkDev, off: u64, src: u64, len: usize) -> Result<usize, i32> {
+    let total = d.cap.saturating_mul(512);
+    if off >= total {
+        return Err(ERR_ENOSPC);
+    }
+    let want = (len as u64).min(total - off) as usize;
+    if src == 0 {
+        return Err(ERR_EINVAL);
+    }
+    let mut bounce = vec![0u8; 32768];
+    let mut done = 0usize;
+    while done < want {
+        let cur = off + done as u64;
+        let sec = cur / 512;
+        let skip = (cur % 512) as usize;
+        let take = (want - done).min(32768 - skip);
+        let nbytes = (skip + take + 511) / 512 * 512;
+        let partial = skip != 0 || take % 512 != 0;
+        if partial {
+            let rc = with_core(d.bus, d.dev, d.func, || unsafe {
+                virtio_core::blk_dev::virtio_blk_read_inst(d.inst, sec, bounce.as_mut_ptr(), nbytes)
+            });
+            if rc < 0 {
+                return if done > 0 { Ok(done) } else { Err(ERR_EIO) };
+            }
+        } else {
+            bounce[..nbytes].fill(0);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (src as *const u8).add(done),
+                bounce.as_mut_ptr().add(skip),
+                take,
+            );
+        }
+        let rc = with_core(d.bus, d.dev, d.func, || unsafe {
+            virtio_core::blk_dev::virtio_blk_write_inst(d.inst, sec, bounce.as_ptr(), nbytes)
+        });
+        if rc < 0 {
+            return if done > 0 { Ok(done) } else { Err(ERR_EIO) };
+        }
+        done += take;
+    }
+    Ok(done)
+}
+
+fn serve_blk(fd: i32, d: BlkDev) {
+    let mut handles: std::collections::BTreeMap<usize, BlkHandle> = std::collections::BTreeMap::new();
+    let mut next_id: usize = 1;
+    let list_data: &[u8] = b"0\n";
+    loop {
+        let mut req = Sqe::default();
+        if !read_sqe(fd, false, &mut req) {
+            continue;
+        }
+        let op = req.opcode;
+        let a0 = req.args[0] as usize;
+        let a1 = req.args[1];
+        let a2 = req.args[2] as usize;
+        let a3 = req.args[3];
+        let a4 = req.args[4] as u32;
+        match op {
+            OP_OPEN => {
+                let path = match sqe_path(&req) {
+                    Some(p) => p,
+                    None => {
+                        reply(fd, &req, Err(ERR_EINVAL), 0);
+                        continue;
+                    }
+                };
+                let p = path.trim_matches('/');
+                let kind = if p.is_empty() { BlkHandle::List } else if p == "0" { BlkHandle::Disk } else {
+                    reply(fd, &req, Err(ERR_ENOENT), 0);
+                    continue;
+                };
+                let id = next_id;
+                next_id += 1;
+                handles.insert(id, kind);
+                reply(fd, &req, Ok(id), NEWFD_POSITIONED);
+            }
+            OP_CLOSE => {
+                handles.remove(&a0);
+                reply(fd, &req, Ok(0), 0);
+            }
+            OP_READ => {
+                let kind = match handles.get(&a0) {
+                    Some(k) => *k,
+                    None => {
+                        reply(fd, &req, Err(ERR_EBADF), 0);
+                        continue;
+                    }
+                };
+                match kind {
+                    BlkHandle::List => {
+                        let off = a3 as usize;
+                        let src = list_data.get(off..).unwrap_or(&[]);
+                        let n = src.len().min(a2);
+                        let r = copy_to_user(a1, &src[..n]).map(|_| n);
+                        reply(fd, &req, r, 0);
+                    }
+                    BlkHandle::Disk => {
+                        let r = blk_read_range(&d, a3, a1, a2);
+                        reply(fd, &req, r, 0);
+                    }
+                }
+            }
+            OP_WRITE => {
+                let kind = match handles.get(&a0) {
+                    Some(k) => *k,
+                    None => {
+                        reply(fd, &req, Err(ERR_EBADF), 0);
+                        continue;
+                    }
+                };
+                if kind != BlkHandle::Disk {
+                    reply(fd, &req, Err(ERR_EBADF), 0);
+                    continue;
+                }
+                let r = blk_write_range(&d, a3, a1, a2);
+                reply(fd, &req, r, 0);
+            }
+            OP_FSIZE => {
+                match handles.get(&a0) {
+                    Some(BlkHandle::List) => reply(fd, &req, Ok(list_data.len()), 0),
+                    Some(BlkHandle::Disk) => reply(fd, &req, Ok((d.cap * 512) as usize), 0),
+                    None => reply(fd, &req, Err(ERR_EBADF), 0),
+                }
+            }
+            OP_FSTAT => {
+                let r = match handles.get(&a0) {
+                    Some(BlkHandle::List) => fill_stat(a1, a2 as u64, MODE_DIR | 0o755, list_data.len() as u64, 0),
+                    Some(BlkHandle::Disk) => fill_stat(a1, a2 as u64, MODE_FILE | 0o600, d.cap * 512, d.cap),
+                    None => Err(ERR_EBADF),
+                };
+                reply(fd, &req, r, 0);
+            }
+            OP_FSTATVFS => {
+                if a1 == 0 || a2 < core::mem::size_of::<RStatVfs>() {
+                    reply(fd, &req, Err(ERR_EINVAL), 0);
+                } else {
+                    let v = RStatVfs { f_bsize: 512, f_blocks: d.cap, f_bfree: 0, f_bavail: 0 };
+                    unsafe { core::ptr::write(a1 as *mut RStatVfs, v) };
+                    reply(fd, &req, Ok(0), 0);
+                }
+            }
+            OP_FPATH => {
+                let suffix = match handles.get(&a0) {
+                    Some(BlkHandle::List) => "",
+                    Some(BlkHandle::Disk) => "0",
+                    None => {
+                        reply(fd, &req, Err(ERR_EBADF), 0);
+                        continue;
+                    }
+                };
+                let full = format!("disk.evblk:{}", suffix);
+                let bytes = full.as_bytes();
+                let n = bytes.len().min(a2);
+                let r = copy_to_user(a1, &bytes[..n]).map(|_| n);
+                reply(fd, &req, r, 0);
+            }
+            OP_FSYNC => {
+                let r = with_core(d.bus, d.dev, d.func, || unsafe {
+                    virtio_core::blk_dev::virtio_blk_flush_inst(d.inst)
+                });
+                reply(fd, &req, if r < 0 { Err(ERR_EIO) } else { Ok(0) }, 0);
+            }
+            OP_FCNTL => reply(fd, &req, Ok(0), 0),
+            OP_FEVENT => reply(fd, &req, Ok(0), 0),
+            OP_FTRUNCATE => reply(fd, &req, Ok(0), 0),
+            OP_FUTIMENS => reply(fd, &req, Ok(0), 0),
+            OP_DUP => reply(fd, &req, Err(ERR_EINVAL), 0),
+            OP_CANCEL => {}
+            _ => reply(fd, &req, Err(ERR_ENOSYS), 0),
+        }
+    }
+}
+
+/* ---- virtio-net scheme ---- */
+
+struct NetDev {
+    bus: u8,
+    dev: u8,
+    func: u8,
+    inst: i32,
+    mac: [u8; 6],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NetHandle {
+    Data,
+    Mac,
+    List,
+}
+
+fn net_tx(d: &NetDev, ptr: u64, len: usize) -> Result<usize, i32> {
+    if ptr == 0 || len < 14 || len > 1514 {
+        return Err(ERR_EINVAL);
+    }
+    let rc = with_core(d.bus, d.dev, d.func, || unsafe {
+        virtio_core::net_dev::virtio_net_tx_inst(d.inst, ptr as *const u8, len)
+    });
+    if rc < 0 {
+        Err(ERR_EIO)
+    } else {
+        Ok(len)
+    }
+}
+
+fn net_poll_rx(d: &NetDev) -> Option<Vec<u8>> {
+    let mut buf = [0u8; 2048];
+    let rc = with_core(d.bus, d.dev, d.func, || unsafe {
+        virtio_core::net_dev::virtio_net_rx_inst(d.inst, buf.as_mut_ptr(), buf.len())
+    });
+    if rc > 0 {
+        Some(buf[..rc as usize].to_vec())
+    } else {
+        None
+    }
+}
+
+fn serve_net(fd: i32, d: NetDev) {
+    let mac_data = d.mac;
+    let mut handles: std::collections::BTreeMap<usize, NetHandle> = std::collections::BTreeMap::new();
+    let mut next_id: usize = 1;
+    let mut frames: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut pending: Vec<Sqe> = Vec::new();
+    let list_data: &[u8] = b"mac\n";
+    let event_tag = 1u32; // EVENT_READ
+
+    let flush_events = |handles: &std::collections::BTreeMap<usize, NetHandle>| {
+        for (id, kind) in handles.iter() {
+            if *kind == NetHandle::Data {
+                let cqe = Cqe {
+                    flags: 2, // CqeOpcode::SendFevent
+                    extra_raw: [0, 0, 0],
+                    tag: event_tag,
+                    result: *id as u64,
+                };
+                send_cqe(fd, &cqe);
+            }
+        }
+    };
+
+    loop {
+        // Drain receive queue before serving pending reads.
+        while let Some(frame) = net_poll_rx(&d) {
+            frames.push_back(frame);
+        }
+        if !frames.is_empty() && !pending.is_empty() {
+            let mut i = 0;
+            while i < pending.len() && !frames.is_empty() {
+                let req = pending[i];
+                if let Some(frame) = frames.front().cloned() {
+                    let dst = req.args[1];
+                    let len = req.args[2] as usize;
+                    let n = frame.len().min(len);
+                    let r = copy_to_user(dst, &frame[..n]).map(|_| n);
+                    frames.pop_front();
+                    reply(fd, &req, r, 0);
+                    pending.remove(i);
+                } else {
+                    break;
+                }
+            }
+        }
+        if !frames.is_empty() {
+            flush_events(&handles);
+        }
+
+        let mut req = Sqe::default();
+        if !read_sqe(fd, true, &mut req) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        let op = req.opcode;
+        let a0 = req.args[0] as usize;
+        let a1 = req.args[1];
+        let a2 = req.args[2] as usize;
+        let a3 = req.args[3];
+        let a4 = req.args[4] as u32;
+        match op {
+            OP_OPEN => {
+                let path = match sqe_path(&req) {
+                    Some(p) => p,
+                    None => {
+                        reply(fd, &req, Err(ERR_EINVAL), 0);
+                        continue;
+                    }
+                };
+                let p = path.trim_matches('/');
+                let is_dir = (a4 & FLAG_O_DIRECTORY) != 0 || (a4 & FLAG_O_STAT) != 0;
+                let (kind, extra) = if p.is_empty() && is_dir {
+                    (NetHandle::List, NEWFD_POSITIONED)
+                } else if p.is_empty() {
+                    (NetHandle::Data, 0)
+                } else if p == "mac" {
+                    (NetHandle::Mac, NEWFD_POSITIONED)
+                } else {
+                    reply(fd, &req, Err(ERR_ENOENT), 0);
+                    continue;
+                };
+                let id = next_id;
+                next_id += 1;
+                handles.insert(id, kind);
+                reply(fd, &req, Ok(id), extra);
+            }
+            OP_CLOSE => {
+                handles.remove(&a0);
+                pending.retain(|r| r.args[0] as usize != a0);
+                reply(fd, &req, Ok(0), 0);
+            }
+            OP_READ => {
+                let kind = match handles.get(&a0) {
+                    Some(k) => *k,
+                    None => {
+                        reply(fd, &req, Err(ERR_EBADF), 0);
+                        continue;
+                    }
+                };
+                match kind {
+                    NetHandle::List => {
+                        let off = a3 as usize;
+                        let src = list_data.get(off..).unwrap_or(&[]);
+                        let n = src.len().min(a2);
+                        let r = copy_to_user(a1, &src[..n]).map(|_| n);
+                        reply(fd, &req, r, 0);
+                    }
+                    NetHandle::Mac => {
+                        let off = a3 as usize;
+                        let src = mac_data.get(off..).unwrap_or(&[]);
+                        let n = src.len().min(a2);
+                        let r = copy_to_user(a1, &src[..n]).map(|_| n);
+                        reply(fd, &req, r, 0);
+                    }
+                    NetHandle::Data => {
+                        while let Some(frame) = net_poll_rx(&d) {
+                            frames.push_back(frame);
+                        }
+                        if let Some(frame) = frames.pop_front() {
+                            let n = frame.len().min(a2);
+                            let r = copy_to_user(a1, &frame[..n]).map(|_| n);
+                            reply(fd, &req, r, 0);
+                        } else if (a4 & FLAG_O_NONBLOCK) != 0 {
+                            reply(fd, &req, Err(ERR_EWOULDBLOCK), 0);
+                        } else {
+                            pending.push(req);
+                        }
+                    }
+                }
+            }
+            OP_WRITE => {
+                match handles.get(&a0) {
+                    Some(NetHandle::Data) => {
+                        let r = net_tx(&d, a1, a2);
+                        reply(fd, &req, r, 0);
+                    }
+                    Some(_) => reply(fd, &req, Err(ERR_EINVAL), 0),
+                    None => reply(fd, &req, Err(ERR_EBADF), 0),
+                }
+            }
+            OP_FSIZE => match handles.get(&a0) {
+                Some(NetHandle::List) => reply(fd, &req, Ok(list_data.len()), 0),
+                Some(NetHandle::Mac) => reply(fd, &req, Ok(mac_data.len()), 0),
+                Some(NetHandle::Data) => reply(fd, &req, Err(ERR_ESPIPE), 0),
+                None => reply(fd, &req, Err(ERR_EBADF), 0),
+            },
+            OP_FSTAT => match handles.get(&a0) {
+                Some(NetHandle::List) => {
+                    reply(fd, &req, fill_stat(a1, a2 as u64, MODE_DIR | 0o755, list_data.len() as u64, 0), 0)
+                }
+                Some(NetHandle::Mac) => {
+                    reply(fd, &req, fill_stat(a1, a2 as u64, MODE_FILE | 0o400, mac_data.len() as u64, 0), 0)
+                }
+                Some(NetHandle::Data) => {
+                    reply(fd, &req, fill_stat(a1, a2 as u64, MODE_FILE | 0o600, 0, 0), 0)
+                }
+                None => reply(fd, &req, Err(ERR_EBADF), 0),
+            },
+            OP_FPATH => {
+                let suffix = match handles.get(&a0) {
+                    Some(NetHandle::List) => "",
+                    Some(NetHandle::Mac) => "mac",
+                    Some(NetHandle::Data) => "",
+                    None => {
+                        reply(fd, &req, Err(ERR_EBADF), 0);
+                        continue;
+                    }
+                };
+                let full = format!("network.evnet:{}", suffix);
+                let bytes = full.as_bytes();
+                let n = bytes.len().min(a2);
+                let r = copy_to_user(a1, &bytes[..n]).map(|_| n);
+                reply(fd, &req, r, 0);
+            }
+            OP_FEVENT => reply(fd, &req, Ok(0), 0),
+            OP_FCNTL => reply(fd, &req, Ok(0), 0),
+            OP_FSYNC => reply(fd, &req, Ok(0), 0),
+            OP_FTRUNCATE => reply(fd, &req, Ok(0), 0),
+            OP_FUTIMENS => reply(fd, &req, Ok(0), 0),
+            OP_DUP => reply(fd, &req, Err(ERR_EINVAL), 0),
+            OP_CANCEL => {
+                let tag = a0 as u32;
+                pending.retain(|r| r.tag != tag);
+            }
+            _ => reply(fd, &req, Err(ERR_ENOSYS), 0),
+        }
+    }
+}
+
+struct BlkCfg {
+    dev: PciDev,
+    inst: i32,
+    cap: u64,
+}
+
+struct NetCfg {
+    dev: PciDev,
+    inst: i32,
+    mac: [u8; 6],
+}
+
+fn init_extra_devices(devs: &[PciDev], hal: &HalTable) -> (Option<BlkCfg>, Option<NetCfg>) {
+    let mut blk = None;
+    let mut net = None;
+    for dev in devs {
+        let typ = dev.device_id.wrapping_sub(0x1040) as u32;
+        if typ != 2 && typ != 1 {
+            continue; // only blk (2) / net (1); serial (3) already handled
+        }
+        let mut bars = BarMap::default();
+        if !map_bars(&HalCtx { bus: dev.bus, dev: dev.dev, func: dev.func }, dev, &mut bars) {
+            eprintln!("evcore-redox: BAR map failed for {:04x}", dev.device_id);
+            continue;
+        }
+        let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
+        unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
+        if typ == 2 && blk.is_none() {
+            let inst = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+                virtio_core::blk_dev::virtio_blk_alloc_inst()
+            });
+            if inst < 0 {
+                continue;
+            }
+            let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+                virtio_core::blk_dev::virtio_blk_init_pci_inst(inst, hal, &bars)
+            });
+            if rc != 0 {
+                with_core(dev.bus, dev.dev, dev.func, || unsafe {
+                    virtio_core::blk_dev::virtio_blk_free_inst(inst)
+                });
+                eprintln!("evcore-redox: virtio-blk init failed rc={}", rc);
+                continue;
+            }
+            let cap = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+                virtio_core::blk_dev::virtio_blk_capacity_inst(inst)
+            });
+            if cap == 0 {
+                with_core(dev.bus, dev.dev, dev.func, || unsafe {
+                    virtio_core::blk_dev::virtio_blk_shutdown_inst(inst)
+                });
+                continue;
+            }
+            blk = Some(BlkCfg { dev: dev.clone(), inst, cap });
+        } else if typ == 1 && net.is_none() {
+            let inst = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+                virtio_core::net_dev::virtio_net_alloc_inst()
+            });
+            if inst < 0 {
+                continue;
+            }
+            let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+                virtio_core::net_dev::virtio_net_init_pci_inst(inst, hal, &bars)
+            });
+            if rc != 0 {
+                with_core(dev.bus, dev.dev, dev.func, || unsafe {
+                    virtio_core::net_dev::virtio_net_free_inst(inst)
+                });
+                eprintln!("evcore-redox: virtio-net init failed rc={}", rc);
+                continue;
+            }
+            let mut mac = [0u8; 6];
+            let mrc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+                virtio_core::net_dev::virtio_net_mac_inst(inst, mac.as_mut_ptr())
+            });
+            if mrc != 0 || mac.iter().all(|&b| b == 0) {
+                mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x40];
+            }
+            net = Some(NetCfg { dev: dev.clone(), inst, mac });
+        }
+    }
+    (blk, net)
+}
+
+fn start_schemes(blk: Option<BlkCfg>, net: Option<NetCfg>) {
+    if let Some(b) = blk {
+        let fd = open_scheme("disk.evblk", false);
+        if fd >= 0 {
+            eprintln!("evcore-redox: registered /scheme/disk.evblk cap={}", b.cap);
+            std::thread::spawn(move || {
+                acquire_ioport_rights();
+                let d = BlkDev { bus: b.dev.bus, dev: b.dev.dev, func: b.dev.func, inst: b.inst, cap: b.cap };
+                serve_blk(fd, d);
+            });
+        } else {
+            eprintln!("evcore-redox: failed to register disk scheme (errno {})",
+                std::io::Error::last_os_error());
+        }
+    }
+    if let Some(n) = net {
+        let fd = open_scheme("network.evnet", true);
+        if fd >= 0 {
+            eprintln!("evcore-redox: registered /scheme/network.evnet mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                n.mac[0], n.mac[1], n.mac[2], n.mac[3], n.mac[4], n.mac[5]);
+            std::thread::spawn(move || {
+                acquire_ioport_rights();
+                let d = NetDev { bus: n.dev.bus, dev: n.dev.dev, func: n.dev.func, inst: n.inst, mac: n.mac };
+                serve_net(fd, d);
+            });
+        } else {
+            eprintln!("evcore-redox: failed to register network scheme (errno {})",
+                std::io::Error::last_os_error());
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let only = args.get(1).map(|s| s.as_str());
@@ -831,7 +1649,7 @@ fn main() {
         std::process::exit(if all_pass { 0 } else { 1 });
     }
     let devs = scan_pci();
-    let dev = match devs.into_iter().find(|d| d.device_id == 0x1043) {
+    let dev = match devs.iter().copied().find(|d| d.device_id == 0x1043) {
         Some(d) => d,
         None => { eprintln!("evcore-redox: no virtio-serial device"); std::process::exit(1); }
     };
@@ -871,10 +1689,16 @@ fn main() {
         serial_rpc::virtio_rpc_init(ops, b"redox\0".as_ptr(), b"fileos-redox-1\0".as_ptr());
     }
     eprintln!("evcore-redox: EVRP server running on port {}", port);
+    let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal);
+    start_schemes(blk_cfg, net_cfg);
     loop {
-        unsafe {
-            virtio_core::serial_dev::virtio_serial_poll();
-            let _ = serial_rpc::virtio_rpc_poll();
+        {
+            let _g = CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            CUR_PCI.with(|c| c.set(0));
+            unsafe {
+                virtio_core::serial_dev::virtio_serial_poll();
+                let _ = serial_rpc::virtio_rpc_poll();
+            }
         }
         if let Some(mode) = SHUTDOWN_MODE.lock().unwrap().take() {
             let target = match mode { 1 => "halt", 2 => "reboot", _ => "powerdown" };
