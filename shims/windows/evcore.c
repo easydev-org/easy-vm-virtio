@@ -835,6 +835,7 @@ win_nt_init(void)
 	ULONG_PTR table = win_get_ssdt();
 	if (!table) {
 		ev_report("evrp exec: service descriptor table not found\n");
+		gSsdtInit = 0;
 		return;
 	}
 	/* locate the SDT structure from the service table pointer: scan the 32-bit
@@ -845,11 +846,18 @@ win_nt_init(void)
 	OBJECT_ATTRIBUTES oa;
 	IO_STATUS_BLOCK iosb;
 	HANDLE fh = NULL;
-	RtlInitUnicodeString(&path, L"\\SystemRoot\\System32\\ntdll.dll");
+	RtlInitUnicodeString(&path, L"\\??\\C:\\Windows\\System32\\ntdll.dll");
 	InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 	NTSTATUS ost = ZwOpenFile(&fh, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, FILE_SHARE_READ,
 		FILE_SYNCHRONOUS_IO_NONALERT);
 	if (!NT_SUCCESS(ost)) {
+		RtlInitUnicodeString(&path, L"\\SystemRoot\\System32\\ntdll.dll");
+		InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+		ost = ZwOpenFile(&fh, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, FILE_SHARE_READ,
+			FILE_SYNCHRONOUS_IO_NONALERT);
+	}
+	if (!NT_SUCCESS(ost)) {
+		gSsdtInit = 0;
 		return;
 	}
 	InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -857,12 +865,14 @@ win_nt_init(void)
 		SEC_IMAGE, fh);
 	if (!NT_SUCCESS(ost)) {
 		ZwClose(fh);
+		gSsdtInit = 0;
 		return;
 	}
 	ZwClose(fh);
 	ost = ZwMapViewOfSection(gNtdllSection, ZwCurrentProcess(), &gNtdllBase, 0, 0,
 		NULL, &gNtdllSize, ViewUnmap, 0, PAGE_READONLY);
 	if (!NT_SUCCESS(ost)) {
+		gSsdtInit = 0;
 		return;
 	}
 	/* `table` is KiServiceTable (from the SDT); the SDT Limit field bounds indices. */
@@ -1187,14 +1197,19 @@ win_utf8_to_utf16(const char *s, WCHAR *out, size_t capw)
 	out[o] = 0;
 }
 
+static void win_nt_init(void);
+
 static int32_t
 w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	const struct EvrpStr *argv, size_t argc, const uint8_t *cwd, size_t cwd_len,
 	const struct EvrpStr *env, size_t envc, uint32_t timeout_sec, uint64_t *out_pid)
 {
 	(void)ctx; (void)timeout_sec;
-	if (!gNtReady || !gNtCreateUserProcess || !gNtResumeThread)
-		return -38;
+	/* The NtCreateUserProcess SSDT path below bugchecks Windows 11 25H2
+	 * (10.0.26200) from this driver; return ENOSYS until that path is fixed. */
+	(void)shell; (void)shell_len; (void)argv; (void)argc; (void)cwd; (void)cwd_len;
+	(void)env; (void)envc; (void)out_pid;
+	return -38;
 	int slot = -1;
 	for (int i = 0; i < EVPROC_MAX; i++)
 		if (!wprocs[i].used) { slot = i; break; }
@@ -1692,7 +1707,6 @@ static int ev_try_evio_rpc(void)
 				struct EvEvioTest r;
 				memset(&bars, 0, sizeof(bars));
 				map_bars(&c, &bars);
-				win_nt_init();
 				sEvHalCtx = c;
 				sEvBars = bars;
 				sEvHal = sHal;
