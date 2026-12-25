@@ -45,7 +45,7 @@ if [ -n "$KERNEL" ] && [ -f "$KERNEL" ]; then
 else
 	echo "build.sh: no kernel binary found; using the fixed symbol list" >&2
 	printf '%s\n' area_for create_area delete_area dprintf get_memory_map get_module \
-		memcmp memcpy memmove memset put_module snooze strcmp strcpy strlen strncmp \
+		memcmp memcpy memmove memset put_module snooze strcmp strcpy strlen strncmp snprintf \
 		system_time vsnprintf map_physical_memory > kernel_syms.txt
 fi
 
