@@ -1824,6 +1824,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		dev_err(dip, CE_NOTE, t.ch_pass ? "EVIO_CHANNEL_TEST PASS" : "EVIO_CHANNEL_TEST FAIL");
 		ev_unmap_bars(st);
 		st->evio_mode = 1;
+		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
 	}
 	if (did == 0x1050) {
@@ -1879,6 +1880,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		dev_err(dip, CE_NOTE, t.shm_pass ? "EVIO_SHMEM_TEST PASS" : "EVIO_SHMEM_TEST FAIL");
 		ev_unmap_bars(st);
 		st->evio_mode = 1;
+		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
 	}
 
