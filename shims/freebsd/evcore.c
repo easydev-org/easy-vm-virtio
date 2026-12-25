@@ -1524,8 +1524,18 @@ evcore_attach(device_t dev)
 		return (0);
 	}
 	if (pci_get_device(dev) == 0x106b) {
+		const char *evs = kern_getenv("evcore_rpc_evio");
 		struct EvEvioTest t;
 
+		/*
+		 * In RPC-over-evio mode the evio-channel instance owns the shared dma_pool;
+		 * initialising evio-shmem here would re-key the pool's HAL and release the
+		 * channel's queues, so leave this device unbound.
+		 */
+		if (evs != NULL && evs[0] == '1') {
+			evcore_unmap_bars(sc);
+			return (ENXIO);
+		}
 		ev_evio_selftest(&sc->hal, &bars, &t);
 		if (t.shm_init_rc != 0) {
 			device_printf(dev, "evio_shmem_init_pci failed rc=%d\n", t.shm_init_rc);
