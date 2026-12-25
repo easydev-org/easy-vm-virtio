@@ -488,6 +488,13 @@ pub unsafe extern "C" fn virtio_gpu_framebuffer() -> *mut u8 {
         .unwrap_or(core::ptr::null_mut())
 }
 
+/// C ABI: bus/guest-physical address of the current framebuffer DMA allocation (0 when none).
+/// Windows' WDDM display-only miniport reports this as the scanout surface PhysicAddress.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_framebuffer_phys() -> u64 {
+    with_dev(|d| d.fb.map(|b| b.dma).unwrap_or(0)).unwrap_or(0)
+}
+
 /// C ABI: fill the whole framebuffer with one B8G8R8A8 colour (no host transfer).
 #[no_mangle]
 pub unsafe extern "C" fn virtio_gpu_clear(b: u8, g: u8, r: u8, a: u8) {

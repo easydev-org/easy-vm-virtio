@@ -1452,10 +1452,38 @@ w_proc_kill(void *ctx, uint64_t pid)
 	return 0;
 }
 
+static int sEvGpuReady = 0;
+
+/* EVRP SET_DISPLAY: the evcore self-test leaves the GPU shut down; the EvGpu WDDM display
+ * miniport (evgpu.sys) owns the scanout on real Windows.  For a guest where evcore itself is
+ * the only virtio-gpu user (no EvGpu 0x1050 driver bound), SET_DISPLAY re-inits the GPU, resizes
+ * the scanout and keeps it alive for the host to read. */
+static int32_t w_set_display(void *ctx, uint32_t width, uint32_t height)
+{
+	(void)ctx;
+	if (!sEvGpuReady) {
+		struct BarMap bars;
+		memset(&bars, 0, sizeof(bars));
+		map_bars(&sEvHalCtx, &bars);
+		if (virtio_gpu_init_pci(&sEvHal, &bars) != 0)
+			return -19;
+		if (virtio_gpu_framebuffer_init(width, height) != 0) {
+			virtio_gpu_shutdown();
+			return -19;
+		}
+		sEvGpuReady = 1;
+	}
+	int32_t rc = virtio_gpu_resize(width, height);
+	if (rc == 0)
+		ev_report("evgpu: external resize -> %ux%u\n",
+		    (unsigned)virtio_gpu_width(), (unsigned)virtio_gpu_height());
+	return rc;
+}
+
 static struct FileOpsTable sEvrpOps = {
 	NULL,
 	w_read_file, w_write_file, w_stat_file, w_list_dir, w_delete_file,
-	w_proc_spawn, w_proc_poll, w_proc_kill, w_shutdown, NULL,
+	w_proc_spawn, w_proc_poll, w_proc_kill, w_shutdown, w_set_display,
 };
 
 static int sEvrpStarted = 0;
