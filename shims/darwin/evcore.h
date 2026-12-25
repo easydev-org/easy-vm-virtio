@@ -99,6 +99,8 @@ private:
 	bool fEnabled;
 };
 
+struct EvGpuMode { uint16_t width, height; };
+
 /* virtio-gpu: 2D linear framebuffer bound to 1af4:1050. */
 class EvGpu : public IOFramebuffer {
 	OSDeclareDefaultStructors(EvGpu)
@@ -137,9 +139,16 @@ public:
 	virtual void getBoundingRect(IOGBounds **bounds) APPLE_KEXT_OVERRIDE;
 	void flushTick(void);
 	void vblTick(void);
+	/* Re-create the 2D resource at width x height and switch scanout 0 to it.
+	 * Called from setDisplayMode() and from the host-driven RPC SET_DISPLAY. */
+	int resizeDisplay(uint32_t width, uint32_t height);
+	void applyExternalResize(uint32_t width, uint32_t height);
+	static void publishModes(EvGpu *gpu);
 private:
 	EvHalCtx *fCtx;
 	uint32_t fWidth, fHeight, fStride;
+	EvGpuMode fModes[16];
+	uint32_t fModeCount, fModeID;
 	IOFBInterruptProc fVblProc;
 	OSObject *fVblTarget;
 	void *fVblRef;
@@ -147,6 +156,7 @@ private:
 	bool fRunning;
 	thread_t fFlushThread;
 	volatile bool fFlushStop;
+	volatile bool fModeChanging;
 	uint64_t *fBandHash;
 	uint8_t *fBandDirty;
 	uint32_t fBandCount;

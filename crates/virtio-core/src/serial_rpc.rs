@@ -83,6 +83,8 @@ pub struct FileOpsTable {
     pub proc_kill: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64) -> i32>,
     /// Power management (0 powerdown, 1 halt, 2 reboot).
     pub shutdown: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u8) -> i32>,
+    /// Change the guest display resolution (host-driven; used on macOS IOFramebuffer).
+    pub set_display: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32, u32) -> i32>,
 }
 
 struct TableOps(&'static FileOpsTable);
@@ -208,6 +210,12 @@ impl FileOps for TableOps {
     fn shutdown(&self, mode: u8) -> i32 {
         match self.0.shutdown {
             Some(f) => unsafe { f(self.0.ctx, mode) },
+            None => -38,
+        }
+    }
+    fn set_display(&self, width: u32, height: u32) -> i32 {
+        match self.0.set_display {
+            Some(f) => unsafe { f(self.0.ctx, width, height) },
             None => -38,
         }
     }

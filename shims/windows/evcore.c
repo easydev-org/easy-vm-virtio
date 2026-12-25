@@ -1455,18 +1455,25 @@ w_proc_kill(void *ctx, uint64_t pid)
 static struct FileOpsTable sEvrpOps = {
 	NULL,
 	w_read_file, w_write_file, w_stat_file, w_list_dir, w_delete_file,
-	w_proc_spawn, w_proc_poll, w_proc_kill, w_shutdown,
+	w_proc_spawn, w_proc_poll, w_proc_kill, w_shutdown, NULL,
 };
 
 static int sEvrpStarted = 0;
+
+static int sEvioRpc = 0;
 
 static VOID NTAPI
 ev_rpc_thread(PVOID ctx)
 {
 	(void)ctx;
 	for (;;) {
-		virtio_serial_poll();
-		virtio_rpc_poll();
+		if (sEvioRpc) {
+			evio_channel_poll();
+			virtio_rpc_poll_evio();
+		} else {
+			virtio_serial_poll();
+			virtio_rpc_poll();
+		}
 		{
 			LARGE_INTEGER due;
 			due.QuadPart = -20000LL; /* 2 ms */
@@ -1598,6 +1605,45 @@ static void run_device(struct HalCtx *c, u16 did)
 		ev_report("evio-channel id=%04x state=%d send=%d recv=%d data=%.32s -> EVIO_CHANNEL_TEST %s\n",
 			(unsigned)did, (int)r.state, (int)r.send_rc, (int)r.recv_rc, r.data,
 			r.ch_pass ? "PASS" : "FAIL");
+		/* EVRP over evio-channel: the private evio device replaces virtio-serial as the
+		 * primary host<->guest control channel. Keep the BAR mappings and one system
+		 * thread polling evio + feeding the shared RPC server. */
+		if (!sEvrpStarted) {
+			win_nt_init();
+			sEvHalCtx = *c;
+			sEvBars = bars;
+			sEvHal = sHal;
+			sEvHal.ctx = &sEvHalCtx;
+			ev_evio_selftest(&sEvHal, &sEvBars, &r);
+			/* ev_evio_selftest shuts the channel down; bring it back for the server. */
+			if (evio_channel_init_pci(&sEvHal, &sEvBars) == 0) {
+				evio_channel_connect(1);
+				for (int i = 0; i < 2000; i++) {
+					evio_channel_poll();
+					if (evio_channel_state() == 2)
+						break;
+					h_delay_us(c, 1000);
+				}
+			}
+			if (evio_channel_state() == 2 &&
+			    virtio_rpc_init(&sEvrpOps, (const uint8_t *)"windows",
+				(const uint8_t *)"fileos-windows-1") == 0) {
+				HANDLE th = NULL;
+				sEvioRpc = 1;
+				if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
+					NULL, NULL, ev_rpc_thread, NULL))) {
+					ZwClose(th);
+					sEvrpStarted = 1;
+					sEvKeepBars = 1;
+					ev_report("rpc server running on evio-channel\n");
+				} else {
+					sEvioRpc = 0;
+				}
+			}
+		}
+	} else if (type == 43) {
+		struct EvEvioTest r;
+		ev_evio_selftest(&sHal, &bars, &r);
 		ev_report("evio-shmem id=%04x base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
 			(unsigned)did, (unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
 			(int)r.shm_notify_rc, r.shm_pass ? "PASS" : "FAIL");

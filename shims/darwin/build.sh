@@ -39,7 +39,7 @@ CXXFLAGS=(-target x86_64-apple-darwin -mmacosx-version-min="$MIN" -fapple-kext
 	-D__exported= -D__exported_hidden= -D__kpi_deprecated\(x\)=
 	-include evcore_compat.h
 	-nostdinc++ -isysroot "$SDK" "${PD_INC[@]}" -I"$KINC" -I"$KINC/IOKit" -I"$KPRIV"
-	-O2 -DEVCORE_NO_RPC -w)
+	-O2 -w)
 
 # Build the Rust core (Mach-O staticlib) if it is not there yet.
 if [ ! -f "$CORE_LIB" ]; then

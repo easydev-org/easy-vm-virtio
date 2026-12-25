@@ -48,6 +48,7 @@ extern "C" {
 #include <string.h>
 
 #include "evcore.h"
+#include <IOKit/graphics/PDDisplayModes.h>
 
 extern "C" {
 #include "evcore_abi.h"
@@ -86,6 +87,8 @@ static void *sDummyCtx = (void *)0x45564331;
 #endif
 static bool sRpcActive;
 static IOPCIDevice *sSerialPci;
+static EvGpu *sGpu;
+static bool sEvioRpc;
 #ifndef EVCORE_NO_RPC
 extern struct FileOpsTable sRpcOps;
 static void evcore_rpc_thread(void *arg, wait_result_t);
@@ -861,10 +864,19 @@ static int32_t d_shutdown(void *c, uint8_t mode)
 	return 0;
 }
 
+static int32_t d_set_display(void *c, uint32_t width, uint32_t height)
+{
+	(void)c;
+	if (!sGpu)
+		return -19;
+	sGpu->applyExternalResize(width, height);
+	return 0;
+}
+
 struct FileOpsTable sRpcOps = {
 	nullptr,
 	d_read_file, d_write_file, d_stat_file, d_list_dir, d_delete_file,
-	d_proc_spawn, d_proc_poll, d_proc_kill, d_shutdown,
+	d_proc_spawn, d_proc_poll, d_proc_kill, d_shutdown, d_set_display,
 };
 
 static void evcore_rpc_thread(void *arg, wait_result_t)
@@ -873,8 +885,13 @@ static void evcore_rpc_thread(void *arg, wait_result_t)
 	for (;;) {
 		IORecursiveLockLock(sCoreLock);
 		sCurPci = sSerialPci;
-		virtio_serial_poll();
-		virtio_rpc_poll();
+		if (sEvioRpc) {
+			evio_channel_poll();
+			virtio_rpc_poll_evio();
+		} else {
+			virtio_serial_poll();
+			virtio_rpc_poll();
+		}
 		sCurPci = NULL;
 		IORecursiveLockUnlock(sCoreLock);
 		if (sShutdownMode >= 0) {
@@ -978,6 +995,33 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 		ev_evio_selftest(hal, &bars, &r);
 		ev_report("evio-channel id=%04x state=%d send=%d recv=%d data=%.32s -> EVIO_CHANNEL_TEST %s\n",
 			did, r.state, r.send_rc, r.recv_rc, r.data, r.ch_pass ? "PASS" : "FAIL");
+#ifndef EVCORE_NO_RPC
+		/* EVRP over evio-channel: the private evio device replaces virtio-serial as
+		 * the primary host<->guest control channel. Re-init after the selftest tore it
+		 * down (selftest calls evio_channel_shutdown), then serve EVRP on channel 1. */
+		if (!sRpcActive && !sEvioRpc) {
+			sSerialPci = c->pci;
+			int32_t irc = evio_channel_init_pci(hal, &bars);
+			if (irc == 0) {
+				evio_channel_connect(1);
+				for (int i = 0; i < 2000; i++) {
+					evio_channel_poll();
+					if (evio_channel_state() == 2)
+						break;
+					IODelay(1000);
+				}
+				if (evio_channel_state() == 2) {
+					int32_t rrc = virtio_rpc_init(&sRpcOps, (const uint8_t *)"darwin",
+					    (const uint8_t *)"fileos-darwin-1");
+					if (rrc == 0) {
+						sRpcActive = true;
+						sEvioRpc = true;
+						ev_report("evrp: evio-channel rpc_init=%d\n", (int)rrc);
+					}
+				}
+			}
+		}
+#endif
 	} else if (did == 0x106b) {
 		struct EvEvioTest r;
 		ev_evio_selftest(hal, &bars, &r);
@@ -1452,6 +1496,112 @@ IOOutputQueue *EvNetDriver::createOutputQueue() { return NULL; }
 #define super IOFramebuffer
 OSDefineMetaClassAndStructors(EvGpu, IOFramebuffer)
 
+/* The mode list is static and identical for every EvGpu instance; mode IDs are
+ * the 1-based index into this table. The host's current GET_DISPLAY_INFO size
+ * is added if it is not already in the standard list (handled in start()). */
+static const EvGpuMode sGpuModes[] = {
+	{ 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 },
+	{ 1280, 1024 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 }, { 1680, 1050 },
+	{ 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 3840, 2160 },
+};
+static const uint32_t sGpuModeCount = (uint32_t)(sizeof(sGpuModes) / sizeof(sGpuModes[0]));
+
+static bool evgpu_mode_size(const EvGpuMode *modes, uint32_t count, IODisplayModeID mode,
+    uint32_t *w, uint32_t *h)
+{
+	if (mode < 1 || mode > count)
+		return false;
+	if (w) *w = modes[mode - 1].width;
+	if (h) *h = modes[mode - 1].height;
+	return true;
+}
+
+/* Build fModes[] from the standard list plus the current fWidth/fHeight if the
+ * host selected a size that is not in it. Keeps ordering by pixel count. */
+static uint32_t evgpu_build_modes(EvGpuMode *out, uint32_t cap, uint32_t hostW, uint32_t hostH)
+{
+	uint32_t n = 0;
+	bool have = false;
+	for (uint32_t i = 0; i < sGpuModeCount && n < cap; i++) {
+		out[n++] = sGpuModes[i];
+		if (sGpuModes[i].width == hostW && sGpuModes[i].height == hostH)
+			have = true;
+	}
+	if (!have && hostW && hostH && n < cap) {
+		uint32_t at = n;
+		while (at > 0 &&
+		    (uint64_t)out[at - 1].width * out[at - 1].height > (uint64_t)hostW * hostH) {
+			out[at] = out[at - 1];
+			at--;
+		}
+		out[at].width = (uint16_t)hostW;
+		out[at].height = (uint16_t)hostH;
+		n++;
+	}
+	return n;
+}
+
+static IODisplayModeID evgpu_find_mode(const EvGpuMode *modes, uint32_t count,
+    uint32_t w, uint32_t h)
+{
+	for (uint32_t i = 0; i < count; i++)
+		if (modes[i].width == w && modes[i].height == h)
+			return (IODisplayModeID)(i + 1);
+	return 1;
+}
+
+void EvGpu::publishModes(EvGpu *gpu)
+{
+	if (gpu)
+		PDDisplayModesPublish(gpu);
+}
+
+/* Re-create the 2D resource at width x height and bind scanout 0 to it. */
+int EvGpu::resizeDisplay(uint32_t width, uint32_t height)
+{
+	if (!fRunning || !fCtx || !fCtx->pci)
+		return -19;
+	if (width == 0 || height == 0 || width > 4096 || height > 4096)
+		return -22;
+	if (width == fWidth && height == fHeight)
+		return 0;
+	fModeChanging = true;
+	IORecursiveLockLock(sCoreLock);
+	sCurPci = fCtx->pci;
+	int32_t rc = virtio_gpu_resize(width, height);
+	if (rc == 0) {
+		fWidth = virtio_gpu_width();
+		fHeight = virtio_gpu_height();
+		fStride = virtio_gpu_stride();
+		fPhys = 0;
+		if (fBandHash)
+			IOFree(fBandHash, fBandCount * sizeof(uint64_t));
+		if (fBandDirty)
+			IOFree(fBandDirty, fBandCount);
+		fBandCount = (fHeight + 15) / 16;
+		fBandHash = (uint64_t *)IOMalloc(fBandCount * sizeof(uint64_t));
+		fBandDirty = (uint8_t *)IOMalloc(fBandCount);
+		if (fBandHash)
+			memset(fBandHash, 0, fBandCount * sizeof(uint64_t));
+		if (fBandDirty)
+			memset(fBandDirty, 0, fBandCount);
+		fModeID = evgpu_find_mode(fModes, fModeCount, fWidth, fHeight);
+	}
+	sCurPci = NULL;
+	IORecursiveLockUnlock(sCoreLock);
+	fModeChanging = false;
+	return rc;
+}
+
+void EvGpu::applyExternalResize(uint32_t width, uint32_t height)
+{
+	if (resizeDisplay(width, height) == 0) {
+		ev_report("evgpu: external resize -> %ux%u mode=%u\n",
+		    fWidth, fHeight, (unsigned)fModeID);
+		deliverFramebufferNotification(kIOFBNotifyDisplayModeDidChange);
+	}
+}
+
 IOService *EvGpu::probe(IOService *provider, SInt32 *score)
 {
 	if (provider && !provider->getProperty("AAPL,iokit-ignore-ndrv"))
@@ -1537,6 +1687,10 @@ bool EvGpu::start(IOService *provider)
 		memset(fBandHash, 0, fBandCount * sizeof(uint64_t));
 	if (fBandDirty)
 		memset(fBandDirty, 0, fBandCount);
+	fModeCount = evgpu_build_modes(fModes, 16, fWidth, fHeight);
+	fModeID = evgpu_find_mode(fModes, fModeCount, fWidth, fHeight);
+	fModeChanging = false;
+	sGpu = this;
 	fFlushStop = false;
 	fFlushThread = NULL;
 	thread_t th = NULL;
@@ -1546,12 +1700,15 @@ bool EvGpu::start(IOService *provider)
 	}
 	ev_report("gpu id=1050 init=0 mode=%ux%u stride=%u phys=%llx -> EvGpu registered\n",
 	    fWidth, fHeight, fStride, (unsigned long long)fPhys);
+	publishModes(this);
 	return true;
 }
 
 void EvGpu::stop(IOService *provider)
 {
 	fFlushStop = true;
+	if (sGpu == this)
+		sGpu = NULL;
 	if (fBandHash) {
 		IOFree(fBandHash, fBandCount * sizeof(uint64_t));
 		fBandHash = NULL;
@@ -1580,15 +1737,21 @@ void EvGpu::stop(IOService *provider)
 
 IOReturn EvGpu::enableController(void) { return kIOReturnSuccess; }
 const char *EvGpu::getPixelFormats(void) { return IO32BitDirectPixels; }
-IOItemCount EvGpu::getDisplayModeCount(void) { return 1; }
-IOReturn EvGpu::getDisplayModes(IODisplayModeID *allDisplayModes) { allDisplayModes[0] = 1; return kIOReturnSuccess; }
+IOItemCount EvGpu::getDisplayModeCount(void) { return fModeCount; }
+IOReturn EvGpu::getDisplayModes(IODisplayModeID *allDisplayModes)
+{
+	for (uint32_t i = 0; i < fModeCount; i++)
+		allDisplayModes[i] = (IODisplayModeID)(i + 1);
+	return kIOReturnSuccess;
+}
 IOReturn EvGpu::getInformationForDisplayMode(IODisplayModeID displayMode, IODisplayModeInformation *info)
 {
-	if (displayMode != 1 || !info)
+	uint32_t w = 0, h = 0;
+	if (!info || !evgpu_mode_size(fModes, fModeCount, displayMode, &w, &h))
 		return kIOReturnUnsupportedMode;
 	bzero(info, sizeof(*info));
-	info->nominalWidth = fWidth;
-	info->nominalHeight = fHeight;
+	info->nominalWidth = w;
+	info->nominalHeight = h;
 	info->refreshRate = 60 << 16;
 	info->maxDepthIndex = 0;
 	return kIOReturnSuccess;
@@ -1596,12 +1759,14 @@ IOReturn EvGpu::getInformationForDisplayMode(IODisplayModeID displayMode, IODisp
 UInt64 EvGpu::getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) { return 0; }
 IOReturn EvGpu::getPixelInformation(IODisplayModeID displayMode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *info)
 {
-	if (displayMode != 1 || depth != 0 || aperture != kIOFBSystemAperture || !info)
+	uint32_t w = 0, h = 0;
+	if (depth != 0 || aperture != kIOFBSystemAperture || !info ||
+	    !evgpu_mode_size(fModes, fModeCount, displayMode, &w, &h))
 		return kIOReturnUnsupportedMode;
 	bzero(info, sizeof(*info));
-	info->activeWidth = fWidth;
-	info->activeHeight = fHeight;
-	info->bytesPerRow = fStride;
+	info->activeWidth = w;
+	info->activeHeight = h;
+	info->bytesPerRow = w * 4;
 	info->bytesPerPlane = 0;
 	strlcpy(info->pixelFormat, IO32BitDirectPixels, sizeof(info->pixelFormat));
 	info->pixelType = kIORGBDirectPixels;
@@ -1615,13 +1780,27 @@ IOReturn EvGpu::getPixelInformation(IODisplayModeID displayMode, IOIndex depth, 
 }
 IOReturn EvGpu::getCurrentDisplayMode(IODisplayModeID *displayMode, IOIndex *depth)
 {
-	if (displayMode) *displayMode = 1;
+	if (displayMode) *displayMode = fModeID ? fModeID : 1;
 	if (depth) *depth = 0;
 	return kIOReturnSuccess;
 }
 IOReturn EvGpu::setDisplayMode(IODisplayModeID displayMode, IOIndex depth)
 {
-	return (displayMode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+	uint32_t w = 0, h = 0;
+	if (depth != 0 || !evgpu_mode_size(fModes, fModeCount, displayMode, &w, &h))
+		return kIOReturnUnsupportedMode;
+	if (w == fWidth && h == fHeight) {
+		fModeID = displayMode;
+		return kIOReturnSuccess;
+	}
+	if (resizeDisplay(w, h) != 0) {
+		ev_report("evgpu: setDisplayMode %ux%u failed\n", w, h);
+		return kIOReturnIOError;
+	}
+	fModeID = displayMode;
+	ev_report("evgpu: setDisplayMode mode=%u %ux%u stride=%u\n",
+	    (unsigned)displayMode, fWidth, fHeight, fStride);
+	return kIOReturnSuccess;
 }
 IOReturn EvGpu::getStartupDisplayMode(IODisplayModeID *displayMode, IOIndex *depth)
 {
@@ -1658,7 +1837,7 @@ void EvGpu::moveCursor(IOGPoint *, int) {}
 void EvGpu::flushTick(void)
 {
 	static uint32_t changes;
-	if (!fRunning || fFlushStop || !fCtx || !fCtx->pci)
+	if (!fRunning || fFlushStop || fModeChanging || !fCtx || !fCtx->pci)
 		return;
 	uint8_t *fb = virtio_gpu_framebuffer();
 	if (!fb || !fBandHash || !fBandDirty)
