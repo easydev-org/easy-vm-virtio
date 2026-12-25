@@ -81,10 +81,15 @@ static EvDmaAlloc sGdma[512];
 static int sGndma;
 static void *sDummyCtx = (void *)0x45564331;
 
+#ifdef EVCORE_NO_RPC
+#define sRpcActive sRpcActiveDisabled
+#endif
 static bool sRpcActive;
 static IOPCIDevice *sSerialPci;
+#ifndef EVCORE_NO_RPC
 extern struct FileOpsTable sRpcOps;
 static void evcore_rpc_thread(void *arg, wait_result_t);
+#endif
 static void ev_hal_init(void);
 
 /* Allocate the report lock before any Evcore instance can start. */
@@ -357,6 +362,7 @@ static int ev_map_bars(EvHalCtx *c, struct BarMap *bars)
 	return 0;
 }
 
+#ifndef EVCORE_NO_RPC
 /* ---- EVRP server over virtio-serial ---- */
 
 extern "C" {
@@ -888,6 +894,7 @@ static void evcore_rpc_thread(void *arg, wait_result_t)
 	}
 }
 
+#endif
 static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 {
 	struct BarMap bars;
@@ -915,6 +922,7 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 					break;
 				IODelay(1000);
 			}
+#ifndef EVCORE_NO_RPC
 			if (port > 0 && !sRpcActive) {
 				int32_t rrc = virtio_rpc_init(&sRpcOps, (const uint8_t *)"darwin",
 				    (const uint8_t *)"fileos-darwin-1");
@@ -927,6 +935,10 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 			} else {
 				virtio_serial_shutdown();
 			}
+#else
+			if (port > 0)
+				virtio_serial_shutdown();
+#endif
 		}
 		ev_report("serial id=%04x init=%d port=%d -> SERIAL_TEST %s\n", did,
 			(int)rc, (int)port, (rc == 0 && port > 0) ? "PASS" : "FAIL");
@@ -1444,6 +1456,333 @@ const OSString *EvNetDriver::newModelString() const { return OSString::withCStri
 IOOutputQueue *EvNetDriver::createOutputQueue() { return NULL; }
 
 #undef super
+#define super IOFramebuffer
+OSDefineMetaClassAndStructors(EvGpu, IOFramebuffer)
+
+IOService *EvGpu::probe(IOService *provider, SInt32 *score)
+{
+	if (provider && !provider->getProperty("AAPL,iokit-ignore-ndrv"))
+		provider->setProperty("AAPL,iokit-ignore-ndrv", kOSBooleanTrue);
+	if (score)
+		*score = 100000;
+	return this;
+}
+
+static void evgpu_flush_thread(void *arg, wait_result_t)
+{
+	EvGpu *gpu = (EvGpu *)arg;
+	IOSleep(3000);
+	for (;;) {
+		gpu->vblTick();
+		IOSleep(16);
+	}
+}
+
+bool EvGpu::start(IOService *provider)
+{
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+	if (!pci)
+		return false;
+	/* probe() already sets AAPL,iokit-ignore-ndrv so IONDRVFramebuffer
+	 * stays away from this PCI function; keep it as a safety net. */
+	if (!provider->getProperty("AAPL,iokit-ignore-ndrv"))
+		provider->setProperty("AAPL,iokit-ignore-ndrv", kOSBooleanTrue);
+	if (!getProperty(kIOFBDependentIDKey)) {
+		uint64_t dependentID = provider->getRegistryEntryID();
+		OSNumber *number = OSNumber::withNumber(dependentID, 64);
+		if (number) {
+			setProperty(kIOFBDependentIDKey, number);
+			number->release();
+		}
+	}
+	if (!super::start(provider))
+		return false;
+	fRunning = false;
+	fCtx = (EvHalCtx *)IOMalloc(sizeof(EvHalCtx));
+	if (!fCtx)
+		return false;
+	memset(fCtx, 0, sizeof(*fCtx));
+	fCtx->pci = pci;
+	pci->retain();
+	if (!pci->open(this)) {
+		pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
+		fCtx = NULL;
+		return false;
+	}
+	struct BarMap bars;
+	memset(&bars, 0, sizeof(bars));
+	if (ev_dev_on(fCtx, &bars, 0x1050) != 0)
+		return false;
+	IORecursiveLockLock(sCoreLock);
+	sCurPci = pci;
+	int32_t rc = virtio_gpu_init_pci(&sEvHal, &bars);
+	if (rc == 0) {
+		uint32_t x = 0, y = 0;
+		virtio_gpu_display_info(&x, &y, &fWidth, &fHeight);
+		if (fWidth == 0 || fHeight == 0) { fWidth = 1024; fHeight = 768; }
+		if (virtio_gpu_framebuffer_init(fWidth, fHeight) != 0) {
+			virtio_gpu_shutdown();
+			rc = -1;
+		} else {
+			fWidth = virtio_gpu_width();
+			fHeight = virtio_gpu_height();
+			fStride = virtio_gpu_stride();
+			fRunning = true;
+		}
+	}
+	sCurPci = NULL;
+	IORecursiveLockUnlock(sCoreLock);
+	if (!fRunning) {
+		ev_report("gpu id=1050 init=%d -> EvGpu FAIL\n", (int)rc);
+		return false;
+	}
+	fBandCount = (fHeight + 15) / 16;
+	fBandHash = (uint64_t *)IOMalloc(fBandCount * sizeof(uint64_t));
+	fBandDirty = (uint8_t *)IOMalloc(fBandCount);
+	if (fBandHash)
+		memset(fBandHash, 0, fBandCount * sizeof(uint64_t));
+	if (fBandDirty)
+		memset(fBandDirty, 0, fBandCount);
+	fFlushStop = false;
+	fFlushThread = NULL;
+	thread_t th = NULL;
+	if (kernel_thread_start(evgpu_flush_thread, this, &th) == KERN_SUCCESS) {
+		fFlushThread = th;
+		thread_deallocate(th);
+	}
+	ev_report("gpu id=1050 init=0 mode=%ux%u stride=%u phys=%llx -> EvGpu registered\n",
+	    fWidth, fHeight, fStride, (unsigned long long)fPhys);
+	return true;
+}
+
+void EvGpu::stop(IOService *provider)
+{
+	fFlushStop = true;
+	if (fBandHash) {
+		IOFree(fBandHash, fBandCount * sizeof(uint64_t));
+		fBandHash = NULL;
+	}
+	if (fBandDirty) {
+		IOFree(fBandDirty, fBandCount);
+		fBandDirty = NULL;
+	}
+	if (fRunning) {
+		IORecursiveLockLock(sCoreLock);
+		sCurPci = fCtx ? fCtx->pci : NULL;
+		virtio_gpu_shutdown();
+		sCurPci = NULL;
+		IORecursiveLockUnlock(sCoreLock);
+		fRunning = false;
+	}
+	if (fCtx) {
+		if (fCtx->pci) fCtx->pci->release();
+		for (int i = 0; i < 6; i++)
+			if (fCtx->maps[i]) fCtx->maps[i]->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
+		fCtx = NULL;
+	}
+	super::stop(provider);
+}
+
+IOReturn EvGpu::enableController(void) { return kIOReturnSuccess; }
+const char *EvGpu::getPixelFormats(void) { return IO32BitDirectPixels; }
+IOItemCount EvGpu::getDisplayModeCount(void) { return 1; }
+IOReturn EvGpu::getDisplayModes(IODisplayModeID *allDisplayModes) { allDisplayModes[0] = 1; return kIOReturnSuccess; }
+IOReturn EvGpu::getInformationForDisplayMode(IODisplayModeID displayMode, IODisplayModeInformation *info)
+{
+	if (displayMode != 1 || !info)
+		return kIOReturnUnsupportedMode;
+	bzero(info, sizeof(*info));
+	info->nominalWidth = fWidth;
+	info->nominalHeight = fHeight;
+	info->refreshRate = 60 << 16;
+	info->maxDepthIndex = 0;
+	return kIOReturnSuccess;
+}
+UInt64 EvGpu::getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) { return 0; }
+IOReturn EvGpu::getPixelInformation(IODisplayModeID displayMode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *info)
+{
+	if (displayMode != 1 || depth != 0 || aperture != kIOFBSystemAperture || !info)
+		return kIOReturnUnsupportedMode;
+	bzero(info, sizeof(*info));
+	info->activeWidth = fWidth;
+	info->activeHeight = fHeight;
+	info->bytesPerRow = fStride;
+	info->bytesPerPlane = 0;
+	strlcpy(info->pixelFormat, IO32BitDirectPixels, sizeof(info->pixelFormat));
+	info->pixelType = kIORGBDirectPixels;
+	info->componentMasks[0] = 0x00ff0000;
+	info->componentMasks[1] = 0x0000ff00;
+	info->componentMasks[2] = 0x000000ff;
+	info->bitsPerPixel = 32;
+	info->componentCount = 3;
+	info->bitsPerComponent = 8;
+	return kIOReturnSuccess;
+}
+IOReturn EvGpu::getCurrentDisplayMode(IODisplayModeID *displayMode, IOIndex *depth)
+{
+	if (displayMode) *displayMode = 1;
+	if (depth) *depth = 0;
+	return kIOReturnSuccess;
+}
+IOReturn EvGpu::setDisplayMode(IODisplayModeID displayMode, IOIndex depth)
+{
+	return (displayMode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+}
+IOReturn EvGpu::getStartupDisplayMode(IODisplayModeID *displayMode, IOIndex *depth)
+{
+	return getCurrentDisplayMode(displayMode, depth);
+}
+IOReturn EvGpu::setStartupDisplayMode(IODisplayModeID displayMode, IOIndex depth)
+{
+	return setDisplayMode(displayMode, depth);
+}
+IODeviceMemory *EvGpu::getApertureRange(IOPixelAperture aperture)
+{
+	if (aperture != kIOFBSystemAperture)
+		return NULL;
+	uint64_t phys = fPhys;
+	if (phys == 0) {
+		IORecursiveLockLock(sCoreLock);
+		uint8_t *fb = virtio_gpu_framebuffer();
+		if (fb) {
+			EvDmaAlloc *a = NULL;
+			for (int i = 0; i < sGndma; i++)
+				if (sGdma[i].virt == fb) { a = &sGdma[i]; break; }
+			if (a) { fPhys = (uint64_t)a->phys; phys = fPhys; }
+		}
+		IORecursiveLockUnlock(sCoreLock);
+	}
+	if (phys == 0)
+		return NULL;
+	return IODeviceMemory::withRange((IOPhysicalAddress)phys, (IOPhysicalLength)(fStride * fHeight));
+}
+IODeviceMemory *EvGpu::getVRAMRange(void) { return getApertureRange(kIOFBSystemAperture); }
+void EvGpu::hideCursor(void) {}
+void EvGpu::showCursor(IOGPoint *, int) {}
+void EvGpu::moveCursor(IOGPoint *, int) {}
+void EvGpu::flushTick(void)
+{
+	static uint32_t changes;
+	if (!fRunning || fFlushStop || !fCtx || !fCtx->pci)
+		return;
+	uint8_t *fb = virtio_gpu_framebuffer();
+	if (!fb || !fBandHash || !fBandDirty)
+		return;
+	const uint32_t band_h = 16;
+	const uint32_t stride = fStride;
+	uint32_t dirty_bands = 0;
+	for (uint32_t b = 0; b < fBandCount; b++) {
+		uint32_t y0 = b * band_h;
+		uint32_t y1 = y0 + band_h;
+		if (y1 > fHeight)
+			y1 = fHeight;
+		uint64_t h = 1469598103934665603ULL;
+		const uint8_t *p = fb + (size_t)y0 * stride;
+		size_t n = (size_t)(y1 - y0) * stride;
+		for (size_t i = 0; i < n; i += 8) {
+			uint64_t v;
+			memcpy(&v, p + i, 8);
+			h = (h ^ v) * 1099511628211ULL;
+		}
+		if (h != fBandHash[b]) {
+			fBandHash[b] = h;
+			fBandDirty[b] = 1;
+			dirty_bands++;
+		} else {
+			fBandDirty[b] = 0;
+		}
+	}
+	if (!dirty_bands)
+		return;
+	IORecursiveLockLock(sCoreLock);
+	sCurPci = fCtx->pci;
+	/* Coalesce adjacent dirty bands into row ranges: a small update
+	 * (cursor, clock, menu) sends a small rect instead of the full frame. */
+	for (uint32_t b = 0; b < fBandCount; ) {
+		if (!fBandDirty[b]) { b++; continue; }
+		uint32_t b0 = b;
+		while (b < fBandCount && fBandDirty[b]) b++;
+		uint32_t y0 = b0 * band_h;
+		uint32_t y1 = b * band_h;
+		if (y1 > fHeight) y1 = fHeight;
+		virtio_gpu_flush_rect(0, y0, fWidth, y1 - y0);
+	}
+	sCurPci = NULL;
+	IORecursiveLockUnlock(sCoreLock);
+	changes++;
+	if (changes == 1 || (changes % 300) == 0)
+		ev_report("evgpu: flush changes=%u bands=%u\n", changes, dirty_bands);
+}
+
+IOReturn EvGpu::setAttribute(IOSelect attribute, uintptr_t value)
+{
+	return super::setAttribute(attribute, value);
+}
+IOReturn EvGpu::getAttribute(IOSelect attribute, uintptr_t *value)
+{
+	return super::getAttribute(attribute, value);
+}
+IOReturn EvGpu::setAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t value)
+{
+	return super::setAttributeForConnection(connectIndex, attribute, value);
+}
+IOReturn EvGpu::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value)
+{
+	return super::getAttributeForConnection(connectIndex, attribute, value);
+}
+IOReturn EvGpu::registerForInterruptType(IOSelect interruptType, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef)
+{
+	if (interruptType != kIOFBVBLInterruptType || !interruptRef)
+		return kIOReturnUnsupported;
+	fVblProc = proc;
+	fVblTarget = target;
+	fVblRef = ref;
+	*interruptRef = (void *)&fVblProc;
+	ev_report("evgpu: VBL registered\n");
+	return kIOReturnSuccess;
+}
+
+IOReturn EvGpu::unregisterInterrupt(void *interruptRef)
+{
+	if (interruptRef != (void *)&fVblProc)
+		return kIOReturnBadArgument;
+	fVblProc = NULL;
+	fVblTarget = NULL;
+	fVblRef = NULL;
+	return kIOReturnSuccess;
+}
+
+IOReturn EvGpu::setInterruptState(void *interruptRef, UInt32 state)
+{
+	if (interruptRef != (void *)&fVblProc)
+		return kIOReturnBadArgument;
+	return kIOReturnSuccess;
+}
+
+void EvGpu::vblTick(void)
+{
+	if (!fVblProc)
+		return;
+	flushTick();
+	fVblProc(fVblTarget, fVblRef);
+}
+
+void EvGpu::flushCursor(void)
+{
+	super::flushCursor();
+}
+
+void EvGpu::getBoundingRect(IOGBounds **bounds)
+{
+	static IOGBounds b = { 0, 0, 0, 0 };
+	b.maxx = (SInt16)(fWidth ? fWidth - 1 : 0);
+	b.maxy = (SInt16)(fHeight ? fHeight - 1 : 0);
+	if (bounds) *bounds = &b;
+}
+
+#undef super
 #define super IOService
 
 bool Evcore::start(IOService *provider)
@@ -1481,6 +1820,7 @@ bool Evcore::start(IOService *provider)
 	ev_run_device(c, hal, (uint16_t)id);
 	sCurPci = NULL;
 	IORecursiveLockUnlock(sCoreLock);
+#ifndef EVCORE_NO_RPC
 	if (sRpcActive) {
 		thread_t th = nullptr;
 		kern_return_t krc = kernel_thread_start(evcore_rpc_thread, c, &th);
@@ -1492,6 +1832,7 @@ bool Evcore::start(IOService *provider)
 			sRpcActive = false;
 		}
 	}
+#endif
 	ev_com1_write("EVCORE_REPORT_END\r\n", 19);
 
 	if (!sRpcActive) {

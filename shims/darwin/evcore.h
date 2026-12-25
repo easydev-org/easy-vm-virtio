@@ -9,6 +9,7 @@
 #include <IOKit/storage/IOMedia.h>
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
+#include <IOKit/graphics/IOFramebuffer.h>
 
 struct EvHalCtx;
 struct HalTable;
@@ -96,6 +97,59 @@ private:
 	IOWorkLoop *fWorkLoop;
 	IOTimerEventSource *fTimer;
 	bool fEnabled;
+};
+
+/* virtio-gpu: 2D linear framebuffer bound to 1af4:1050. */
+class EvGpu : public IOFramebuffer {
+	OSDeclareDefaultStructors(EvGpu)
+public:
+	virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn enableController(void) APPLE_KEXT_OVERRIDE;
+	virtual const char *getPixelFormats(void) APPLE_KEXT_OVERRIDE;
+	virtual IOItemCount getDisplayModeCount(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn getDisplayModes(IODisplayModeID *allDisplayModes) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn getInformationForDisplayMode(IODisplayModeID displayMode,
+	    IODisplayModeInformation *info) APPLE_KEXT_OVERRIDE;
+	virtual UInt64 getPixelFormatsForDisplayMode(IODisplayModeID displayMode,
+	    IOIndex depth) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn getPixelInformation(IODisplayModeID displayMode, IOIndex depth,
+	    IOPixelAperture aperture, IOPixelInformation *info) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn getCurrentDisplayMode(IODisplayModeID *displayMode,
+	    IOIndex *depth) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setDisplayMode(IODisplayModeID displayMode, IOIndex depth) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn getStartupDisplayMode(IODisplayModeID *displayMode, IOIndex *depth) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setStartupDisplayMode(IODisplayModeID displayMode, IOIndex depth) APPLE_KEXT_OVERRIDE;
+	virtual IODeviceMemory *getApertureRange(IOPixelAperture aperture) APPLE_KEXT_OVERRIDE;
+	virtual IODeviceMemory *getVRAMRange(void) APPLE_KEXT_OVERRIDE;
+	virtual void hideCursor(void) APPLE_KEXT_OVERRIDE;
+	virtual void showCursor(IOGPoint *cursorLoc, int frame) APPLE_KEXT_OVERRIDE;
+	virtual void moveCursor(IOGPoint *cursorLoc, int frame) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setAttribute(IOSelect attribute, uintptr_t value) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn getAttribute(IOSelect attribute, uintptr_t *value) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t value) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value) APPLE_KEXT_OVERRIDE;
+	virtual void flushCursor(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn registerForInterruptType(IOSelect interruptType, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn unregisterInterrupt(void *interruptRef) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setInterruptState(void *interruptRef, UInt32 state) APPLE_KEXT_OVERRIDE;
+	virtual void getBoundingRect(IOGBounds **bounds) APPLE_KEXT_OVERRIDE;
+	void flushTick(void);
+	void vblTick(void);
+private:
+	EvHalCtx *fCtx;
+	uint32_t fWidth, fHeight, fStride;
+	IOFBInterruptProc fVblProc;
+	OSObject *fVblTarget;
+	void *fVblRef;
+	uint64_t fPhys;
+	bool fRunning;
+	thread_t fFlushThread;
+	volatile bool fFlushStop;
+	uint64_t *fBandHash;
+	uint8_t *fBandDirty;
+	uint32_t fBandCount;
 };
 
 #endif

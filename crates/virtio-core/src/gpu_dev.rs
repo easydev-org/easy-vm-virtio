@@ -227,15 +227,25 @@ impl GpuState {
     }
 
     fn flush(&mut self) -> i32 {
+        self.flush_rect(0, 0, self.width, self.height)
+    }
+
+    fn flush_rect(&mut self, x: u32, y: u32, w: u32, h: u32) -> i32 {
         if !self.ready {
             return -19;
         }
+        let (fw, fh) = (self.width, self.height);
+        if x >= fw || y >= fh || w == 0 || h == 0 {
+            return 0;
+        }
+        let w = w.min(fw - x);
+        let h = h.min(fh - y);
         let rid = self.resource_id;
-        let (w, h) = (self.width, self.height);
-        // TRANSFER_TO_HOST_2D
+        // TRANSFER_TO_HOST_2D: rect + offset + resource id + reserved.
+        // The host copies the rectangle from the backing at (y*stride + x*4).
         let mut c = CmdBuf::new(cmd::TRANSFER_TO_HOST_2D);
-        c.rect(0, 0, w, h);
-        c.u64(0);
+        c.rect(x, y, w, h);
+        c.u64((y as u64) * (self.stride as u64) + (x as u64) * 4);
         c.u32(rid);
         c.u32(0);
         if self.send_cmd(&c) < 0 {
@@ -243,7 +253,7 @@ impl GpuState {
         }
         // RESOURCE_FLUSH
         let mut c = CmdBuf::new(cmd::RESOURCE_FLUSH);
-        c.rect(0, 0, w, h);
+        c.rect(x, y, w, h);
         c.u32(rid);
         c.u32(0);
         if self.send_cmd(&c) < 0 {
@@ -427,6 +437,12 @@ pub unsafe extern "C" fn virtio_gpu_fill_rect(x: i32, y: i32, w: i32, h: i32, b:
 #[no_mangle]
 pub unsafe extern "C" fn virtio_gpu_flush() -> i32 {
     with_dev(|d| d.flush()).unwrap_or(-1)
+}
+
+/// C ABI: transfer and flush one rectangle (x, y, w, h) of the framebuffer.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_flush_rect(x: u32, y: u32, w: u32, h: u32) -> i32 {
+    with_dev(|d| d.flush_rect(x, y, w, h)).unwrap_or(-1)
 }
 
 /// C ABI: tear down the device.

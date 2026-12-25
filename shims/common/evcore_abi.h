@@ -191,6 +191,7 @@ extern uint8_t *virtio_gpu_framebuffer(void);
 extern void virtio_gpu_clear(uint8_t b, uint8_t g, uint8_t r, uint8_t a);
 extern void virtio_gpu_fill_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint8_t b, uint8_t g, uint8_t r, uint8_t a);
 extern int32_t virtio_gpu_flush(void);
+extern int32_t virtio_gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 extern void virtio_gpu_shutdown(void);
 
 extern int32_t virtio_snd_init_pci(const struct HalTable *hal, const struct BarMap *bars);

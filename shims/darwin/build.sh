@@ -39,7 +39,7 @@ CXXFLAGS=(-target x86_64-apple-darwin -mmacosx-version-min="$MIN" -fapple-kext
 	-D__exported= -D__exported_hidden= -D__kpi_deprecated\(x\)=
 	-include evcore_compat.h
 	-nostdinc++ -isysroot "$SDK" "${PD_INC[@]}" -I"$KINC" -I"$KINC/IOKit" -I"$KPRIV"
-	-O2 -w)
+	-O2 -DEVCORE_NO_RPC -w)
 
 # Build the Rust core (Mach-O staticlib) if it is not there yet.
 if [ ! -f "$CORE_LIB" ]; then
@@ -92,7 +92,7 @@ struct ev_kmod_info {
 	char name[64];
 	char version[64];
 };
-extern struct ev_kmod_info _kmod_info;
+extern struct ev_kmod_info kmod_info;
 extern kern_return_t (*_realmain)(void *ki, void *data);
 extern kern_return_t (*_antimain)(void *ki, void *data);
 
@@ -106,15 +106,15 @@ __attribute__((visibility("default"))) kern_return_t _stop(void *ki, void *data)
 }
 __attribute__((visibility("default"))) const char *OSKextGetCurrentIdentifier(void)
 {
-	return (const char *)&_kmod_info + 0x10;
+	return (const char *)&kmod_info + 0x10;
 }
 __attribute__((visibility("default"))) const char *OSKextGetCurrentVersionString(void)
 {
-	return (const char *)&_kmod_info + 0x50;
+	return (const char *)&kmod_info + 0x50;
 }
 __attribute__((visibility("default"))) int OSKextGetCurrentLoadTag(void)
 {
-	return *(const int *)((const char *)&_kmod_info + 0xc);
+	return *(const int *)((const char *)&kmod_info + 0xc);
 }
 EOF
 clang -target x86_64-apple-darwin -mmacosx-version-min="$MIN" -mno-red-zone \

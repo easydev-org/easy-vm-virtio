@@ -123,3 +123,48 @@ Two macOS-specific details discovered on the real system:
 - The kext's `IOKitPersonalities` entry needs an `IOMatchCategory` that differs
   from the default (`AppleVirtIO` registers without one and claims the same
   devices); without it the instances are probed but never started.
+
+## Darwin virtio-gpu (EvGpu) — booting macOS without VGA
+
+`EvGpu` is a second IOFramebuffer implementation in `evcore.kext` bound to
+virtio-gpu PCI `1af4:1050`. It exposes the driver-owned contiguous framebuffer
+DMA page as the IOFramebuffer aperture, so WindowServer/IOKit draw straight into
+the pages the virtio-gpu resource is backed by.
+
+Key pieces (verified on macOS 14.8.9, q35, `display.device = "virtio-gpu"`,
+no VGA device):
+
+- **Match against IONDRVFramebuffer**: `EvGpu::probe()` sets
+  `AAPL,iokit-ignore-ndrv` on the PCI provider before returning, which makes
+  `IONDRVFramebuffer::probe()` return NULL; no IONDRV instance is created and
+  there is no IOKit registry busy-timeout. `IOMatchCategory = EvGpu`.
+- **VBL protocol**: `registerForInterruptType(kIOFBVBLInterruptType, ...)`
+  stores the callback; a 16 ms kernel thread calls `vblTick()`, which flushes
+  changed rows and then invokes the VBL callback (`IOFramebuffer::handleVBL`).
+- **Dirty-band flush**: the framebuffer is hashed in 16-row bands; only bands
+  whose hash changed are flushed, coalesced into row ranges and sent with
+  `virtio_gpu_flush_rect()` (`TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` with the
+  matching rect/offset) instead of a full-frame transfer.
+- **Kept minimal during bring-up**: `Info.plist` currently exposes only the
+  `evgpu` personality (the `evcore`/`evblk`/`evnet` personalities caused
+  registry contention with EvGpu during early boot and are re-enabled
+  separately once the display path is stable).
+
+### Injecting into an existing macOS 14 disk (no OpenCore, no VGA)
+
+1. Copy the disk to a scratch raw file (never edit the published disk).
+2. Boot with `display.device = "virtio-gpu"` and the custom `xnu-loader`
+   (CSR active config `0x3E7`, see `easy-hypervisor` `loader/macos-xnu`).
+3. In the guest, install the kext under `/Library/Extensions/evcore.kext`
+   (root:wheel) and run:
+   `kmutil load -z --bundle-path /Library/Extensions/evcore.kext`
+   (it reports "requires a reboot"; `kernelmanagerd` rebuilds
+   `/Library/KernelCollections/AuxiliaryKernelExtensions.kc` to include
+   `org.easydev.driver.evcore`).
+4. Power off, boot the same disk again: the kernel loads the rebuilt AuxKC,
+   EvGpu binds `display@1`, registers `EvGpu/display0/AppleDisplay`, and the
+   desktop is rendered through virtio-gpu.
+
+Known follow-ups: host `virtio_gpu.rs` still copies the whole backing on
+TRANSFER/FLUSH (rect/offset not yet honored), and `evblk`/`evnet` are not yet
+re-enabled in `Info.plist`.

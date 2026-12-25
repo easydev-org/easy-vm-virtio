@@ -29,6 +29,7 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
   - `gpu.rs` / `gpu_dev.rs` — virtio-gpu 2D (pure software linear framebuffer, no 3D/virgl)
   - `snd.rs` / `snd_dev.rs` — virtio-snd protocol + driver (controlq PCM info/setup/start/stop, txq playback)
   - `rpc.rs` — private "extra" host↔guest frame protocol (EVRP, replaces the userspace agent)
+
 - `shims/linux/` — Linux loadable PCI driver `evcore.ko`: EVRP over virtio-serial, plus real
   `blk-mq` block devices (`/dev/evblkN`, 1af4:1042) and `net_device` NICs (`evnetN`, 1af4:1041)
   backed by the shared core
@@ -51,6 +52,84 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
   (`qemu_test.py` for the raw port, `rpc_test.py` for the private RPC protocol; `PCI=1` selects
   the virtio-pci modern transport on q35).
 - `docs/phase1.md` — Phase-1 scope, test instructions, bring-up notes.
+
+## EVRP implementation and device coverage
+
+EVRP is **our own application protocol** (`rpc.rs` / `rpc_server.rs`: `"EVRP"` header + kind/seq/len +
+payload). It is not part of the virtio specification and is independent of the hypervisor's cloud
+desktop protocol. The current transport is **EVRP over virtio-serial** (`serial_rpc.rs`): the
+standard virtio-serial device (1af4:1043, `virtserialport` named `fileos`) is only the byte-stream
+carrier; the RPC server is transport-neutral, so a faster or multiplexed transport can reuse the
+same protocol and server with a small adapter.
+
+Current EVRP operations are the control plane: `PING/INFO/AUTH`, `FS_READ/FS_WRITE/FS_STAT/FS_LIST/
+FS_DELETE`, `EXEC/JOB/EXEC_STATUS/KILL`, `SHUTDOWN`. Large file transfer uses `FS_READ`/`FS_WRITE`
+with offset and chunking (the host sends the path, no shared disk or host-side filesystem parser is
+needed). Throughput is bounded by the serial carrier (currently small buffers, single in-flight TX,
+and polling sleeps); see `docs/shims.md` for tuning notes.
+
+### Goal: an OS with all native virtio drivers removed stays fully interactive
+
+The target is that an OS with our `evcore` driver installed (and every native virtio driver
+removed) can still do **everything the VM needs**:
+
+- **Storage**: virtio-blk (root/data disks) — required on every OS.
+- **Network**: virtio-net (NIC) — required on every OS.
+- **EVRP**: virtio-serial port for file access, exec/job/kill, shutdown, and any control-plane
+  RPC — required on every OS.
+- **Input**: virtio-input keyboard/tablet/mouse registered into the OS input subsystem — required
+  for a usable desktop/console.
+- **Display**: virtio-gpu (2D framebuffer / mode set / scanout) registered into the OS display
+  stack — required for graphical output.
+- **Audio**: virtio-snd (PCM playback and, where available, capture) registered into the OS audio
+  stack — required for sound.
+- **Randomness**: virtio-rng registered as the OS entropy source — required when no other
+  hardware RNG is present.
+- **Memory balloon**: virtio-balloon managed by our driver (own physical pages + PFN inflate/
+  deflate + config polling) — required for host memory reclaim; no OS balloon framework needed.
+
+Not required for the "fully interactive without native virtio" goal:
+
+- **virtio-scsi**: disks already go through virtio-blk; CD-ROM/ISO and multi-LUN/passthrough are
+  not needed in the standard VM. Keep the core driver and self-test, skip OS registration.
+- **virtio-9p**: host file access is done through EVRP `FS_*`; no VFS 9p mount is needed. Keep
+  the core driver and self-test, skip OS registration.
+- **virtio-vsock**: not required for basic interaction; only useful as an optional alternative
+  EVRP/media transport or socket service. Keep core + self-test; OS registration optional.
+- **VGA/xHCI/PS2/IDE/SATA**: not virtio; the firmware/OS can use them for boot or fallback, but
+  they are not part of our virtio driver set.
+
+So of the 11 virtio device types, the **required per-OS set is 8**: blk, net, serial (EVRP),
+input, gpu, snd, rng, balloon. scsi, 9p and vsock can be left as core-only (self-test) for now.
+The current repo already has blk/net/serial registered on most OSes; input/gpu/snd/rng/balloon
+are the remaining per-OS work.
+
+### How to implement the remaining devices
+
+1. **Core side**: `virtio-core` already has PCI/MMIO drivers and C ABIs for all 11 devices,
+   including input (`virtio_input_*`), gpu (`virtio_gpu_*`), snd (`virtio_snd_*`), rng and
+   balloon. What is missing is mostly:
+   - multi-instance / stream-style APIs where the OS needs concurrent access (e.g. snd PCM
+     playback with periodic buffers, gpu dirty-rect/scanout, input event delivery);
+   - interrupt or event-driven wakeups (currently polling) for low latency and low idle CPU;
+   - per-device DMA buffers large enough for real workloads (gpu framebuffer, snd period buffers,
+     serial TX/RX, blk queues).
+2. **Per-OS shim**: register each device into the OS-native subsystem instead of only running
+   self-tests:
+   - input: Linux evdev/input_dev, BSD wscons/evdev, illumos VUID/kbtrans, Haiku input_server,
+     Darwin IOHID, Windows HID/kbdclass, Redox inputd;
+   - gpu: Linux DRM/KMS or fbdev, BSD wsdisplay/fb, illumos fb, Haiku accelerant/app_server,
+     Darwin IOFramebuffer, Windows display driver (hardest), Redox DRM;
+   - snd: Linux ALSA, BSD pcm/audio, illumos audio DDI, Haiku media kit, Darwin IOAudio/CoreAudio,
+     Windows PortCls/KS, Redox audiod;
+   - rng: OS random source or a char device;
+   - balloon: driver-owned physical pages + PFN inflate/deflate + a thread polling config
+     `num_pages`, deflating on shutdown/unload.
+3. **EVRP extension for input/display/audio**: if the host must inject input or receive video/
+   audio through EVRP rather than through the emulated devices, extend EVRP with media/input frame
+   kinds and a capability handshake. This is separate from the OS registration above and can reuse
+   the transport-neutral `RpcServer`. A faster carrier (vsock/net) is recommended for media
+   streams; serial remains the control/agent channel.
 
 ## Phase 1 result
 
