@@ -88,6 +88,21 @@
 #define EVCORE_BARS 6
 #define EVCORE_DMA_SIZE (4 * 1024 * 1024)
 
+static int evcore_no_serial;
+
+static uint32_t
+pci_cf8_read(int bus, int dslot, int func, int off)
+{
+	uint32_t addr = 0x80000000u | ((uint32_t)bus << 16) |
+	    ((uint32_t)dslot << 11) | ((uint32_t)func << 8) | ((uint32_t)off & 0xfc);
+	uint32_t v;
+
+	__asm__ __volatile__("outl %0, %%dx" : : "a"(addr), "d"((uint16_t)0xcf8));
+	__asm__ __volatile__("inl %%dx, %0" : "=a"(v) : "d"((uint16_t)0xcfc));
+	return (v);
+}
+
+
 struct evcore_softc {
 	device_t dev;
 	struct resource *bars[EVCORE_BARS];
@@ -111,6 +126,7 @@ struct evcore_softc {
 	int gpu_mode;
 	int snd_mode;
 	int evio_mode;
+	int rpc_evio;
 	int port;
 	thread_t td;
 	/* simple serialisation of the single poll thread vs detach */
@@ -1442,8 +1458,13 @@ evcore_poll_thread(void *arg)
 	struct evcore_softc *sc = arg;
 
 	while (!sc->stopped) {
-		virtio_serial_poll();
-		(void)virtio_rpc_poll();
+		if (sc->rpc_evio) {
+			(void)evio_channel_poll();
+			(void)virtio_rpc_poll_evio();
+		} else {
+			virtio_serial_poll();
+			(void)virtio_rpc_poll();
+		}
 		if (evcore_shutdown_mode >= 0) {
 			DELAY(200000);
 			if (evcore_shutdown_mode == 2)
@@ -1511,6 +1532,40 @@ evcore_probe(device_t dev)
 		return (ENXIO);
 	if (pci_get_device(dev) < 0x1040 || pci_get_device(dev) > 0x107f)
 		return (ENXIO);
+	/*
+	 * A virtio-serial function (0x1043) means the normal serial EVRP path; without one
+	 * the evio-channel carries EVRP.  The kernel boot environment variable
+	 * `evcore_rpc_evio=1` (set in loader.conf) forces the evio path.
+	 */
+	if (pci_get_device(dev) == 0x106a || pci_get_device(dev) == 0x106b) {
+		/*
+		 * A virtio-serial function (1af4:1043) means the normal serial EVRP path;
+		 * without one the evio-channel carries EVRP.  Scan PCI config space via
+		 * CF8/CFC so the answer does not depend on probe order or boot env.
+		 */
+		evcore_no_serial = 1;
+		for (int bus = 0; bus < 8 && evcore_no_serial; bus++) {
+			for (int dslot = 0; dslot < 32 && evcore_no_serial; dslot++) {
+				uint32_t id = pci_cf8_read(bus, dslot, 0, 0);
+				if ((id & 0xffff) == 0x1af4 &&
+				    ((id >> 16) & 0xffff) == 0x1043) {
+					evcore_no_serial = 0;
+					break;
+				}
+				uint32_t hdr = pci_cf8_read(bus, dslot, 0, 0x0c);
+				if ((hdr & 0x800000) != 0) {
+					for (int func = 1; func < 8; func++) {
+						id = pci_cf8_read(bus, dslot, func, 0);
+						if ((id & 0xffff) == 0x1af4 &&
+						    ((id >> 16) & 0xffff) == 0x1043) {
+							evcore_no_serial = 0;
+							break;
+						}
+					}
+				}
+			}
+		}
+	}
 	if (pci_get_device(dev) == 0x1042)
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-blk");
 	else if (pci_get_device(dev) == 0x1044)
@@ -1717,6 +1772,45 @@ evcore_attach(device_t dev)
 	if (pci_get_device(dev) == 0x106a) {
 		struct EvEvioTest t;
 
+		/*
+		 * EVRP over evio-channel: used when no virtio-serial (0x1043) function is
+		 * present (the probe falls through to 0x106a in that case).
+		 */
+		if (evcore_no_serial) {
+			rc = evio_channel_init_pci(&sc->hal, &bars);
+			if (rc != 0) {
+				device_printf(dev, "evio_channel_init_pci failed rc=%d\n", rc);
+				goto fail;
+			}
+			rc = evio_channel_connect(1);
+			for (i = 0; rc == 0 && i < 2000; i++) {
+				(void)evio_channel_poll();
+				if (evio_channel_state() == 2)
+					break;
+				DELAY(1000);
+			}
+			if (rc != 0 || evio_channel_state() != 2) {
+				device_printf(dev, "evio-channel connect failed rc=%d state=%d\n",
+				    rc, evio_channel_state());
+				goto fail;
+			}
+			rc = virtio_rpc_init(&evcore_ops, (const uint8_t *)"dragonfly",
+			    (const uint8_t *)"fileos-dragonfly-1");
+			if (rc != 0) {
+				device_printf(dev, "virtio_rpc_init failed rc=%d\n", rc);
+				goto fail;
+			}
+			sc->rpc_evio = 1;
+			sc->stopped = 0;
+			sc->attached = 1;
+			if (evcore_start_thread(sc) != 0) {
+				device_printf(dev, "evcore_start_thread failed\n");
+				sc->attached = 0;
+				goto fail;
+			}
+			device_printf(dev, "EVRP RPC server running on evio-channel\n");
+			return (0);
+		}
 		ev_evio_selftest(&sc->hal, &bars, &t);
 		if (t.ch_init_rc != 0) {
 			device_printf(dev, "evio_channel_init_pci failed rc=%d\n", t.ch_init_rc);
@@ -1762,6 +1856,12 @@ evcore_attach(device_t dev)
 	if (pci_get_device(dev) == 0x106b) {
 		struct EvEvioTest t;
 
+		if (evcore_no_serial) {
+			/* evio-channel owns the shared dma_pool in RPC mode */
+			sc->attached = 1;
+			sc->evio_mode = 1;
+			return (0);
+		}
 		ev_evio_selftest(&sc->hal, &bars, &t);
 		if (t.shm_init_rc != 0) {
 			device_printf(dev, "evio_shmem_init_pci failed rc=%d\n", t.shm_init_rc);
