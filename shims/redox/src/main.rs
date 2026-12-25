@@ -9,7 +9,7 @@
 //!   (and calls `register_scheme_to_ns`).
 //! * `EvScheme` implements `SchemeSync`, exposing:
 //!     - `/scheme/evcore/report`   - self-test report (runs the tests once)
-//!     - `/scheme/evcore/run`      - write a device name (blk/rng/.../vsock)
+//!     - `/scheme/evcore/run`      - write a device name (blk/rng/.../evio)
 //!                                   to run that self-test again
 //!     - `/scheme/evcore/status`   - one-line status
 //!     - `/scheme/evcore/evrp`     - write `start`/`stop` to attach/detach the
@@ -21,7 +21,7 @@
 //!     - I/O port access: `/scheme/thisproc/current/open_via_dup` + `Iopl` verb
 //!     - BAR MMIO: `/scheme/memory/physical@uc` (`mmap` offset = physical addr)
 //!     - DMA: `/scheme/memory/zeroed@wb?phys_contiguous` + `/scheme/memory/translation`
-//! * `evcore selftest [blk|rng|balloon|net|serial|input|p9|scsi|gpu|snd|vsock]` runs a self-test once
+//! * `evcore selftest [blk|rng|balloon|net|serial|input|gpu|snd|evio|evioshm]` runs a self-test once
 //!   from a shell and exits.
 
 use std::collections::VecDeque;
@@ -363,7 +363,7 @@ fn make_hal(ctx_ptr: *mut HalCtx) -> HalTable {
     }
 }
 
-const SELFTESTS: [&str; 11] = ["blk", "rng", "balloon", "net", "serial", "input", "p9", "scsi", "gpu", "snd", "vsock"];
+const SELFTESTS: [&str; 10] = ["blk", "rng", "balloon", "net", "serial", "input", "gpu", "snd", "evio", "evioshm"];
 
 /// Run the shared core self-tests for every present virtio device (or the
 /// selected device when `only` is set), appending results to `report`.
@@ -382,11 +382,10 @@ fn run_selftests(only: Option<&str>, report: &mut String) {
             virtio_core::device_id::RNG => "rng",
             virtio_core::device_id::BALLOON => "balloon",
             virtio_core::device_id::INPUT => "input",
-            virtio_core::device_id::P9 => "p9",
-            virtio_core::device_id::SCSI => "scsi",
             virtio_core::device_id::GPU => "gpu",
             virtio_core::device_id::SND => "snd",
-            virtio_core::device_id::SOCKET => "vsock",
+            virtio_core::device_id::EVIO_CHANNEL => "evio",
+            virtio_core::device_id::EVIO_SHMEM => "evioshm",
             _ => continue,
         };
         if let Some(o) = only {
@@ -564,78 +563,6 @@ fn run_one(dev: &PciDev, hal: &HalTable, bars: &BarMap, name: &str, report: &mut
             format!("input id={:04x} feats=0x{:x} name={:?} has_key={} -> INPUT_TEST {}\n",
                 dev.device_id, feats, nstr, has_key, if pass { "PASS" } else { "FAIL" })
         }
-        "p9" => {
-            let rc = unsafe { virtio_core::p9_dev::virtio_p9_init_pci(hal, bars) };
-            if rc != 0 {
-                return format!("p9 id={:04x} init={} -> P9_TEST FAIL\n", dev.device_id, rc);
-            }
-            let feats = unsafe { virtio_core::p9_dev::virtio_p9_features() };
-            let mut tag = [0u8; 64];
-            let tlen = unsafe { virtio_core::p9_dev::virtio_p9_tag(tag.as_mut_ptr(), tag.len()) };
-            let tstr = String::from_utf8_lossy(&tag[..tlen.max(0) as usize]).trim_end_matches('\0').to_string();
-            let ver = unsafe { virtio_core::p9_dev::virtio_p9_version(4096) };
-            let root_fid = unsafe { virtio_core::p9_dev::virtio_p9_fid() };
-            let attach = unsafe {
-                virtio_core::p9_dev::virtio_p9_attach(root_fid, 0xffff_ffff, b"".as_ptr(), 0, b"".as_ptr(), 0)
-            };
-            let mut read_rc = -1;
-            let mut data = [0u8; 32];
-            if attach == 0 {
-                let file_fid = unsafe { virtio_core::p9_dev::virtio_p9_fid() };
-                let name = b"hello.txt";
-                let names = [name.as_ptr()];
-                let lens = [name.len()];
-                let w = unsafe {
-                    virtio_core::p9_dev::virtio_p9_walk(root_fid, file_fid, names.as_ptr(), lens.as_ptr(), 1, core::ptr::null_mut(), 0)
-                };
-                if w == 1 {
-                    unsafe { virtio_core::p9_dev::virtio_p9_lopen(file_fid, 0) };
-                    read_rc = unsafe { virtio_core::p9_dev::virtio_p9_read(file_fid, 0, data.as_mut_ptr(), 32) };
-                    unsafe { virtio_core::p9_dev::virtio_p9_clunk(file_fid) };
-                }
-                let mut mode = 0u32;
-                let mut size = 0u64;
-                let mut mtime = 0u64;
-                unsafe { virtio_core::p9_dev::virtio_p9_getattr(root_fid, &mut mode, &mut size, &mut mtime) };
-                unsafe { virtio_core::p9_dev::virtio_p9_clunk(root_fid) };
-            }
-            let dstr = String::from_utf8_lossy(&data[..read_rc.max(0) as usize]).trim().to_string();
-            unsafe { virtio_core::p9_dev::virtio_p9_shutdown() };
-            let pass = ver == 0 && attach == 0 && !tstr.is_empty();
-            format!("p9 id={:04x} feats=0x{:x} tag={} ver={} attach={} read={} data={:?} -> P9_TEST {}\n",
-                dev.device_id, feats, tstr, ver, attach, read_rc, dstr, if pass { "PASS" } else { "FAIL" })
-        }
-        "scsi" => {
-            let rc = unsafe { virtio_core::scsi_dev::virtio_scsi_init_pci(hal, bars) };
-            if rc != 0 {
-                return format!("scsi id={:04x} init={} -> SCSI_TEST FAIL\n", dev.device_id, rc);
-            }
-            let feats = unsafe { virtio_core::scsi_dev::virtio_scsi_features() };
-            let tur = unsafe { virtio_core::scsi_dev::virtio_scsi_test_unit_ready() };
-            let mut inq = [0u8; 36];
-            let inq_rc = unsafe { virtio_core::scsi_dev::virtio_scsi_inquiry(inq.as_mut_ptr(), inq.len()) };
-            let mut lba = 0u32;
-            let mut bs = 0u32;
-            let cap = unsafe { virtio_core::scsi_dev::virtio_scsi_read_capacity(&mut lba, &mut bs) };
-            let mut wr = 0;
-            let mut rd = 0;
-            let mut sync = 0;
-            let mut data = [0u8; 512];
-            let mut match_ok = false;
-            if cap == 0 && bs == 512 && lba > 16 {
-                let msg = b"SCSI-WRITE-TEST-REDOX";
-                data[..msg.len()].copy_from_slice(msg);
-                wr = unsafe { virtio_core::scsi_dev::virtio_scsi_write10(8, 1, data.as_ptr(), 512) };
-                sync = unsafe { virtio_core::scsi_dev::virtio_scsi_sync_cache() };
-                let mut cmp = [0u8; 512];
-                rd = unsafe { virtio_core::scsi_dev::virtio_scsi_read10(8, 1, cmp.as_mut_ptr(), 512) };
-                match_ok = rd > 0 && cmp[..msg.len()] == *msg;
-            }
-            unsafe { virtio_core::scsi_dev::virtio_scsi_shutdown() };
-            let pass = tur == 0 && inq_rc >= 36 && cap == 0 && wr > 0 && sync == 0 && rd > 0 && match_ok;
-            format!("scsi id={:04x} feats=0x{:x} tur={} inq={} cap={} lba={} bs={} wr={} rd={} sync={} -> SCSI_TEST {}\n",
-                dev.device_id, feats, tur, inq_rc, cap, lba, bs, wr, rd, sync, if pass { "PASS" } else { "FAIL" })
-        }
         "gpu" => {
             eprintln!("evcore-redox: gpu init start");
             let rc = unsafe { virtio_core::gpu_dev::virtio_gpu_init_pci(hal, bars) };
@@ -709,46 +636,59 @@ fn run_one(dev: &PciDev, hal: &HalTable, bars: &BarMap, name: &str, report: &mut
             format!("snd id={:04x} feats=0x{:x} streams={} dir={} setup={} start={} play={} stop={} release={} -> SND_TEST {}\n",
                 dev.device_id, feats, streams, dir, setup, start, play, stop, release, if pass { "PASS" } else { "FAIL" })
         }
-        "vsock" => {
-            let rc = unsafe { virtio_core::vsock_dev::virtio_vsock_init_pci(hal, bars) };
+        "evio" => {
+            let rc = unsafe { virtio_core::evio_channel_dev::evio_channel_init_pci(hal, bars) };
             if rc != 0 {
-                return format!("vsock id={:04x} init={} -> VSOCK_TEST FAIL\n", dev.device_id, rc);
+                return format!("evio-channel id={:04x} init={} -> EVIO_CHANNEL_TEST FAIL\n", dev.device_id, rc);
             }
-            let feats = unsafe { virtio_core::vsock_dev::virtio_vsock_features() };
-            let cid = unsafe { virtio_core::vsock_dev::virtio_vsock_guest_cid() };
-            let connect = unsafe { virtio_core::vsock_dev::virtio_vsock_connect(1234, 0) };
+            let feats = unsafe { virtio_core::evio_channel_dev::evio_channel_features() };
+            let connect = unsafe { virtio_core::evio_channel_dev::evio_channel_connect(1) };
             let mut state = -1;
             let mut send = -1;
             let mut recv = -1;
             let mut data = [0u8; 64];
             if connect == 0 {
                 for _ in 0..200 {
-                    unsafe { virtio_core::vsock_dev::virtio_vsock_poll() };
-                    state = unsafe { virtio_core::vsock_dev::virtio_vsock_state() };
+                    unsafe { virtio_core::evio_channel_dev::evio_channel_poll() };
+                    state = unsafe { virtio_core::evio_channel_dev::evio_channel_state() };
                     if state == 2 {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
                 if state == 2 {
-                    let msg = b"evcore-vsock-hello";
-                    send = unsafe { virtio_core::vsock_dev::virtio_vsock_send(msg.as_ptr(), msg.len()) };
+                    let msg = b"evcore-evio-hello";
+                    send = unsafe { virtio_core::evio_channel_dev::evio_channel_send(msg.as_ptr(), msg.len()) };
                     for _ in 0..200 {
-                        let n = unsafe { virtio_core::vsock_dev::virtio_vsock_poll() };
+                        let n = unsafe { virtio_core::evio_channel_dev::evio_channel_poll() };
                         if n > 0 {
                             break;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
-                    recv = unsafe { virtio_core::vsock_dev::virtio_vsock_recv(data.as_mut_ptr(), data.len()) };
-                    unsafe { virtio_core::vsock_dev::virtio_vsock_shutdown_stream() };
+                    recv = unsafe { virtio_core::evio_channel_dev::evio_channel_recv(data.as_mut_ptr(), data.len()) };
+                    unsafe { virtio_core::evio_channel_dev::evio_channel_shutdown_stream() };
                 }
             }
             let dstr = String::from_utf8_lossy(&data[..recv.max(0) as usize]).to_string();
-            unsafe { virtio_core::vsock_dev::virtio_vsock_shutdown() };
+            unsafe { virtio_core::evio_channel_dev::evio_channel_shutdown() };
             let pass = connect == 0 && state == 2 && send == 18 && recv > 0;
-            format!("vsock id={:04x} feats=0x{:x} cid={} state={} send={} recv={} data={:?} -> VSOCK_TEST {}\n",
-                dev.device_id, feats, cid, state, send, recv, dstr, if pass { "PASS" } else { "FAIL" })
+            format!("evio-channel id={:04x} feats=0x{:x} state={} send={} recv={} data={:?} -> EVIO_CHANNEL_TEST {}\n",
+                dev.device_id, feats, state, send, recv, dstr, if pass { "PASS" } else { "FAIL" })
+        }
+        "evioshm" => {
+            let rc = unsafe { virtio_core::evio_shmem_dev::evio_shmem_init_pci(hal, bars) };
+            if rc != 0 {
+                return format!("evio-shmem id={:04x} init={} -> EVIO_SHMEM_TEST FAIL\n", dev.device_id, rc);
+            }
+            let feats = unsafe { virtio_core::evio_shmem_dev::evio_shmem_features() };
+            let base = unsafe { virtio_core::evio_shmem_dev::evio_shmem_base() };
+            let size = unsafe { virtio_core::evio_shmem_dev::evio_shmem_size() };
+            let notify = unsafe { virtio_core::evio_shmem_dev::evio_shmem_notify(0, 64) };
+            unsafe { virtio_core::evio_shmem_dev::evio_shmem_shutdown() };
+            let pass = base != 0 && size >= 4096 && notify == 0;
+            format!("evio-shmem id={:04x} feats=0x{:x} base={:#x} size={} notify={} -> EVIO_SHMEM_TEST {}\n",
+                dev.device_id, feats, base, size, notify, if pass { "PASS" } else { "FAIL" })
         }
         _ => String::new(),
     }

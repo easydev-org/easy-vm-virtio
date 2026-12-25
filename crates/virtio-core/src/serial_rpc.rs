@@ -269,6 +269,23 @@ unsafe fn cstr(p: *const u8) -> &'static str {
     core::str::from_utf8(b).unwrap_or("unknown")
 }
 
+/// Internal: true once the shared RPC server is initialised.
+pub(crate) unsafe fn rpc_server_ready() -> bool {
+    SERVER_READY
+}
+
+/// Internal: feed bytes into the shared RPC server.
+pub(crate) unsafe fn rpc_feed(data: &[u8]) {
+    let server = &mut *((core::ptr::addr_of_mut!(SERVER_MEM)) as *mut RpcServer<'static>);
+    server.feed(data);
+}
+
+/// Internal: pop the next response frame from the shared RPC server into `out`.
+pub(crate) unsafe fn rpc_next_response(out: &mut [u8]) -> usize {
+    let server = &mut *((core::ptr::addr_of_mut!(SERVER_MEM)) as *mut RpcServer<'static>);
+    server.next_response(out)
+}
+
 /// C ABI: drain the virtio-serial port, feed the RPC server, and write queued responses back.
 /// Returns the number of response frames sent.
 #[no_mangle]

@@ -145,10 +145,12 @@ no VGA device):
   whose hash changed are flushed, coalesced into row ranges and sent with
   `virtio_gpu_flush_rect()` (`TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` with the
   matching rect/offset) instead of a full-frame transfer.
-- **Kept minimal during bring-up**: `Info.plist` currently exposes only the
-  `evgpu` personality (the `evcore`/`evblk`/`evnet` personalities caused
-  registry contention with EvGpu during early boot and are re-enabled
-  separately once the display path is stable).
+- **Personalities in `Info.plist`**: `evgpu` (bound to `1af4:1050`,
+  `IOMatchCategory = EvGpu`) and `evcore` (bound to `1af4:1043` virtio-serial,
+  `1af4:106a` evio-channel and `1af4:106b` evio-shmem, `IOMatchCategory =
+  evcore`). `evblk`/`evnet` are still disabled during bring-up (they caused
+  registry contention with EvGpu in early boot and are re-enabled separately
+  once the display path is stable).
 
 ### Injecting into an existing macOS 14 disk (no OpenCore, no VGA)
 

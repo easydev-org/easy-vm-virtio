@@ -6,7 +6,7 @@ use virtio_core::queue::{Layout, SplitQueue, DESC_F_WRITE};
 use virtio_core::rpc::{self, Decoder, Encoder, Frame};
 use virtio_core::serial::{self, CtrlMsg, event};
 use virtio_core::status;
-use virtio_core::vsock::{self, Credits, Header, State, Stream};
+use virtio_core::evio_channel::{self, Header};
 use std::cell::RefCell;
 
 const MMIO_BASE: usize = 0xfeb0_0000;
@@ -195,48 +195,21 @@ fn serial_ctrl_msg_roundtrip() {
 }
 
 #[test]
-fn vsock_header_roundtrip() {
-    let h = Header {
-        src_cid: 2,
-        dst_cid: 3,
-        src_port: 1024,
-        dst_port: 5000,
-        len: 128,
-        pkt_type: vsock::pkt_type::STREAM,
-        op: vsock::op::RW,
-        flags: 0,
-        buf_alloc: 262144,
-        fwd_cnt: 7,
-    };
+fn evio_channel_header_roundtrip() {
+    let h = Header::new(evio_channel::OP_DATA, 7, 128, 9, evio_channel::DEFAULT_CREDIT);
     let b = h.encode();
-    assert_eq!(b.len(), vsock::HDR_LEN);
+    assert_eq!(b.len(), evio_channel::HDR_LEN);
     assert_eq!(Header::decode(&b), Some(h));
-    assert!(Header::decode(&b[..40]).is_none());
+    assert!(Header::decode(&b[..31]).is_none());
 }
 
 #[test]
-fn vsock_credits_and_stream_state() {
-    let mut c = Credits::new(4096);
-    assert_eq!(c.available(), 4096);
-    c.consume(100);
-    assert_eq!(c.available(), 3996);
-    assert!(c.needs_update(0) == false);
-    c.consume(3000);
-    assert!(c.needs_update(0));
-
-    let mut s = Stream::new(3, 5000, 4096);
-    let req = s.connect(vsock::HOST_CID, 1024);
-    assert_eq!(s.state, State::Connecting);
-    assert_eq!(req.op, vsock::op::REQUEST);
-    let mut resp = req;
-    resp.op = vsock::op::RESPONSE;
-    resp.buf_alloc = 8192;
-    assert!(s.on_header(&resp));
-    assert_eq!(s.state, State::Connected);
-    assert_eq!(s.credits.available(), 8192);
-    let shut = s.shutdown();
-    assert_eq!(shut.op, vsock::op::SHUTDOWN);
-    assert_eq!(s.state, State::Shutdown);
+fn evio_shmem_msg_roundtrip() {
+    use virtio_core::evio_shmem::{ShmemMsg, MSG_LEN, OP_NOTIFY};
+    let m = ShmemMsg { op: OP_NOTIFY, flags: 0, offset: 0x1000, len: 0x2000 };
+    let b = m.encode();
+    assert_eq!(b.len(), MSG_LEN);
+    assert_eq!(ShmemMsg::decode(&b), Some(m));
 }
 
 #[test]

@@ -415,32 +415,38 @@ static int h_dma_alloc(void *c, size_t len, size_t align, struct DmaBuf *out) {
     (void)c;
     if (align < 4096) align = 4096;
     size_t mapsz = (len + 4095) & ~(size_t)4095;
+    if (mapsz == 0) mapsz = 4096;
     size_t total = mapsz + align;
-    void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
-    if (p == MAP_FAILED) return 0;
-    memset(p, 0, total);
-    uintptr_t aligned = ((uintptr_t)p + align - 1) & ~(align - 1);
-    /* Map the aligned address onto a fresh region so h_dma_free() can unmap exactly it. */
-    if (aligned != (uintptr_t)p) {
-        munmap(p, total);
-        p = mmap(NULL, mapsz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
+    /* The shared Rust dma_pool carves several buffers out of one 64 KiB chunk, so the
+     * pages of a raw allocation MUST be physically contiguous. Anonymous mmap pages are
+     * not guaranteed contiguous: allocate, fault every page, verify PFNs with pagemap,
+     * and retry until we get a contiguous run. */
+    for (int attempt = 0; attempt < 4096; attempt++) {
+        void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
         if (p == MAP_FAILED) return 0;
-        memset(p, 0, mapsz);
-        aligned = (uintptr_t)p;
+        memset(p, 0, total);
+        uintptr_t aligned = ((uintptr_t)p + align - 1) & ~(align - 1);
+        size_t npages = (mapsz + 4095) / 4096;
+        int pm = open("/proc/self/pagemap", O_RDONLY);
+        if (pm < 0) { munmap(p, total); return 0; }
+        int ok = 1;
+        uint64_t first_pfn = 0;
+        for (size_t i = 0; i < npages; i++) {
+            uint64_t entry = 0;
+            off_t off = (off_t)(((aligned / 4096) + i) * 8);
+            if (pread(pm, &entry, 8, off) != 8 || !(entry & (1ULL << 63))) { ok = 0; break; }
+            uint64_t pfn = entry & ((1ULL << 55) - 1);
+            if (i == 0) first_pfn = pfn;
+            else if (pfn != first_pfn + i) { ok = 0; break; }
+        }
+        close(pm);
+        if (!ok) { munmap(p, total); continue; }
+        out->virt = (uint8_t *)aligned;
+        out->dma = first_pfn * 4096 + (aligned & 0xfff);
+        out->len = len;
+        return 1;
     }
-    /* Translate the aligned virtual address to a guest physical address via pagemap. */
-    int pm = open("/proc/self/pagemap", O_RDONLY);
-    if (pm < 0) return 0;
-    uint64_t entry = 0;
-    off_t off = (off_t)((aligned / 4096) * 8);
-    ssize_t n = pread(pm, &entry, 8, off);
-    close(pm);
-    if (n != 8 || !(entry & (1ULL << 63))) return 0;
-    uint64_t pfn = entry & ((1ULL << 55) - 1);
-    out->virt = (uint8_t *)aligned;
-    out->dma = pfn * 4096 + (aligned & 0xfff);
-    out->len = len;
-    return 1;
+    return 0;
 }
 static void h_dma_free(void *c, const struct DmaBuf *b) {
     (void)c;
@@ -530,6 +536,15 @@ static int pump(int timeout_ms) {
     }
 }
 
+static int cmdline_has(const char *cb, const char *key) {
+    const char *p = cb;
+    size_t klen = strlen(key);
+    while ((p = strstr(p, key)) != NULL) {
+        if (p == cb || p[-1] == ' ') return 1;
+        p += klen;
+    }
+    return 0;
+}
 int main(void) {
     mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
     mount("proc", "/proc", "proc", 0, 0);
@@ -777,80 +792,6 @@ int main(void) {
                     console_write(t.pass ? "SHIM: INPUT_TEST PASS\n" : "SHIM: INPUT_TEST FAIL\n");
                     goto done;
                 }
-                if (strstr(cb, "p9=1")) {
-                    if (pci_open(0x1049) < 0) { console_write("SHIM: no virtio-9p pci device\n"); goto done; }
-                    {
-                        const char *b = strrchr(pci_dir, '/');
-                        if (b) pci_unbind(b + 1);
-                    }
-                    {
-                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
-                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
-                    }
-                    struct BarMap bp9;
-                    for (int i = 0; i < 6; i++) bp9.bases[i] = pci_bar_base[i];
-                    struct EvP9Test t;
-                    ev_p9_selftest(&HAL, &bp9, &t);
-                    {
-                        char *p = line;
-                        p = app(p, "SHIM: p9 tag="); p = app(p, t.tag);
-                        p = app(p, " ver="); p = fmt_u64(p, (unsigned long long)(t.ver_rc < 0 ? (unsigned long long)(-t.ver_rc) | 0x80000000ULL : (unsigned long long)t.ver_rc));
-                        p = app(p, " attach="); p = fmt_u64(p, (unsigned long long)(t.attach_rc < 0 ? (unsigned long long)(-t.attach_rc) | 0x80000000ULL : (unsigned long long)t.attach_rc));
-                        p = app(p, " read="); p = fmt_u64(p, (unsigned long long)t.read_rc);
-                        p = app(p, " data="); p = app(p, t.data);
-                        p = app(p, "\n"); *p = 0;
-                        console_write(line);
-                    }
-                    console_write(t.pass ? "SHIM: P9_TEST PASS\n" : "SHIM: P9_TEST FAIL\n");
-                    goto done;
-                }
-                if (strstr(cb, "scsi=1")) {
-                    if (pci_open(0x1048) < 0) { console_write("SHIM: no virtio-scsi pci device\n"); goto done; }
-                    {
-                        const char *b = strrchr(pci_dir, '/');
-                        if (b) pci_unbind(b + 1);
-                    }
-                    {
-                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
-                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
-                    }
-                    struct BarMap bsc;
-                    for (int i = 0; i < 6; i++) bsc.bases[i] = pci_bar_base[i];
-                    struct EvScsiTest t;
-                    ev_scsi_selftest(&HAL, &bsc, "SCSI-WRITE-TEST-LINUX", &t);
-                    {
-                        char *p = line;
-                        p = app(p, "SHIM: scsi tur="); p = fmt_u64(p, (unsigned long long)t.tur_rc);
-                        p = app(p, " inq="); p = fmt_u64(p, (unsigned long long)t.inq_rc);
-                        p = app(p, " cap="); p = fmt_u64(p, (unsigned long long)t.cap_rc);
-                        p = app(p, " lba="); p = fmt_u64(p, (unsigned long long)t.last_lba);
-                        p = app(p, " bs="); p = fmt_u64(p, (unsigned long long)t.block_len);
-                        p = app(p, " wr="); p = fmt_u64(p, (unsigned long long)t.write_rc);
-                        p = app(p, " rd="); p = fmt_u64(p, (unsigned long long)t.read_rc);
-                        p = app(p, " data="); p = app(p, t.data);
-                        p = app(p, "\n"); *p = 0;
-                        console_write(line);
-                        if (!t.pass) {
-                            uint8_t resp = 0, st = 0; uint32_t sl = 0;
-                            virtio_scsi_last_resp(&resp, &st, &sl);
-                            char *q = line;
-                            q = app(q, "SHIM: scsi dbg resp="); q = fmt_u64(q, (unsigned long long)resp);
-                            q = app(q, " status="); q = fmt_u64(q, (unsigned long long)st);
-                            q = app(q, " sense_len="); q = fmt_u64(q, (unsigned long long)sl);
-                            q = app(q, " resid="); q = fmt_u64(q, (unsigned long long)virtio_scsi_last_resid());
-                            q = app(q, " inq0="); q = fmt_hex(q, (unsigned long long)t.inq[0]);
-                            q = app(q, " inq8="); q = fmt_hex(q, (unsigned long long)t.inq[8]);
-                            uint8_t raw[32]; virtio_scsi_last_resp_raw(raw, sizeof(raw));
-                            q = app(q, " raw=");
-                            for (int ri = 0; ri < 16; ri++) { q = fmt_hex(q, (unsigned long long)raw[ri]); }
-                            (void)q;
-                            q = app(q, "\n"); *q = 0;
-                            console_write(line);
-                        }
-                    }
-                    console_write(t.pass ? "SHIM: SCSI_TEST PASS\n" : "SHIM: SCSI_TEST FAIL\n");
-                    goto done;
-                }
                 if (strstr(cb, "gpu=1")) {
                     if (pci_open(0x1050) < 0) { console_write("SHIM: no virtio-gpu pci device\n"); goto done; }
                     {
@@ -904,8 +845,8 @@ int main(void) {
                     console_write(t.pass ? "SHIM: SND_TEST PASS\n" : "SHIM: SND_TEST FAIL\n");
                     goto done;
                 }
-                if (strstr(cb, "vsock=1")) {
-                    if (pci_open(0x1053) < 0) { console_write("SHIM: no virtio-vsock pci device\n"); goto done; }
+                if (cmdline_has(cb, "evio=1")) {
+                    if (pci_open(0x106a) < 0) { console_write("SHIM: no evio-channel pci device\n"); goto done; }
                     {
                         const char *b = strrchr(pci_dir, '/');
                         if (b) pci_unbind(b + 1);
@@ -916,23 +857,119 @@ int main(void) {
                     }
                     struct BarMap bv;
                     for (int i = 0; i < 6; i++) bv.bases[i] = pci_bar_base[i];
-                    struct EvVsockTest t;
-                    ev_vsock_selftest(&HAL, &bv, &t);
+                    struct EvEvioTest t;
+                    ev_evio_selftest(&HAL, &bv, &t);
                     {
                         char *p = line;
-                        p = app(p, "SHIM: vsock cid="); p = fmt_u64(p, (unsigned long long)t.guest_cid);
-                        p = app(p, " state="); p = fmt_u64(p, (unsigned long long)(t.state < 0 ? (unsigned long long)(-t.state) | 0x80000000ULL : (unsigned long long)t.state));
+                        p = app(p, "SHIM: evio-channel state="); p = fmt_u64(p, (unsigned long long)(t.state < 0 ? (unsigned long long)(-t.state) | 0x80000000ULL : (unsigned long long)t.state));
                         p = app(p, " send="); p = fmt_u64(p, (unsigned long long)t.send_rc);
                         p = app(p, " recv="); p = fmt_u64(p, (unsigned long long)t.recv_rc);
                         p = app(p, " data="); p = app(p, t.data);
                         p = app(p, "\n"); *p = 0;
                         console_write(line);
                     }
-                    console_write(t.pass ? "SHIM: VSOCK_TEST PASS\n" : "SHIM: VSOCK_TEST FAIL\n");
+                    console_write(t.ch_pass ? "SHIM: EVIO_CHANNEL_TEST PASS\n" : "SHIM: EVIO_CHANNEL_TEST FAIL\n");
+                    goto done;
+                }
+                if (cmdline_has(cb, "evioshm=1")) {
+                    if (pci_open(0x106b) < 0) { console_write("SHIM: no evio-shmem pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap bv;
+                    for (int i = 0; i < 6; i++) bv.bases[i] = pci_bar_base[i];
+                    struct EvEvioTest t;
+                    ev_evio_selftest(&HAL, &bv, &t);
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: evio-shmem base="); p = fmt_hex(p, (unsigned long long)t.shm_base);
+                        p = app(p, " size="); p = fmt_u64(p, (unsigned long long)t.shm_size);
+                        p = app(p, " notify="); p = fmt_u64(p, (unsigned long long)(t.shm_notify_rc < 0 ? (unsigned long long)(-t.shm_notify_rc) | 0x80000000ULL : (unsigned long long)t.shm_notify_rc));
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                    }
+                    console_write(t.shm_pass ? "SHIM: EVIO_SHMEM_TEST PASS\n" : "SHIM: EVIO_SHMEM_TEST FAIL\n");
                     goto done;
                 }
             }
         }
+    }
+    int rpc_evio = 0;
+    {
+        int cfd = open("/proc/cmdline", O_RDONLY);
+        if (cfd >= 0) {
+            char cb[512]; ssize_t cn = read(cfd, cb, sizeof(cb) - 1); close(cfd);
+            if (cn > 0) { cb[cn] = 0; if (cmdline_has(cb, "rpc_evio=1")) rpc_evio = 1; }
+        }
+    }
+    if (rpc_evio) {
+        if (pci_open(0x106a) < 0) { console_write("SHIM: no evio-channel pci device\n"); goto done; }
+        {
+            const char *b = strrchr(pci_dir, '/');
+            if (b) pci_unbind(b + 1);
+        }
+        {
+            uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+            h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+        }
+        struct BarMap bev;
+        for (int i = 0; i < 6; i++) bev.bases[i] = pci_bar_base[i];
+        int erc = evio_channel_init_pci(&HAL, &bev);
+        console_write(erc == 0 ? "SHIM: evio init ok\n" : "SHIM: evio init fail\n");
+        if (erc != 0) goto done;
+        int crc = evio_channel_connect(1);
+        int estate = -1;
+        for (int i = 0; i < 2000; i++) {
+            evio_channel_poll();
+            estate = evio_channel_state();
+            if (estate == 2) break;
+            usleep(1000);
+        }
+        console_write(crc == 0 && estate == 2 ? "SHIM: evio connected\n" : "SHIM: evio connect fail\n");
+        if (estate != 2) goto done;
+        {
+            int cfd = open("/proc/cmdline", O_RDONLY);
+            if (cfd >= 0) {
+                char cb[512]; ssize_t cn = read(cfd, cb, sizeof(cb) - 1); close(cfd);
+                if (cn > 0) {
+                    cb[cn] = 0;
+                    char *t = strstr(cb, "rpc_token=");
+                    if (t) {
+                        t += 10;
+                        char tok[128]; int ti = 0;
+                        while (*t && *t != ' ' && *t != '\n' && ti < 127) tok[ti++] = *t++;
+                        tok[ti] = 0;
+                        virtio_rpc_set_token((const uint8_t *)tok);
+                    }
+                }
+            }
+        }
+        virtio_rpc_init(&RPC_OPS, (const uint8_t *)"linux", (const uint8_t *)"fileos-initramfs-1");
+        console_write("SHIM: RPC(evio) mode\n");
+        int loops = 0;
+        while (loops++ < 200000) {
+            (void)evio_channel_poll();
+            (void)virtio_rpc_poll_evio();
+            usleep(1000);
+            if (rpc_shutdown_mode >= 0) {
+                for (int i = 0; i < 200; i++) { evio_channel_poll(); usleep(1000); }
+                console_write("SHIM: RPC shutdown\n");
+                break;
+            }
+        }
+        console_write("SHIM: RPC done\n");
+        if (rpc_shutdown_mode >= 0) {
+            sync();
+            if (rpc_shutdown_mode == 2) reboot(RB_AUTOBOOT);
+            else if (rpc_shutdown_mode == 1) reboot(RB_HALT_SYSTEM);
+            else reboot(RB_POWER_OFF);
+        }
+        goto done;
     }
     size_t base = 0;
     int rc = -1;

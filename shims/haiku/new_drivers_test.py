@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Haiku new-driver self-test (input/p9/scsi/gpu/snd) in one QEMU boot.
+"""Haiku new-driver self-test (input/gpu/snd) in one QEMU boot.
 
 The Haiku image ships `virtio_scsi.disabled` under both `kernel/boot/` and
 `kernel/busses/scsi/`; Haiku's boot loader still loads them and they claim the
@@ -91,11 +91,6 @@ def main():
         srv._agent = None
         if not run([
             "-device", "virtio-keyboard-pci,disable-legacy=on",
-            "-fsdev", "local,path=%s,security_model=none,id=p9dev" % share,
-            "-device", "virtio-9p-pci-non-transitional,fsdev=p9dev,mount_tag=evtest",
-            "-device", "virtio-scsi-pci-non-transitional,id=scsi0",
-            "-drive", "file=%s,if=none,format=raw,id=sd0" % blk,
-            "-device", "scsi-hd,drive=sd0,bus=scsi0.0",
             "-device", "virtio-gpu-pci,disable-legacy=on",
             "-audiodev", "none,id=a0",
             "-device", "virtio-sound-pci,audiodev=a0,disable-legacy=on",
@@ -104,7 +99,7 @@ def main():
         a = srv.agent()
         rc, o = a.exec("cat /dev/evcore", timeout=40)
         print(o[-3000:], flush=True)
-        ok = all(("%s_TEST PASS" % n) in o for n in ["INPUT", "P9", "SCSI", "GPU", "SND"])
+        ok = all(("%s_TEST PASS" % n) in o for n in ["INPUT", "GPU", "SND"])
     finally:
         try:
             p.kill()

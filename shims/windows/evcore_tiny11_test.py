@@ -54,12 +54,6 @@ with open(blk, 'wb') as f:
     f.write(mbr)
     f.truncate(4 * 1024 * 1024)
 
-share = work / 'share'
-share.mkdir()
-(share / 'hello.txt').write_text('hello from 9p host\n')
-scsi = work / 'scsi.raw'
-with open(scsi, 'wb') as f:
-    f.truncate(4 * 1024 * 1024)
 
 vser = work / 'vser.sock'
 ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -78,36 +72,14 @@ def acceptor():
 
 threading.Thread(target=acceptor, daemon=True).start()
 
-which = os.environ.get('EVCORE_EXTRA', 'input,p9,scsi,gpu,snd').split(',')
+which = os.environ.get('EVCORE_EXTRA', 'input,gpu,snd').split(',')
 extra_devs = []
 if 'input' in which:
     extra_devs += ["-device", "virtio-keyboard-pci,disable-legacy=on"]
-if 'p9' in which:
-    extra_devs += ["-fsdev", "local,path=%s,security_model=none,id=p9dev" % share,
-                   "-device", "virtio-9p-pci-non-transitional,fsdev=p9dev,mount_tag=evtest"]
-if 'scsi' in which:
-    extra_devs += ["-device", "virtio-scsi-pci-non-transitional,id=scsi0",
-                   "-drive", "file=%s,if=none,format=raw,id=sd0" % scsi,
-                   "-device", "scsi-hd,drive=sd0,bus=scsi0.0"]
 if 'gpu' in which:
     extra_devs += ["-device", "virtio-gpu-pci,disable-legacy=on"]
 if 'snd' in which:
     extra_devs += ["-audiodev", "none,id=a0", "-device", "virtio-sound-pci,audiodev=a0,disable-legacy=on"]
-vsock_backend = None
-machine = "q35,accel=kvm,vmport=off"
-if 'vsock' in which:
-    vsock_sock = work / 'vsock.sock'
-    cands = [pathlib.Path(os.environ['EVCORE_VSOCK_BACKEND'])] if os.environ.get('EVCORE_VSOCK_BACKEND') else []
-    cands += [pathlib.Path(__file__).resolve().parent.parent / 'linux-initramfs' / 'vhost_user_vsock.py',
-              pathlib.Path('/tmp/vhost_user_vsock.py')]
-    backend = next((c for c in cands if c.exists()), cands[-1])
-    vsock_backend = subprocess.Popen([sys.executable, str(backend), str(vsock_sock)],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1)
-    machine += ",memory-backend=mem"
-    extra_devs += ["-object", "memory-backend-memfd,id=mem,size=12288M,share=on",
-                   "-chardev", "socket,id=v0,path=%s,server=off" % vsock_sock,
-                   "-device", "vhost-user-vsock-pci-non-transitional,chardev=v0"]
 cmd = ["qemu-system-x86_64", "-machine", machine, "-cpu", "Skylake-Client-v4",
        "-smp", "4", "-m", "12288", "-display", "none",
        "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
@@ -132,8 +104,7 @@ p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 srv = ReverseAgentServer(47590).start()
 KEYS = ['BLK_TEST PASS', 'RNG_TEST PASS', 'BALLOON_TEST PASS', 'NET_TEST PASS', 'SERIAL_TEST PASS']
 if os.environ.get('EVCORE_OLDONLY') != '1':
-    KMAP = {'input': 'INPUT_TEST PASS', 'p9': 'P9_TEST PASS', 'scsi': 'SCSI_TEST PASS',
-            'gpu': 'GPU_TEST PASS', 'snd': 'SND_TEST PASS', 'vsock': 'VSOCK_TEST PASS'}
+    KMAP = {'input': 'INPUT_TEST PASS', 'gpu': 'GPU_TEST PASS', 'snd': 'SND_TEST PASS'}
     KEYS += [KMAP[w] for w in which]
 
 
@@ -226,11 +197,6 @@ finally:
         ls.close()
     except Exception:
         pass
-    if vsock_backend is not None:
-        try:
-            vsock_backend.terminate()
-        except Exception:
-            pass
 
 print("WIN_TINY_EVCORE_TEST", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

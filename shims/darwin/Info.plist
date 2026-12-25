@@ -24,6 +24,21 @@
     <string>1.0.0</string>
     <key>IOKitPersonalities</key>
     <dict>
+        <key>evcore</key>
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>org.easydev.driver.evcore</string>
+            <key>IOClass</key>
+            <string>Evcore</string>
+            <key>IOPCIPrimaryMatch</key>
+            <string>0x10431af4 0x106a1af4 0x106b1af4</string>
+            <key>IOProbeScore</key>
+            <integer>100000</integer>
+            <key>IOProviderClass</key>
+            <string>IOPCIDevice</string>
+            <key>IOMatchCategory</key>
+            <string>evcore</string>
+        </dict>
         <key>evgpu</key>
         <dict>
             <key>CFBundleIdentifier</key>

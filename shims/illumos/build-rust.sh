@@ -20,6 +20,9 @@ LIB="$ROOT/target/target-spec/release/libvirtio_core.a"
 
 SYMS=(
     virtio_serial_init virtio_serial_init_pci virtio_serial_poll virtio_serial_poll_control
+    evio_channel_init_pci evio_channel_init evio_channel_features evio_channel_state evio_channel_connect evio_channel_poll evio_channel_send evio_channel_recv evio_channel_last_frame evio_channel_shutdown_stream evio_channel_shutdown
+    evio_shmem_init_pci evio_shmem_init evio_shmem_features evio_shmem_base evio_shmem_size evio_shmem_notify evio_shmem_sync evio_shmem_shutdown
+    virtio_rpc_poll_evio
     virtio_serial_avail virtio_serial_read virtio_serial_write virtio_serial_port
     virtio_serial_shutdown virtio_rpc_init virtio_rpc_poll
     virtio_blk_init_pci virtio_blk_init virtio_blk_capacity virtio_blk_block_size
@@ -36,11 +39,8 @@ SYMS=(
     virtio_net_features_inst virtio_net_mac_inst virtio_net_link_up_inst
     virtio_net_tx_inst virtio_net_rx_inst virtio_net_shutdown_inst
     virtio_input_init_pci virtio_input_init virtio_input_features virtio_input_name virtio_input_evbits virtio_input_absinfo virtio_input_read virtio_input_wait virtio_input_shutdown
-    virtio_p9_init_pci virtio_p9_init virtio_p9_features virtio_p9_tag virtio_p9_fid virtio_p9_version virtio_p9_attach virtio_p9_walk virtio_p9_lopen virtio_p9_read virtio_p9_write virtio_p9_getattr virtio_p9_clunk virtio_p9_statfs virtio_p9_shutdown
-    virtio_scsi_init_pci virtio_scsi_init virtio_scsi_features virtio_scsi_max_sectors virtio_scsi_command virtio_scsi_test_unit_ready virtio_scsi_inquiry virtio_scsi_read_capacity virtio_scsi_read10 virtio_scsi_write10 virtio_scsi_sync_cache virtio_scsi_last_resp virtio_scsi_last_sense virtio_scsi_last_resid virtio_scsi_last_resp_raw virtio_scsi_shutdown
     virtio_gpu_init_pci virtio_gpu_init virtio_gpu_features virtio_gpu_display_info virtio_gpu_framebuffer_init virtio_gpu_width virtio_gpu_height virtio_gpu_stride virtio_gpu_framebuffer virtio_gpu_clear virtio_gpu_fill_rect virtio_gpu_flush virtio_gpu_shutdown
     virtio_snd_init_pci virtio_snd_init virtio_snd_features virtio_snd_counts virtio_snd_pcm_info virtio_snd_pcm_setup virtio_snd_pcm_start virtio_snd_pcm_release virtio_snd_pcm_write virtio_snd_play_silence virtio_snd_shutdown
-    virtio_vsock_init_pci virtio_vsock_init virtio_vsock_features virtio_vsock_guest_cid virtio_vsock_state virtio_vsock_connect virtio_vsock_listen virtio_vsock_poll virtio_vsock_send virtio_vsock_recv virtio_vsock_wait virtio_vsock_last_pkt virtio_vsock_shutdown_stream virtio_vsock_shutdown
 )
 ARGS=()
 for s in "${SYMS[@]}"; do ARGS+=(-u "$s"); done

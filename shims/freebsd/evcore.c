@@ -83,11 +83,9 @@ struct evcore_softc {
 	int balloon_mode;
 	int net_mode;
 	int input_mode;
-	int p9_mode;
-	int scsi_mode;
 	int gpu_mode;
 	int snd_mode;
-	int vsock_mode;
+	int evio_mode;
 	struct proc *kproc;
 	/* Real block device (GEOM g_disk) */
 	struct disk *blk_disk;
@@ -1214,14 +1212,6 @@ evcore_probe(device_t dev)
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-net");
 		return (BUS_PROBE_SPECIFIC);
 	}
-	if (did == 0x1049) {
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-9p");
-		return (BUS_PROBE_SPECIFIC);
-	}
-	if (did == 0x1048) {
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-scsi");
-		return (BUS_PROBE_SPECIFIC);
-	}
 	if (did == 0x1050) {
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-gpu");
 		return (BUS_PROBE_SPECIFIC);
@@ -1234,8 +1224,12 @@ evcore_probe(device_t dev)
 		device_set_desc(dev, "easy-vm-virtio Rust core virtio-snd");
 		return (BUS_PROBE_SPECIFIC);
 	}
-	if (did == 0x1053) {
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-vsock");
+	if (did == 0x106a) {
+		device_set_desc(dev, "easy-vm-virtio Rust core evio-channel");
+		return (BUS_PROBE_SPECIFIC);
+	}
+	if (did == 0x106b) {
+		device_set_desc(dev, "easy-vm-virtio Rust core evio-shmem");
 		return (BUS_PROBE_SPECIFIC);
 	}
 	device_set_desc(dev, "easy-vm-virtio Rust core virtio-serial");
@@ -1432,37 +1426,20 @@ evcore_attach(device_t dev)
 		sc->input_mode = 1;
 		return (0);
 	}
-	if (pci_get_device(dev) == 0x1049) {
-		struct EvP9Test t;
+	if (pci_get_device(dev) == 0x106a) {
+		struct EvEvioTest t;
 
-		ev_p9_selftest(&sc->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			device_printf(dev, "virtio_p9_init_pci failed rc=%d\n", t.init_rc);
+		ev_evio_selftest(&sc->hal, &bars, &t);
+		if (t.ch_init_rc != 0) {
+			device_printf(dev, "evio_channel_init_pci failed rc=%d\n", t.ch_init_rc);
 			evcore_unmap_bars(sc);
 			return (ENXIO);
 		}
-		device_printf(dev, "p9 tag=%s ver=%d attach=%d read=%d data=%.31s\n",
-		    t.tag, t.ver_rc, t.attach_rc, t.read_rc, t.data);
-		device_printf(dev, t.pass ? "P9_TEST PASS\n" : "P9_TEST FAIL\n");
+		device_printf(dev, "evio-channel state=%d send=%d recv=%d data=%.32s\n",
+		    t.state, t.send_rc, t.recv_rc, t.data);
+		device_printf(dev, t.ch_pass ? "EVIO_CHANNEL_TEST PASS\n" : "EVIO_CHANNEL_TEST FAIL\n");
 		evcore_unmap_bars(sc);
-		sc->p9_mode = 1;
-		return (0);
-	}
-	if (pci_get_device(dev) == 0x1048) {
-		struct EvScsiTest t;
-
-		ev_scsi_selftest(&sc->hal, &bars, "SCSI-WRITE-TEST-FREEBSD", &t);
-		if (t.init_rc != 0) {
-			device_printf(dev, "virtio_scsi_init_pci failed rc=%d\n", t.init_rc);
-			evcore_unmap_bars(sc);
-			return (ENXIO);
-		}
-		device_printf(dev, "scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s\n",
-		    t.tur_rc, t.inq_rc, t.cap_rc, t.last_lba, t.block_len, t.write_rc,
-		    t.read_rc, t.data);
-		device_printf(dev, t.pass ? "SCSI_TEST PASS\n" : "SCSI_TEST FAIL\n");
-		evcore_unmap_bars(sc);
-		sc->scsi_mode = 1;
+		sc->evio_mode = 1;
 		return (0);
 	}
 	if (pci_get_device(dev) == 0x1050) {
@@ -1497,20 +1474,20 @@ evcore_attach(device_t dev)
 		sc->snd_mode = 1;
 		return (0);
 	}
-	if (pci_get_device(dev) == 0x1053) {
-		struct EvVsockTest t;
+	if (pci_get_device(dev) == 0x106b) {
+		struct EvEvioTest t;
 
-		ev_vsock_selftest(&sc->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			device_printf(dev, "virtio_vsock_init_pci failed rc=%d\n", t.init_rc);
+		ev_evio_selftest(&sc->hal, &bars, &t);
+		if (t.shm_init_rc != 0) {
+			device_printf(dev, "evio_shmem_init_pci failed rc=%d\n", t.shm_init_rc);
 			evcore_unmap_bars(sc);
 			return (ENXIO);
 		}
-		device_printf(dev, "vsock cid=%ju state=%d send=%d recv=%d data=%.32s\n",
-		    (uintmax_t)t.guest_cid, t.state, t.send_rc, t.recv_rc, t.data);
-		device_printf(dev, t.pass ? "VSOCK_TEST PASS\n" : "VSOCK_TEST FAIL\n");
+		device_printf(dev, "evio-shmem base=%llx size=%llu notify=%d\n",
+		    (unsigned long long)t.shm_base, (unsigned long long)t.shm_size, t.shm_notify_rc);
+		device_printf(dev, t.shm_pass ? "EVIO_SHMEM_TEST PASS\n" : "EVIO_SHMEM_TEST FAIL\n");
 		evcore_unmap_bars(sc);
-		sc->vsock_mode = 1;
+		sc->evio_mode = 1;
 		return (0);
 	}
 
@@ -1573,17 +1550,14 @@ evcore_detach(device_t dev)
 		return (0);
 	}
 	if (sc->rng_mode || sc->balloon_mode ||
-	    sc->input_mode || sc->p9_mode || sc->scsi_mode || sc->gpu_mode ||
-	    sc->snd_mode || sc->vsock_mode) {
+	    sc->input_mode || sc->gpu_mode || sc->snd_mode || sc->evio_mode) {
 		sc->rng_mode = 0;
 		sc->balloon_mode = 0;
 		sc->net_mode = 0;
 		sc->input_mode = 0;
-		sc->p9_mode = 0;
-		sc->scsi_mode = 0;
 		sc->gpu_mode = 0;
 		sc->snd_mode = 0;
-		sc->vsock_mode = 0;
+		sc->evio_mode = 0;
 		evcore_sc = NULL;
 		evcore_unmap_bars(sc);
 		return (0);
@@ -1626,7 +1600,7 @@ evcore_modevent(module_t mod, int what, void *arg)
 		{
 			static const uint16_t ids[] = {
 				0x1041, 0x1042, 0x1043, 0x1044, 0x1045,
-				0x1048, 0x1049, 0x1050, 0x1052, 0x1053, 0x1059,
+				0x1050, 0x1052, 0x1059, 0x106a, 0x106b,
 			};
 			for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
 				dev = pci_find_device(0x1af4, ids[i]);
