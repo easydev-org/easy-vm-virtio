@@ -371,6 +371,7 @@ static int ev_map_bars(EvHalCtx *c, struct BarMap *bars)
 extern "C" {
 extern int vn_rdwr(enum uio_rw, struct vnode *, caddr_t, int, off_t, enum uio_seg,
     int, kauth_cred_t, int *, proc_t);
+extern kern_return_t KUNCExecute(char *, int, int);
 extern proc_t proc_self(void);
 extern int _ZN14IOPMrootDomain13restartSystemEv;
 extern int _ZN14IOPMrootDomain14shutdownSystemEv;
@@ -379,14 +380,16 @@ extern int _ZN14IOPMrootDomain14shutdownSystemEv;
 static uint32_t sSpawnSeq;
 static volatile int sShutdownMode = -1;
 
-/* PureDarwin's launchd does not register a user-notification (UND) server,
- * so the kernel's user-notification exec helper fails with
- * MACH_SEND_INVALID_DEST.  Instead, ask the small launchd runner
- * (/bin/fileos-evrp-runner) to execute a script: write a todo marker
- * containing the script path; the runner picks it up, deletes the marker
- * and runs the script in the background. */
+/* Execute a script in user context. Real macOS launchd (14+) registers the
+ * user-notification (UND) server, so KUNCExecute runs the script directly as
+ * root. PureDarwin's launchd registers no UND server and KUNCExecute fails
+ * with MACH_SEND_INVALID_DEST; there we fall back to the small launchd runner
+ * (/bin/fileos-evrp-runner): write a todo marker containing the script path;
+ * the runner picks it up, deletes the marker and runs the script. */
 static int32_t ev_kick_script(const char *script_path)
 {
+	if (KUNCExecute((char *)script_path, 0 /* kOpenAppAsRoot */, 0 /* kOpenApplicationPath */) == 0)
+		return 0;
 	char todo[160];
 	uint32_t seq = ++sSpawnSeq;
 	snprintf(todo, sizeof(todo), "/tmp/evcore-todo-%08x", seq);
