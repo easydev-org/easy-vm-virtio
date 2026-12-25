@@ -75,7 +75,7 @@ struct EvHalCtx {
 static struct BarMap sEvBars;
 static struct HalTable sEvHal;
 static EvHalCtx *sEvCtx;
-static IORecursiveLock *sCoreLock;
+static IOLock *sCoreLock;
 static IOPCIDevice *sCurPci;
 static EvDmaAlloc sGdma[512];
 static int sGndma;
@@ -91,7 +91,7 @@ static void ev_hal_init(void);
 __attribute__((constructor)) static void evcore_ctor(void)
 {
 	ev_report_lock = IOLockAlloc();
-	sCoreLock = IORecursiveLockAlloc();
+	sCoreLock = IOLockAlloc();
 	ev_hal_init();
 }
 
@@ -139,9 +139,7 @@ static int ev_dma_alloc(void *cookie, size_t len, size_t align, struct DmaBuf *o
 {
 	(void)cookie;
 	(void)align;
-	IORecursiveLockLock(sCoreLock);
 	if (sGndma >= 512) {
-		IORecursiveLockUnlock(sCoreLock);
 		return 0;
 	}
 	size_t size = (len + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
@@ -149,14 +147,12 @@ static int ev_dma_alloc(void *cookie, size_t len, size_t align, struct DmaBuf *o
 		kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
 		( mach_vm_size_t)size, 0xFFFFFFFFULL);
 	if (!desc) {
-		IORecursiveLockUnlock(sCoreLock);
 		return 0;
 	}
 	IOPhysicalAddress phys = desc->getPhysicalAddress();
 	void *virt = desc->getBytesNoCopy();
 	if (!virt || !phys) {
 		desc->release();
-		IORecursiveLockUnlock(sCoreLock);
 		return 0;
 	}
 	memset(virt, 0, size);
@@ -168,14 +164,12 @@ static int ev_dma_alloc(void *cookie, size_t len, size_t align, struct DmaBuf *o
 	out->virt = (uint8_t *)virt;
 	out->dma = (uint64_t)phys;
 	out->len = size;
-	IORecursiveLockUnlock(sCoreLock);
 	return 1;
 }
 
 static void ev_dma_free(void *cookie, const struct DmaBuf *buf)
 {
 	(void)cookie;
-	IORecursiveLockLock(sCoreLock);
 	for (int i = 0; i < sGndma; i++) {
 		EvDmaAlloc *a = &sGdma[i];
 		if (a->virt == buf->virt) {
@@ -188,7 +182,6 @@ static void ev_dma_free(void *cookie, const struct DmaBuf *buf)
 			break;
 		}
 	}
-	IORecursiveLockUnlock(sCoreLock);
 }
 
 static void ev_dma_sync(void *cookie, const struct DmaBuf *buf)
@@ -865,12 +858,12 @@ static void evcore_rpc_thread(void *arg, wait_result_t)
 {
 	(void)arg;
 	for (;;) {
-		IORecursiveLockLock(sCoreLock);
+		IOLockLock(sCoreLock);
 		sCurPci = sSerialPci;
 		virtio_serial_poll();
 		virtio_rpc_poll();
 		sCurPci = NULL;
-		IORecursiveLockUnlock(sCoreLock);
+		IOLockUnlock(sCoreLock);
 		if (sShutdownMode >= 0) {
 			IODelay(150000);
 			int mode = sShutdownMode;
@@ -1012,7 +1005,7 @@ bool EvBlkDriver::start(IOService *provider)
 	memset(&bars, 0, sizeof(bars));
 	if (ev_dev_on(fCtx, &bars, 0x1042) != 0)
 		return false;
-	IORecursiveLockLock(sCoreLock);
+	IOLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	fInst = virtio_blk_alloc_inst();
 	if (fInst >= 0 && virtio_blk_init_pci_inst(fInst, &sEvHal, &bars) != 0) {
@@ -1026,7 +1019,7 @@ bool EvBlkDriver::start(IOService *provider)
 			fBlockSize = 512;
 	}
 	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IOLockUnlock(sCoreLock);
 	if (fInst < 0 || fCapacity == 0)
 		return false;
 	EvBlkDisk *disk = new EvBlkDisk;
@@ -1048,14 +1041,14 @@ bool EvBlkDriver::start(IOService *provider)
 
 void EvBlkDriver::stop(IOService *provider)
 {
-	IORecursiveLockLock(sCoreLock);
+	IOLockLock(sCoreLock);
 	sCurPci = fCtx ? fCtx->pci : NULL;
 	if (fInst >= 0) {
 		virtio_blk_shutdown_inst(fInst);
 		fInst = -1;
 	}
 	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IOLockUnlock(sCoreLock);
 	if (fDisk) {
 		fDisk->terminate();
 		fDisk->release();
@@ -1085,21 +1078,21 @@ IOReturn EvBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemory
 				err = kIOReturnError;
 				break;
 			}
-			IORecursiveLockLock(sCoreLock);
+			IOLockLock(sCoreLock);
 			sCurPci = fCtx->pci;
 			int rc = virtio_blk_write_inst(fInst, (off + done) / 512, tmp, chunk);
 			sCurPci = NULL;
-			IORecursiveLockUnlock(sCoreLock);
+			IOLockUnlock(sCoreLock);
 			if (rc < 0) {
 				err = kIOReturnError;
 				break;
 			}
 		} else {
-			IORecursiveLockLock(sCoreLock);
+			IOLockLock(sCoreLock);
 			sCurPci = fCtx->pci;
 			int rc = virtio_blk_read_inst(fInst, (off + done) / 512, tmp, chunk);
 			sCurPci = NULL;
-			IORecursiveLockUnlock(sCoreLock);
+			IOLockUnlock(sCoreLock);
 			if (rc < 0) {
 				err = kIOReturnError;
 				break;
@@ -1117,11 +1110,11 @@ IOReturn EvBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemory
 
 IOReturn EvBlkDriver::flush()
 {
-	IORecursiveLockLock(sCoreLock);
+	IOLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	int rc = virtio_blk_flush_inst(fInst);
 	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IOLockUnlock(sCoreLock);
 	return rc < 0 ? kIOReturnError : kIOReturnSuccess;
 }
 
@@ -1255,7 +1248,7 @@ bool EvNetDriver::start(IOService *provider)
 	memset(&bars, 0, sizeof(bars));
 	if (ev_dev_on(fCtx, &bars, 0x1041) != 0)
 		return false;
-	IORecursiveLockLock(sCoreLock);
+	IOLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	fInst = virtio_net_alloc_inst();
 	if (fInst >= 0 && virtio_net_init_pci_inst(fInst, &sEvHal, &bars) != 0) {
@@ -1272,7 +1265,7 @@ bool EvNetDriver::start(IOService *provider)
 		memcpy(fMAC.bytes, mac, 6);
 	}
 	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IOLockUnlock(sCoreLock);
 	if (fInst < 0)
 		return false;
 
@@ -1315,14 +1308,14 @@ void EvNetDriver::stop(IOService *provider)
 		fInterface->release();
 		fInterface = NULL;
 	}
-	IORecursiveLockLock(sCoreLock);
+	IOLockLock(sCoreLock);
 	sCurPci = fCtx ? fCtx->pci : NULL;
 	if (fInst >= 0) {
 		virtio_net_shutdown_inst(fInst);
 		fInst = -1;
 	}
 	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IOLockUnlock(sCoreLock);
 	super::stop(provider);
 }
 
@@ -1352,11 +1345,11 @@ void EvNetDriver::pollReceive()
 	uint8_t frame[2048];
 	bool got = false;
 	for (;;) {
-		IORecursiveLockLock(sCoreLock);
+		IOLockLock(sCoreLock);
 		sCurPci = fCtx->pci;
 		int n = virtio_net_rx_inst(fInst, frame, sizeof(frame));
 		sCurPci = NULL;
-		IORecursiveLockUnlock(sCoreLock);
+		IOLockUnlock(sCoreLock);
 		if (n <= 0)
 			break;
 		mbuf_t m = allocatePacket((UInt32)n);
@@ -1410,11 +1403,11 @@ UInt32 EvNetDriver::outputPacket(mbuf_t m, void *param)
 		return kIOReturnOutputDropped;
 	}
 	freePacket(m);
-	IORecursiveLockLock(sCoreLock);
+	IOLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	int rc = virtio_net_tx_inst(fInst, frame, pktLen);
 	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IOLockUnlock(sCoreLock);
 	return rc < 0 ? kIOReturnOutputDropped : kIOReturnOutputSuccess;
 }
 
@@ -1469,11 +1462,11 @@ bool Evcore::start(IOService *provider)
 	uint32_t id = (pci->configRead32(0) >> 16) & 0xffff;
 	ev_com1_write("EVCORE_REPORT_BEGIN\r\n", 21);
 	ev_report("start device id=%04x\n", (unsigned)id);
-	IORecursiveLockLock(sCoreLock);
+	IOLockLock(sCoreLock);
 	sCurPci = pci;
 	ev_run_device(c, hal, (uint16_t)id);
 	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IOLockUnlock(sCoreLock);
 	if (sRpcActive) {
 		thread_t th = nullptr;
 		kern_return_t krc = kernel_thread_start(evcore_rpc_thread, c, &th);
