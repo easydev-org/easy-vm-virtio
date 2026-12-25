@@ -334,6 +334,47 @@ mod tests {
     }
 
     #[test]
+    fn multi_device_alloc_no_overlap() {
+        unsafe {
+            reset();
+            NEXT = 0;
+            FREES = 0;
+            let h = hal();
+            let a = [
+                alloc(&h, 0x1a8, 16).unwrap(),
+                alloc(&h, 0x10, 8).unwrap(),
+                alloc(&h, 0x8000, 4096).unwrap(),
+                alloc(&h, 8, 8).unwrap(),
+            ];
+            let b = [
+                alloc(&h, 0x1a8, 4096).unwrap(),
+                alloc(&h, 0x1a8, 4096).unwrap(),
+                alloc(&h, 0x1000, 4096).unwrap(),
+                alloc(&h, 0x1000, 4096).unwrap(),
+                alloc(&h, 0x1000, 4096).unwrap(),
+                alloc(&h, 0x1000, 4096).unwrap(),
+            ];
+            let mut all: Vec<Buf> = a.iter().chain(b.iter()).cloned().collect();
+            for i in 0..all.len() {
+                for j in (i + 1)..all.len() {
+                    let x = (all[i].virt as usize, all[i].virt as usize + all[i].len);
+                    let y = (all[j].virt as usize, all[j].virt as usize + all[j].len);
+                    assert!(!(x.0 < y.1 && y.0 < x.1), "overlap {:?} {:?}", x, y);
+                }
+            }
+            // free blk buffers then realloc: must not overlap evio's live buffers
+            for x in &a { free(&h, *x); }
+            let c = alloc(&h, 0x1a8, 4096).unwrap();
+            for x in &b {
+                let y = (x.virt as usize, x.virt as usize + x.len);
+                let z = (c.virt as usize, c.virt as usize + c.len);
+                assert!(!(y.0 < z.1 && z.0 < y.1), "realloc overlap {:?} {:?}", y, z);
+            }
+            reset();
+        }
+    }
+
+    #[test]
     fn pool_reuses_and_bounds_growth() {
         unsafe {
             // NOTE: the pool is a process-global; keep all assertions in one test.
