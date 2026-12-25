@@ -1872,7 +1872,7 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		    t.state, t.send_rc, t.recv_rc, t.data);
 		printf(t.ch_pass ? "evcore: EVIO_CHANNEL_TEST PASS\n" : "evcore: EVIO_CHANNEL_TEST FAIL\n");
 		sc->evio_mode = 1;
-		return 0;
+		return;
 	}
 	if (PCI_PRODUCT(pa->pa_id) == 0x1050) {
 		struct EvGpuTest t;
@@ -1914,7 +1914,7 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		    (unsigned long long)t.shm_base, (unsigned long long)t.shm_size, t.shm_notify_rc);
 		printf(t.shm_pass ? "evcore: EVIO_SHMEM_TEST PASS\n" : "evcore: EVIO_SHMEM_TEST FAIL\n");
 		sc->evio_mode = 1;
-		return 0;
+		return;
 	}
 
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
