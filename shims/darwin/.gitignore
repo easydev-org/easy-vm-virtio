@@ -5,3 +5,4 @@
 /evcore.kext/
 /libkmod_stub.c
 /libkmod_stub.o
+/evcore.bundle
