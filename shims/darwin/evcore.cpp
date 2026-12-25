@@ -885,13 +885,8 @@ static void evcore_rpc_thread(void *arg, wait_result_t)
 	for (;;) {
 		IORecursiveLockLock(sCoreLock);
 		sCurPci = sSerialPci;
-		if (sEvioRpc) {
-			evio_channel_poll();
-			virtio_rpc_poll_evio();
-		} else {
-			virtio_serial_poll();
-			virtio_rpc_poll();
-		}
+		evio_channel_poll();
+		virtio_rpc_poll_evio();
 		sCurPci = NULL;
 		IORecursiveLockUnlock(sCoreLock);
 		if (sShutdownMode >= 0) {
@@ -929,6 +924,8 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 	} else if (type == 2) {
 		ev_report("blk id=%04x -> EvBlkDriver registered\n", did);
 	} else if (type == 3) {
+		/* virtio-serial is a console/port device only: EVRP is served on evio-channel
+		 * (1af4:106a) in evio mode.  Do not start the shared RPC server here. */
 		int32_t rc = virtio_serial_init_pci(hal, &bars);
 		int32_t port = -1;
 		if (rc == 0) {
@@ -939,23 +936,8 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 					break;
 				IODelay(1000);
 			}
-#ifndef EVCORE_NO_RPC
-			if (port > 0 && !sRpcActive) {
-				int32_t rrc = virtio_rpc_init(&sRpcOps, (const uint8_t *)"darwin",
-				    (const uint8_t *)"fileos-darwin-1");
-				if (rrc == 0) {
-					sRpcActive = true;
-					ev_report("evrp: port=%d rpc_init=%d\n", (int)port, (int)rrc);
-				}
-			} else if (port > 0) {
-				ev_report("serial already serving EVRP\n");
-			} else {
-				virtio_serial_shutdown();
-			}
-#else
 			if (port > 0)
 				virtio_serial_shutdown();
-#endif
 		}
 		ev_report("serial id=%04x init=%d port=%d -> SERIAL_TEST %s\n", did,
 			(int)rc, (int)port, (rc == 0 && port > 0) ? "PASS" : "FAIL");

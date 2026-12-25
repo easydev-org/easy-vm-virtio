@@ -1467,13 +1467,8 @@ ev_rpc_thread(PVOID ctx)
 {
 	(void)ctx;
 	for (;;) {
-		if (sEvioRpc) {
-			evio_channel_poll();
-			virtio_rpc_poll_evio();
-		} else {
-			virtio_serial_poll();
-			virtio_rpc_poll();
-		}
+		evio_channel_poll();
+		virtio_rpc_poll_evio();
 		{
 			LARGE_INTEGER due;
 			due.QuadPart = -20000LL; /* 2 ms */
@@ -1515,6 +1510,8 @@ static void run_device(struct HalCtx *c, u16 did)
 			(unsigned long long)r.feats, (int)r.rn, (int)r.wn, (int)r.fl,
 			(int)r.rn2, r.data, r.pass ? "PASS" : "FAIL");
 	} else if (type == 3) {
+		/* virtio-serial is a console/port device only: EVRP is served on evio-channel
+		 * (1af4:106a) in evio mode.  Do not start the shared RPC server here. */
 		i32 rc = virtio_serial_init_pci(&sHal, &bars);
 		i32 port = -1;
 		if (rc == 0) {
@@ -1525,43 +1522,7 @@ static void run_device(struct HalCtx *c, u16 did)
 					break;
 				h_delay_us(c, 1000);
 			}
-			if (port > 0 && !sEvrpStarted) {
-				win_nt_init();
-				sEvHalCtx = *c;
-				sEvBars = bars;
-				sEvHal = sHal;
-				sEvHal.ctx = &sEvHalCtx;
-				/* Point the running serial device at the persistent HalTable. */
-				virtio_serial_shutdown();
-				int32_t irc = virtio_serial_init_pci(&sEvHal, &sEvBars);
-				if (irc == 0) {
-					for (int i = 0; i < 2000; i++) {
-						virtio_serial_poll();
-						port = virtio_serial_port();
-						if (port > 0)
-							break;
-						h_delay_us(c, 1000);
-					}
-				}
-				if (irc == 0 && port > 0 &&
-				    virtio_rpc_init(&sEvrpOps, (const uint8_t *)"windows",
-					(const uint8_t *)"fileos-windows-1") == 0) {
-					HANDLE th = NULL;
-					if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
-						NULL, NULL, ev_rpc_thread, NULL))) {
-						ZwClose(th);
-						sEvrpStarted = 1;
-						sEvKeepBars = 1;
-						ev_report("rpc server running on port %d\n", (int)port);
-					}
-				} else {
-					ev_report("virtio_rpc_init failed\n");
-				}
-			} else if (port > 0) {
-				ev_report("serial already serving EVRP on port %d\n", (int)port);
-			} else {
-				virtio_serial_shutdown();
-			}
+			virtio_serial_shutdown();
 		}
 		ev_report("serial id=%04x init=%d port=%d -> SERIAL_TEST %s\n",
 			(unsigned)did, (int)rc, (int)port,
