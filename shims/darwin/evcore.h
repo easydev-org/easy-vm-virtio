@@ -5,12 +5,97 @@
 #define EVCORE_H
 
 #include <IOKit/IOService.h>
+#include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOMedia.h>
+#include <IOKit/network/IOEthernetController.h>
+#include <IOKit/network/IOEthernetInterface.h>
+
+struct EvHalCtx;
+struct HalTable;
+struct BarMap;
 
 class Evcore : public IOService {
 	OSDeclareDefaultStructors(Evcore)
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+};
+
+/* virtio-blk: IOService bound to 1af4:1042 publishes an IOBlockStorageDevice nub. */
+class EvBlkDriver : public IOService {
+	OSDeclareDefaultStructors(EvBlkDriver)
+public:
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	IOReturn readWrite(bool write, UInt64 block, UInt64 nblks, IOMemoryDescriptor *buffer);
+	IOReturn flush();
+	UInt64 blockCount() const { return fCapacity; }
+	UInt32 blockSize() const { return fBlockSize; }
+	bool isReadOnly() const { return false; }
+private:
+	EvHalCtx *fCtx;
+	int fInst;
+	UInt64 fCapacity;
+	UInt32 fBlockSize;
+	IOService *fDisk;
+};
+
+class EvBlkDisk : public IOBlockStorageDevice {
+	OSDeclareDefaultStructors(EvBlkDisk)
+public:
+	bool initWithController(EvBlkDriver *controller);
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void free() APPLE_KEXT_OVERRIDE;
+	virtual IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
+	    IOStorageAttributes *attributes, IOStorageCompletion *completion) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn doSynchronize(UInt64 block, UInt64 nblks,
+	    IOStorageSynchronizeOptions options = 0) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn doEjectMedia(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn doFormatMedia(UInt64 byteCapacity) APPLE_KEXT_OVERRIDE;
+	virtual UInt32 doGetFormatCapacities(UInt64 *capacities,
+	    UInt32 capacitiesMaxCount) const APPLE_KEXT_OVERRIDE;
+	virtual char *getVendorString(void) APPLE_KEXT_OVERRIDE;
+	virtual char *getProductString(void) APPLE_KEXT_OVERRIDE;
+	virtual char *getRevisionString(void) APPLE_KEXT_OVERRIDE;
+	virtual char *getAdditionalDeviceInfoString(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn reportBlockSize(UInt64 *blockSize) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn reportEjectability(bool *isEjectable) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn reportMaxValidBlock(UInt64 *maxBlock) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn reportMediaState(bool *mediaPresent, bool *changedState = 0) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn reportRemovability(bool *isRemovable) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn reportWriteProtection(bool *isWriteProtected) APPLE_KEXT_OVERRIDE;
+private:
+	EvBlkDriver *fController;
+};
+
+/* virtio-net: IOKit Ethernet controller bound to 1af4:1041. */
+class EvNetDriver : public IOEthernetController {
+	OSDeclareDefaultStructors(EvNetDriver)
+public:
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void free() APPLE_KEXT_OVERRIDE;
+	virtual IOReturn enable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn disable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
+	virtual UInt32 outputPacket(mbuf_t m, void *param) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn getHardwareAddress(IOEthernetAddress *addr) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setPromiscuousMode(bool active) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setMulticastMode(bool active) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) APPLE_KEXT_OVERRIDE;
+	virtual const OSString *newVendorString() const APPLE_KEXT_OVERRIDE;
+	virtual const OSString *newModelString() const APPLE_KEXT_OVERRIDE;
+	virtual IOOutputQueue *createOutputQueue() APPLE_KEXT_OVERRIDE;
+private:
+	static void pollTimerAction(OSObject *owner, IOTimerEventSource *sender);
+	void pollReceive();
+	EvHalCtx *fCtx;
+	int fInst;
+	IOEthernetAddress fMAC;
+	IOEthernetInterface *fInterface;
+	IOWorkLoop *fWorkLoop;
+	IOTimerEventSource *fTimer;
+	bool fEnabled;
 };
 
 #endif

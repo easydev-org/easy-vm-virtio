@@ -20,10 +20,25 @@ KPRIV="$SDK/System/Library/Frameworks/Kernel.framework/PrivateHeaders"
 CORE_LIB="${CORE_LIB:-../../target/darwin-kernel/release/libvirtio_core.a}"
 LLD="${LLD:-ld64.lld}"
 
+# Prefer the PureDarwin family headers when present: they match the newer
+# IONetworkingFamily/IOStorageFamily binaries in the kernel image (the 10.13
+# SDK headers lack the methods those families export).
+PD_SRC="${PD_SRC:-/tmp/pd-src/src/Kernel/Extensions}"
+# merged header tree: newer family headers with the SDK's base headers as fallback
+PD_INC_DIR="${PD_INC_DIR:-/tmp/pd-headers}"
+PD_INC=()
+if [ -d "$PD_INC_DIR" ]; then
+	PD_INC=( -I"$PD_INC_DIR" )
+elif [ -d "$PD_SRC/Network/IONetworkingFamily/include" ]; then
+	PD_INC=( -I"$PD_SRC/Network/IONetworkingFamily/include" -I"$PD_SRC/Storage/IOStorageFamily/include" )
+fi
+
 CXXFLAGS=(-target x86_64-apple-darwin -mmacosx-version-min="$MIN" -fapple-kext
 	-mno-red-zone -fno-stack-protector -fno-common -fno-rtti -fno-exceptions
 	-D__APPLE__ -DKERNEL -DTARGET_OS_OSX -D__PRIVATE_SPI__
-	-nostdinc++ -isysroot "$SDK" -I"$KINC" -I"$KINC/IOKit" -I"$KPRIV"
+	-D__exported= -D__exported_hidden= -D__kpi_deprecated\(x\)=
+	-include evcore_compat.h
+	-nostdinc++ -isysroot "$SDK" "${PD_INC[@]}" -I"$KINC" -I"$KINC/IOKit" -I"$KPRIV"
 	-O2 -w)
 
 # Build the Rust core (Mach-O staticlib) if it is not there yet.
@@ -112,6 +127,11 @@ clang -target x86_64-apple-darwin -mmacosx-version-min="$MIN" -mno-red-zone \
 	-undefined dynamic_lookup -o evcore \
 	evcore.o kmod_info.o libkmod_stub.o "$CORE_LIB" \
 	-L"$SDK/usr/lib" -lSystem
+
+# Keep the raw MH_BUNDLE with its dyld bind/rebase streams: PureDarwin's
+# kc-builder links MH_BUNDLE kexts by interpreting those streams, and does
+# not process the classic LC_DYSYMTAB external/local relocation tables.
+cp evcore evcore.bundle
 
 # ld64.lld only produces an MH_BUNDLE with dyld bind opcodes; real IOKit kexts
 # (and OpenCore's injector / kmutil) are MH_KEXT_BUNDLE with classic external
