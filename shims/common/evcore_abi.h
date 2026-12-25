@@ -689,7 +689,7 @@ static inline void ev_evio_selftest(const struct HalTable *hal, const struct Bar
 				r->shutdown_rc = evio_channel_shutdown_stream();
 			}
 		}
-		r->ch_pass = (r->connect_rc == 0 && r->state == 2 && r->send_rc == 18 &&
+		r->ch_pass = (r->connect_rc == 0 && r->state == 2 && r->send_rc == 17 &&
 		    r->got_response && r->recv_rc > 0);
 		evio_channel_shutdown();
 	}

@@ -415,32 +415,38 @@ static int h_dma_alloc(void *c, size_t len, size_t align, struct DmaBuf *out) {
     (void)c;
     if (align < 4096) align = 4096;
     size_t mapsz = (len + 4095) & ~(size_t)4095;
+    if (mapsz == 0) mapsz = 4096;
     size_t total = mapsz + align;
-    void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
-    if (p == MAP_FAILED) return 0;
-    memset(p, 0, total);
-    uintptr_t aligned = ((uintptr_t)p + align - 1) & ~(align - 1);
-    /* Map the aligned address onto a fresh region so h_dma_free() can unmap exactly it. */
-    if (aligned != (uintptr_t)p) {
-        munmap(p, total);
-        p = mmap(NULL, mapsz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
+    /* The shared Rust dma_pool carves several buffers out of one 64 KiB chunk, so the
+     * pages of a raw allocation MUST be physically contiguous. Anonymous mmap pages are
+     * not guaranteed contiguous: allocate, fault every page, verify PFNs with pagemap,
+     * and retry until we get a contiguous run. */
+    for (int attempt = 0; attempt < 4096; attempt++) {
+        void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
         if (p == MAP_FAILED) return 0;
-        memset(p, 0, mapsz);
-        aligned = (uintptr_t)p;
+        memset(p, 0, total);
+        uintptr_t aligned = ((uintptr_t)p + align - 1) & ~(align - 1);
+        size_t npages = (mapsz + 4095) / 4096;
+        int pm = open("/proc/self/pagemap", O_RDONLY);
+        if (pm < 0) { munmap(p, total); return 0; }
+        int ok = 1;
+        uint64_t first_pfn = 0;
+        for (size_t i = 0; i < npages; i++) {
+            uint64_t entry = 0;
+            off_t off = (off_t)(((aligned / 4096) + i) * 8);
+            if (pread(pm, &entry, 8, off) != 8 || !(entry & (1ULL << 63))) { ok = 0; break; }
+            uint64_t pfn = entry & ((1ULL << 55) - 1);
+            if (i == 0) first_pfn = pfn;
+            else if (pfn != first_pfn + i) { ok = 0; break; }
+        }
+        close(pm);
+        if (!ok) { munmap(p, total); continue; }
+        out->virt = (uint8_t *)aligned;
+        out->dma = first_pfn * 4096 + (aligned & 0xfff);
+        out->len = len;
+        return 1;
     }
-    /* Translate the aligned virtual address to a guest physical address via pagemap. */
-    int pm = open("/proc/self/pagemap", O_RDONLY);
-    if (pm < 0) return 0;
-    uint64_t entry = 0;
-    off_t off = (off_t)((aligned / 4096) * 8);
-    ssize_t n = pread(pm, &entry, 8, off);
-    close(pm);
-    if (n != 8 || !(entry & (1ULL << 63))) return 0;
-    uint64_t pfn = entry & ((1ULL << 55) - 1);
-    out->virt = (uint8_t *)aligned;
-    out->dma = pfn * 4096 + (aligned & 0xfff);
-    out->len = len;
-    return 1;
+    return 0;
 }
 static void h_dma_free(void *c, const struct DmaBuf *b) {
     (void)c;
