@@ -104,6 +104,7 @@ struct evcore_softc {
 	int gpu_mode;
 	int snd_mode;
 	int evio_mode;
+	int rpc_evio;
 	int port;
 	struct proc *kproc;
 
@@ -1616,9 +1617,17 @@ evcore_poll_thread(void *arg)
 {
 	struct evcore_softc *sc = arg;
 
+	/* evcore attaches during autoconf, before mountroot() sets rootvnode. */
+	while (rootvnode == NULL)
+		tsleep_nsec(sc, PWAIT, "evroot", 10000000);
 	while (!sc->stopped) {
-		virtio_serial_poll();
-		(void)virtio_rpc_poll();
+		if (sc->rpc_evio) {
+			(void)evio_channel_poll();
+			(void)virtio_rpc_poll_evio();
+		} else {
+			virtio_serial_poll();
+			(void)virtio_rpc_poll();
+		}
 		if (evcore_shutdown_mode >= 0) {
 			delay(200000);
 			prsignal(initprocess, SIGUSR1);
@@ -1745,6 +1754,34 @@ evcore_alloc_dma(struct evcore_softc *sc)
 	return (0);
 }
 
+static int
+evcore_no_serial(struct evcore_softc *sc)
+{
+	int bus, dslot, func;
+	int has_serial = 0;
+
+	for (bus = 0; bus < 8 && !has_serial; bus++) {
+		for (dslot = 0; dslot < 32 && !has_serial; dslot++) {
+			for (func = 0; func < 8; func++) {
+				pcitag_t tag = pci_make_tag(sc->sc_pa.pa_pc, bus, dslot, func);
+				pcireg_t id = pci_conf_read(sc->sc_pa.pa_pc, tag, PCI_ID_REG);
+				if (PCI_VENDOR(id) == PCI_VENDOR_QUMRANET &&
+				    PCI_PRODUCT(id) == 0x1043) {
+					has_serial = 1;
+					break;
+				}
+				if (func == 0) {
+					pcireg_t hdr = pci_conf_read(sc->sc_pa.pa_pc, tag, PCI_CLASS_REG);
+					/* header type byte at 0x0e lives in CLASS_REG bits 16..23 */
+					if (((hdr >> 16) & 0x80) == 0)
+						break;
+				}
+			}
+		}
+	}
+	return (!has_serial);
+}
+
 /* ---- PCI driver ---- */
 
 static int
@@ -1863,6 +1900,37 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 	if (PCI_PRODUCT(pa->pa_id) == 0x106a) {
 		struct EvEvioTest t;
 
+		if (evcore_no_serial(sc)) {
+			rc = evio_channel_init_pci(&sc->hal, &bars);
+			if (rc != 0) {
+				printf("evcore: evio_channel_init_pci failed rc=%d\n", rc);
+				goto fail;
+			}
+			rc = evio_channel_connect(1);
+			for (i = 0; rc == 0 && i < 2000; i++) {
+				(void)evio_channel_poll();
+				if (evio_channel_state() == 2)
+					break;
+				delay(1000);
+			}
+			if (rc != 0 || evio_channel_state() != 2) {
+				printf("evcore: evio-channel connect failed rc=%d state=%d\n",
+				    rc, evio_channel_state());
+				goto fail;
+			}
+			rc = virtio_rpc_init(&evcore_ops, (const uint8_t *)"openbsd",
+			    (const uint8_t *)"fileos-openbsd-1");
+			if (rc != 0) {
+				printf("evcore: virtio_rpc_init failed rc=%d\n", rc);
+				goto fail;
+			}
+			sc->rpc_evio = 1;
+			sc->stopped = 0;
+			sc->attached = 1;
+			kthread_create_deferred(evcore_start_thread, sc);
+			printf("evcore: EVRP RPC server running on evio-channel\n");
+			return;
+		}
 		ev_evio_selftest(&sc->hal, &bars, &t);
 		if (t.ch_init_rc != 0) {
 			printf("evcore: evio_channel_init_pci failed rc=%d\n", t.ch_init_rc);
@@ -1905,6 +1973,11 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 	if (PCI_PRODUCT(pa->pa_id) == 0x106b) {
 		struct EvEvioTest t;
 
+		if (evcore_no_serial(sc)) {
+			/* evio-channel owns the shared dma_pool in RPC mode */
+			sc->evio_mode = 1;
+			return;
+		}
 		ev_evio_selftest(&sc->hal, &bars, &t);
 		if (t.shm_init_rc != 0) {
 			printf("evcore: evio_shmem_init_pci failed rc=%d\n", t.shm_init_rc);
