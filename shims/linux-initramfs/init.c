@@ -536,6 +536,15 @@ static int pump(int timeout_ms) {
     }
 }
 
+static int cmdline_has(const char *cb, const char *key) {
+    const char *p = cb;
+    size_t klen = strlen(key);
+    while ((p = strstr(p, key)) != NULL) {
+        if (p == cb || p[-1] == ' ') return 1;
+        p += klen;
+    }
+    return 0;
+}
 int main(void) {
     mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
     mount("proc", "/proc", "proc", 0, 0);
@@ -836,7 +845,7 @@ int main(void) {
                     console_write(t.pass ? "SHIM: SND_TEST PASS\n" : "SHIM: SND_TEST FAIL\n");
                     goto done;
                 }
-                if (strstr(cb, "evio=1")) {
+                if (cmdline_has(cb, "evio=1")) {
                     if (pci_open(0x106a) < 0) { console_write("SHIM: no evio-channel pci device\n"); goto done; }
                     {
                         const char *b = strrchr(pci_dir, '/');
@@ -862,7 +871,7 @@ int main(void) {
                     console_write(t.ch_pass ? "SHIM: EVIO_CHANNEL_TEST PASS\n" : "SHIM: EVIO_CHANNEL_TEST FAIL\n");
                     goto done;
                 }
-                if (strstr(cb, "evioshm=1")) {
+                if (cmdline_has(cb, "evioshm=1")) {
                     if (pci_open(0x106b) < 0) { console_write("SHIM: no evio-shmem pci device\n"); goto done; }
                     {
                         const char *b = strrchr(pci_dir, '/');
@@ -889,6 +898,78 @@ int main(void) {
                 }
             }
         }
+    }
+    int rpc_evio = 0;
+    {
+        int cfd = open("/proc/cmdline", O_RDONLY);
+        if (cfd >= 0) {
+            char cb[512]; ssize_t cn = read(cfd, cb, sizeof(cb) - 1); close(cfd);
+            if (cn > 0) { cb[cn] = 0; if (cmdline_has(cb, "rpc_evio=1")) rpc_evio = 1; }
+        }
+    }
+    if (rpc_evio) {
+        if (pci_open(0x106a) < 0) { console_write("SHIM: no evio-channel pci device\n"); goto done; }
+        {
+            const char *b = strrchr(pci_dir, '/');
+            if (b) pci_unbind(b + 1);
+        }
+        {
+            uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+            h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+        }
+        struct BarMap bev;
+        for (int i = 0; i < 6; i++) bev.bases[i] = pci_bar_base[i];
+        int erc = evio_channel_init_pci(&HAL, &bev);
+        console_write(erc == 0 ? "SHIM: evio init ok\n" : "SHIM: evio init fail\n");
+        if (erc != 0) goto done;
+        int crc = evio_channel_connect(1);
+        int estate = -1;
+        for (int i = 0; i < 2000; i++) {
+            evio_channel_poll();
+            estate = evio_channel_state();
+            if (estate == 2) break;
+            usleep(1000);
+        }
+        console_write(crc == 0 && estate == 2 ? "SHIM: evio connected\n" : "SHIM: evio connect fail\n");
+        if (estate != 2) goto done;
+        {
+            int cfd = open("/proc/cmdline", O_RDONLY);
+            if (cfd >= 0) {
+                char cb[512]; ssize_t cn = read(cfd, cb, sizeof(cb) - 1); close(cfd);
+                if (cn > 0) {
+                    cb[cn] = 0;
+                    char *t = strstr(cb, "rpc_token=");
+                    if (t) {
+                        t += 10;
+                        char tok[128]; int ti = 0;
+                        while (*t && *t != ' ' && *t != '\n' && ti < 127) tok[ti++] = *t++;
+                        tok[ti] = 0;
+                        virtio_rpc_set_token((const uint8_t *)tok);
+                    }
+                }
+            }
+        }
+        virtio_rpc_init(&RPC_OPS, (const uint8_t *)"linux", (const uint8_t *)"fileos-initramfs-1");
+        console_write("SHIM: RPC(evio) mode\n");
+        int loops = 0;
+        while (loops++ < 200000) {
+            (void)evio_channel_poll();
+            (void)virtio_rpc_poll_evio();
+            usleep(1000);
+            if (rpc_shutdown_mode >= 0) {
+                for (int i = 0; i < 200; i++) { evio_channel_poll(); usleep(1000); }
+                console_write("SHIM: RPC shutdown\n");
+                break;
+            }
+        }
+        console_write("SHIM: RPC done\n");
+        if (rpc_shutdown_mode >= 0) {
+            sync();
+            if (rpc_shutdown_mode == 2) reboot(RB_AUTOBOOT);
+            else if (rpc_shutdown_mode == 1) reboot(RB_HALT_SYSTEM);
+            else reboot(RB_POWER_OFF);
+        }
+        goto done;
     }
     size_t base = 0;
     int rc = -1;
