@@ -1579,19 +1579,6 @@ static void run_device(struct HalCtx *c, u16 did)
 		ev_report("input id=%04x name=\"%s\" has_key=%d feats=0x%llx -> INPUT_TEST %s\n",
 			(unsigned)did, r.name, r.has_key, (unsigned long long)r.feats,
 			r.pass ? "PASS" : "FAIL");
-	} else if (type == 9) {
-		struct EvP9Test r;
-		ev_p9_selftest(&sHal, &bars, &r);
-		ev_report("p9 id=%04x tag=%s ver=%d attach=%d read=%d data=%.31s -> P9_TEST %s\n",
-			(unsigned)did, r.tag, (int)r.ver_rc, (int)r.attach_rc, (int)r.read_rc,
-			r.data, r.pass ? "PASS" : "FAIL");
-	} else if (type == 8) {
-		struct EvScsiTest r;
-		ev_scsi_selftest(&sHal, &bars, "SCSI-WRITE-TEST-WINDOWS", &r);
-		ev_report("scsi id=%04x tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s -> SCSI_TEST %s\n",
-			(unsigned)did, (int)r.tur_rc, (int)r.inq_rc, (int)r.cap_rc,
-			(unsigned)r.last_lba, (unsigned)r.block_len, (int)r.write_rc,
-			(int)r.read_rc, r.data, r.pass ? "PASS" : "FAIL");
 	} else if (type == 16) {
 		struct EvGpuTest r;
 		ev_gpu_selftest(&sHal, &bars, &r);
@@ -1605,12 +1592,15 @@ static void run_device(struct HalCtx *c, u16 did)
 		ev_report("snd id=%04x streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
 			(unsigned)did, (unsigned)r.streams, (unsigned)r.direction,
 			(int)r.setup_rc, (int)r.play_rc, r.pass ? "PASS" : "FAIL");
-	} else if (type == 19) {
-		struct EvVsockTest r;
-		ev_vsock_selftest(&sHal, &bars, &r);
-		ev_report("vsock id=%04x cid=%llu state=%d send=%d recv=%d data=%.32s -> VSOCK_TEST %s\n",
-			(unsigned)did, (unsigned long long)r.guest_cid, (int)r.state,
-			(int)r.send_rc, (int)r.recv_rc, r.data, r.pass ? "PASS" : "FAIL");
+	} else if (type == 42) {
+		struct EvEvioTest r;
+		ev_evio_selftest(&sHal, &bars, &r);
+		ev_report("evio-channel id=%04x state=%d send=%d recv=%d data=%.32s -> EVIO_CHANNEL_TEST %s\n",
+			(unsigned)did, (int)r.state, (int)r.send_rc, (int)r.recv_rc, r.data,
+			r.ch_pass ? "PASS" : "FAIL");
+		ev_report("evio-shmem id=%04x base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
+			(unsigned)did, (unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
+			(int)r.shm_notify_rc, r.shm_pass ? "PASS" : "FAIL");
 	}
 	if (!sEvKeepBars)
 		unmap_bars(c);

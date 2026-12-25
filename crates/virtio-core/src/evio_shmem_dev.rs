@@ -1,0 +1,215 @@
+//! evio-shmem device driver (device type 43, PCI `1af4:106b` or MMIO) with a C ABI.
+//!
+//! The device config space gives `base` (u64 guest-physical) and `size` (u64) of a shared window
+//! that the host maps into guest memory. Queue 0 carries 24-byte `ShmemMsg` doorbell messages
+//! (`NOTIFY`, `ACK`, `SYNC`). This driver exposes the window base/size and a `notify` helper.
+
+use crate::evio_channel::{SHMEM_DEVICE_TYPE};
+use crate::evio_shmem::{MSG_LEN, OP_NOTIFY, OP_SYNC, ShmemMsg};
+use crate::features::*;
+use crate::hal::{DmaBuf, Hal};
+use crate::pci::{BarMap, VirtioPci};
+use crate::queue::SplitQueue;
+use crate::serial_dev::HalPtr;
+use crate::transport::DevTransport;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Where the evio-shmem device lives.
+#[derive(Clone, Copy)]
+pub enum ShmemTransportCfg {
+    Mmio { base: usize },
+    Pci { bars: BarMap },
+}
+
+const Q_SIZE: u16 = 16;
+
+struct ShmemState {
+    hal: HalPtr,
+    cfg: ShmemTransportCfg,
+    q: Option<SplitQueue>,
+    negotiated: u64,
+    base: u64,
+    size: u64,
+    msg_buf: Option<DmaBuf>,
+    notify_count: u32,
+}
+
+static mut SHMEM: Option<ShmemState> = None;
+static IN_USE: AtomicBool = AtomicBool::new(false);
+
+fn transport<'a>(hal: &'a HalPtr, cfg: &ShmemTransportCfg) -> Option<DevTransport<'a>> {
+    match *cfg {
+        ShmemTransportCfg::Mmio { base } => {
+            Some(DevTransport::Mmio(unsafe { crate::mmio::Mmio::probe(hal, base) }?))
+        }
+        ShmemTransportCfg::Pci { bars } => {
+            Some(DevTransport::Pci(unsafe { VirtioPci::probe(hal, bars) }?))
+        }
+    }
+}
+
+impl ShmemState {
+    fn init(&mut self) -> bool {
+        let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX;
+        let negotiated = {
+            let t = match transport(&self.hal, &self.cfg) {
+                Some(t) => t,
+                None => return false,
+            };
+            if t.device_id() != SHMEM_DEVICE_TYPE {
+                return false;
+            }
+            match t.init(wanted) {
+                Some(f) => f,
+                None => return false,
+            }
+        };
+        self.negotiated = negotiated;
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            let mut b = [0u8; 16];
+            for (i, s) in b.iter_mut().enumerate() {
+                *s = t.config_read8(i).unwrap_or(0);
+            }
+            self.base = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            self.size = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        }
+        let event_idx = negotiated & RING_EVENT_IDX != 0;
+        let q = {
+            let t = match transport(&self.hal, &self.cfg) {
+                Some(t) => t,
+                None => return false,
+            };
+            let (q, _) = match t.setup_queue(0, Q_SIZE, event_idx, &self.hal) {
+                Some(v) => v,
+                None => return false,
+            };
+            t.driver_ok();
+            q
+        };
+        self.q = Some(q);
+        let Some(mb) = (unsafe { self.hal.dma_alloc(MSG_LEN, 64) }) else {
+            return false;
+        };
+        self.msg_buf = Some(mb);
+        true
+    }
+
+    fn submit(&mut self, msg: &ShmemMsg) -> i32 {
+        let Some(mb) = self.msg_buf else { return -19 };
+        let Some(q) = self.q.as_mut() else { return -19 };
+        let enc = msg.encode();
+        unsafe {
+            core::ptr::copy_nonoverlapping(enc.as_ptr(), mb.virt, MSG_LEN);
+            self.hal.dma_sync_for_device(&mb);
+        }
+        let Some(head) = q.alloc_desc() else { return -16 };
+        q.set_desc(head, mb.dma, MSG_LEN as u32, 0, u16::MAX);
+        unsafe { q.publish(&self.hal, head) };
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.notify(0);
+        }
+        let mut spins = 0u32;
+        loop {
+            if let Some((id, _)) = self.q.as_mut().and_then(|q| q.pop_used(&self.hal)) {
+                if let Some(q) = self.q.as_mut() {
+                    q.free_chain(id as u16);
+                }
+                self.notify_count = self.notify_count.wrapping_add(1);
+                return 0;
+            }
+            spins += 1;
+            if spins > 5_000_000 {
+                return -5;
+            }
+            self.hal.delay_us(50);
+        }
+    }
+}
+
+fn with_dev<R>(f: impl FnOnce(&mut ShmemState) -> R) -> Option<R> {
+    unsafe {
+        let ptr = core::ptr::addr_of_mut!(SHMEM);
+        (*ptr).as_mut().map(f)
+    }
+}
+
+unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: ShmemTransportCfg) -> i32 {
+    if hal.is_null() || IN_USE.swap(true, Ordering::SeqCst) {
+        return -1;
+    }
+    let mut st = ShmemState {
+        hal: HalPtr(hal),
+        cfg,
+        q: None,
+        negotiated: 0,
+        base: 0,
+        size: 0,
+        msg_buf: None,
+        notify_count: 0,
+    };
+    if !st.init() {
+        IN_USE.store(false, Ordering::SeqCst);
+        return -2;
+    }
+    SHMEM = Some(st);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_init_pci(
+    hal: *const crate::hal::HalTable,
+    bars: *const BarMap,
+) -> i32 {
+    if bars.is_null() {
+        return -1;
+    }
+    init_with(hal, ShmemTransportCfg::Pci { bars: *bars })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_init(hal: *const crate::hal::HalTable, base: usize) -> i32 {
+    init_with(hal, ShmemTransportCfg::Mmio { base })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_features() -> u64 {
+    with_dev(|d| d.negotiated).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_base() -> u64 {
+    with_dev(|d| d.base).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_size() -> u64 {
+    with_dev(|d| d.size).unwrap_or(0)
+}
+
+/// C ABI: submit a NOTIFY doorbell for `[offset, offset+len)` inside the window.
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_notify(offset: u64, len: u64) -> i32 {
+    with_dev(|d| d.submit(&ShmemMsg { op: OP_NOTIFY, flags: 0, offset, len })).unwrap_or(-1)
+}
+
+/// C ABI: ask the host to sync a file-backed window.
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_sync() -> i32 {
+    with_dev(|d| d.submit(&ShmemMsg { op: OP_SYNC, flags: 0, offset: 0, len: d.size })).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_shutdown() {
+    if let Some(d) = SHMEM.take() {
+        if let Some(t) = transport(&d.hal, &d.cfg) {
+            t.reset();
+        }
+        if let Some(q) = d.q {
+            d.hal.dma_free(*q.buffer());
+        }
+        if let Some(b) = d.msg_buf {
+            d.hal.dma_free(b);
+        }
+    }
+    IN_USE.store(false, Ordering::SeqCst);
+}

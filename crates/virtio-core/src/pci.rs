@@ -132,9 +132,7 @@ pub fn virtio_device_type(pci_device_id: u32) -> Option<u32> {
         0x1001 => Some(crate::device_id::BLOCK),
         0x1002 => Some(crate::device_id::BALLOON),
         0x1003 => Some(crate::device_id::CONSOLE),
-        0x1004 => Some(crate::device_id::SCSI),
         0x1005 => Some(crate::device_id::RNG),
-        0x1009 => Some(9),
         _ => None,
     }
 }

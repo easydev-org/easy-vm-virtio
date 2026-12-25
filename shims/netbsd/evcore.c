@@ -112,11 +112,9 @@ struct evcore_softc {
 	int port;
 	int blk_mode;
 	int input_mode;
-	int p9_mode;
-	int scsi_mode;
 	int gpu_mode;
 	int snd_mode;
-	int vsock_mode;
+	int evio_mode;
 	int rng_mode;
 	int balloon_mode;
 	int net_mode;
@@ -1945,46 +1943,20 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		sc->input_mode = 1;
 		return;
 	}
-	if (did == 0x1049) {
-		struct EvP9Test t;
+	if (did == 0x106a) {
+		struct EvEvioTest t;
 
-		ev_p9_selftest(&sc->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			printf("evcore: virtio_p9_init_pci failed rc=%d\n", t.init_rc);
+		ev_evio_selftest(&sc->hal, &bars, &t);
+		if (t.ch_init_rc != 0) {
+			printf("evcore: evio_channel_init_pci failed rc=%d\n", t.ch_init_rc);
 			goto fail;
 		}
-		printf("evcore: p9 tag=%s ver=%d attach=%d read=%d data=%.31s\n",
-		    t.tag, t.ver_rc, t.attach_rc, t.read_rc, t.data);
-		printf(t.pass ? "evcore: P9_TEST PASS\n" : "evcore: P9_TEST FAIL\n");
+		printf("evcore: evio-channel state=%d send=%d recv=%d data=%.32s\n",
+		    t.state, t.send_rc, t.recv_rc, t.data);
+		printf(t.ch_pass ? "evcore: EVIO_CHANNEL_TEST PASS\n" : "evcore: EVIO_CHANNEL_TEST FAIL\n");
 		ev_unmap_bars(sc);
-		if (sc->dmamap != NULL)
-			bus_dmamap_destroy(sc->dmat, sc->dmamap);
-		cv_destroy(&sc->cv);
-		mutex_destroy(&sc->lock);
-		sc->attached = 1;
-		sc->p9_mode = 1;
-		return;
-	}
-	if (did == 0x1048) {
-		struct EvScsiTest t;
-
-		ev_scsi_selftest(&sc->hal, &bars, "SCSI-WRITE-TEST-NETBSD", &t);
-		if (t.init_rc != 0) {
-			printf("evcore: virtio_scsi_init_pci failed rc=%d\n", t.init_rc);
-			goto fail;
-		}
-		printf("evcore: scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s\n",
-		    t.tur_rc, t.inq_rc, t.cap_rc, t.last_lba, t.block_len, t.write_rc,
-		    t.read_rc, t.data);
-		printf(t.pass ? "evcore: SCSI_TEST PASS\n" : "evcore: SCSI_TEST FAIL\n");
-		ev_unmap_bars(sc);
-		if (sc->dmamap != NULL)
-			bus_dmamap_destroy(sc->dmat, sc->dmamap);
-		cv_destroy(&sc->cv);
-		mutex_destroy(&sc->lock);
-		sc->attached = 1;
-		sc->scsi_mode = 1;
-		return;
+		sc->evio_mode = 1;
+		return 0;
 	}
 	if (did == 0x1050) {
 		struct EvGpuTest t;
@@ -2026,25 +1998,20 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		sc->snd_mode = 1;
 		return;
 	}
-	if (did == 0x1053) {
-		struct EvVsockTest t;
+	if (did == 0x106b) {
+		struct EvEvioTest t;
 
-		ev_vsock_selftest(&sc->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			printf("evcore: virtio_vsock_init_pci failed rc=%d\n", t.init_rc);
+		ev_evio_selftest(&sc->hal, &bars, &t);
+		if (t.shm_init_rc != 0) {
+			printf("evcore: evio_shmem_init_pci failed rc=%d\n", t.shm_init_rc);
 			goto fail;
 		}
-		printf("evcore: vsock cid=%llu state=%d send=%d recv=%d data=%.32s\n",
-		    (unsigned long long)t.guest_cid, t.state, t.send_rc, t.recv_rc, t.data);
-		printf(t.pass ? "evcore: VSOCK_TEST PASS\n" : "evcore: VSOCK_TEST FAIL\n");
+		printf("evcore: evio-shmem base=%llx size=%llu notify=%d\n",
+		    (unsigned long long)t.shm_base, (unsigned long long)t.shm_size, t.shm_notify_rc);
+		printf(t.shm_pass ? "evcore: EVIO_SHMEM_TEST PASS\n" : "evcore: EVIO_SHMEM_TEST FAIL\n");
 		ev_unmap_bars(sc);
-		if (sc->dmamap != NULL)
-			bus_dmamap_destroy(sc->dmat, sc->dmamap);
-		cv_destroy(&sc->cv);
-		mutex_destroy(&sc->lock);
-		sc->attached = 1;
-		sc->vsock_mode = 1;
-		return;
+		sc->evio_mode = 1;
+		return 0;
 	}
 
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
@@ -2204,8 +2171,8 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 		/* Remaining virtio devices: self-test only. */
 		{
 			static const uint16_t test_ids[] = {
-				0x1044, 0x1045, 0x1048, 0x1049,
-				0x1050, 0x1052, 0x1053, 0x1059,
+				0x1044, 0x1045, 0x1050, 0x1052, 0x1059,
+				0x106a, 0x106b,
 			};
 			for (size_t i = 0; i < sizeof(test_ids) / sizeof(test_ids[0]); i++) {
 				if (evcore_find_one(test_ids[i], &pa)) {
@@ -2250,8 +2217,8 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			}
 			if (!evcore_sc.rng_mode && !evcore_sc.balloon_mode &&
 			    !evcore_sc.net_mode &&
-			    !evcore_sc.input_mode && !evcore_sc.p9_mode && !evcore_sc.scsi_mode &&
-			    !evcore_sc.gpu_mode && !evcore_sc.snd_mode && !evcore_sc.vsock_mode) {
+			    !evcore_sc.input_mode && !evcore_sc.gpu_mode &&
+			    !evcore_sc.snd_mode && !evcore_sc.evio_mode) {
 				mutex_enter(&evcore_sc.lock);
 				evcore_sc.stopped = 1;
 				cv_broadcast(&evcore_sc.cv);

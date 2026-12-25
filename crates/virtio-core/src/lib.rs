@@ -7,7 +7,7 @@
 //! - [`mmio`] — the virtio-mmio modern transport (microvm).
 //! - [`pci`] — the virtio-pci modern transport.
 //! - [`device`] — generic device state machine / feature negotiation.
-//! - [`vsock`] — virtio-vsock wire protocol.
+//! - [`evio_channel`] — private easy-virtio channel wire protocol.
 //! - [`serial`] — virtio-serial/console wire protocol.
 //! - [`blk`] — virtio-blk wire protocol and [`blk_dev`] device driver.
 //! - [`rpc`] — a private (non-virtio-spec) host↔guest command protocol that can replace a
@@ -36,6 +36,7 @@ pub mod queue;
 pub mod rpc;
 pub mod rpc_server;
 pub mod serial_rpc;
+pub mod evio_channel_rpc;
 pub mod transport;
 pub mod serial;
 pub mod serial_dev;
@@ -45,14 +46,12 @@ pub mod blk;
 pub mod blk_dev;
 pub mod rng;
 pub mod rng_dev;
-pub mod vsock;
-pub mod vsock_dev;
 pub mod input;
 pub mod input_dev;
-pub mod p9;
-pub mod p9_dev;
-pub mod scsi;
-pub mod scsi_dev;
+pub mod evio_channel;
+pub mod evio_channel_dev;
+pub mod evio_shmem;
+pub mod evio_shmem_dev;
 pub mod gpu;
 pub mod gpu_dev;
 pub mod snd;
@@ -65,14 +64,14 @@ pub mod device_id {
     pub const CONSOLE: u32 = 3;
     pub const RNG: u32 = 4;
     pub const BALLOON: u32 = 5;
-    pub const SCSI: u32 = 8;
-    pub const P9: u32 = 9;
     pub const GPU: u32 = 16;
     pub const INPUT: u32 = 18;
-    pub const SOCKET: u32 = 19;
     pub const SND: u32 = 25;
-    pub const FS: u32 = 26;
     pub const SERIAL: u32 = 3;
+    /// Private easy-virtio channel device (PCI 1af4:106a).
+    pub const EVIO_CHANNEL: u32 = 42;
+    /// Private easy-virtio shared-memory device (PCI 1af4:106b).
+    pub const EVIO_SHMEM: u32 = 43;
 }
 
 /// Common virtio feature bits.

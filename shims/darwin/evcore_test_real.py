@@ -48,12 +48,6 @@ with open(blk, 'wb') as f:
     f.write(mbr)
     f.truncate(4 * 1024 * 1024)
 
-share = work / 'share'
-share.mkdir()
-(share / 'hello.txt').write_text('hello from 9p host\n')
-scsi = work / 'scsi.raw'
-with open(scsi, 'wb') as f:
-    f.truncate(4 * 1024 * 1024)
 
 # Host end of the virtio-serial port: QEMU only sends PORT_OPEN after a client
 # connects, which the kext waits for (port > 0).
@@ -65,39 +59,17 @@ ls.listen(1)
 CPU = ("Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,-pdpe1gb,"
        "+invtsc,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+fma,+bmi1,+bmi2,+smep,+xsave,"
        "+xsaveopt,+xgetbv1,+movbe,+rdrand,check")
-which = os.environ.get('EVCORE_EXTRA', 'input,p9,scsi,gpu,snd').split(',')
+which = os.environ.get('EVCORE_EXTRA', 'input,gpu,snd').split(',')
 if os.environ.get('EVCORE_OLDONLY') == '1':
     which = []
 extra_devs = []
 if 'input' in which:
     extra_devs += ["-device", "virtio-keyboard-pci,disable-legacy=on"]
-if 'p9' in which:
-    extra_devs += ["-fsdev", "local,path=%s,security_model=none,id=p9dev" % share,
-                   "-device", "virtio-9p-pci-non-transitional,fsdev=p9dev,mount_tag=evtest"]
-if 'scsi' in which:
-    extra_devs += ["-device", "virtio-scsi-pci-non-transitional,id=scsi0",
-                   "-drive", "file=%s,if=none,format=raw,id=sd0" % scsi,
-                   "-device", "scsi-hd,drive=sd0,bus=scsi0.0"]
 if 'gpu' in which:
     extra_devs += ["-device", "virtio-gpu-pci,disable-legacy=on"]
 if 'snd' in which:
     extra_devs += ["-audiodev", "none,id=a0",
                    "-device", "virtio-sound-pci,audiodev=a0,disable-legacy=on"]
-vsock_backend = None
-machine = "q35,accel=kvm,vmport=off"
-if 'vsock' in which:
-    vsock_sock = work / 'vsock.sock'
-    cands = [pathlib.Path(os.environ['EVCORE_VSOCK_BACKEND'])] if os.environ.get('EVCORE_VSOCK_BACKEND') else []
-    cands += [pathlib.Path(__file__).resolve().parent.parent / 'linux-initramfs' / 'vhost_user_vsock.py',
-              pathlib.Path('/tmp/vhost_user_vsock.py')]
-    backend = next((c for c in cands if c.exists()), cands[-1])
-    vsock_backend = subprocess.Popen([sys.executable, str(backend), str(vsock_sock)],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1)
-    machine += ",memory-backend=mem"
-    extra_devs += ["-object", "memory-backend-memfd,id=mem,size=12288M,share=on",
-                   "-chardev", "socket,id=v0,path=%s,server=off" % vsock_sock,
-                   "-device", "vhost-user-vsock-pci-non-transitional,chardev=v0"]
 cmd = ["qemu-system-x86_64", "-machine", machine, "-m", "12288",
        "-cpu", CPU, "-smp", "4,sockets=1,dies=1,cores=4,threads=1",
        "-drive", "if=pflash,format=raw,readonly=on,file=%s" % rom,
@@ -142,8 +114,7 @@ threading.Thread(target=acceptor, daemon=True).start()
 
 keys = ['BLK_TEST PASS', 'RNG_TEST PASS', 'BALLOON_TEST PASS',
         'NET_TEST PASS', 'SERIAL_TEST PASS']
-KMAP = {'input': 'INPUT_TEST PASS', 'p9': 'P9_TEST PASS', 'scsi': 'SCSI_TEST PASS',
-        'gpu': 'GPU_TEST PASS', 'snd': 'SND_TEST PASS', 'vsock': 'VSOCK_TEST PASS'}
+KMAP = {'input': 'INPUT_TEST PASS', 'gpu': 'GPU_TEST PASS', 'snd': 'SND_TEST PASS'}
 keys += [KMAP[w] for w in which]
 ok = False
 try:
@@ -169,11 +140,6 @@ finally:
         ls.close()
     except Exception:
         pass
-    if vsock_backend is not None:
-        try:
-            vsock_backend.terminate()
-        except Exception:
-            pass
 
 text = ser.read_bytes().decode('latin-1', errors='replace') if ser.exists() else ''
 for line in text.replace('\r', '\n').splitlines():

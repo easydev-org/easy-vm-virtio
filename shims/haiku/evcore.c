@@ -758,18 +758,6 @@ run_device(struct HalCtx *c, const pci_info *info)
 		report("input name=\"%s\" has_key=%d feats=0x%llx -> INPUT_TEST %s\n",
 			r.name, r.has_key, (unsigned long long)r.feats,
 			r.pass ? "PASS" : "FAIL");
-	} else if (type == 9) {
-		struct EvP9Test r;
-		ev_p9_selftest(&sHal, &bars, &r);
-		report("p9 tag=%s ver=%d attach=%d read=%d data=%.31s -> P9_TEST %s\n",
-			r.tag, r.ver_rc, r.attach_rc, r.read_rc, r.data,
-			r.pass ? "PASS" : "FAIL");
-	} else if (type == 8) {
-		struct EvScsiTest r;
-		ev_scsi_selftest(&sHal, &bars, "SCSI-WRITE-TEST-HAIKU", &r);
-		report("scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s -> SCSI_TEST %s\n",
-			r.tur_rc, r.inq_rc, r.cap_rc, r.last_lba, r.block_len,
-			r.write_rc, r.read_rc, r.data, r.pass ? "PASS" : "FAIL");
 	} else if (type == 16) {
 		struct EvGpuTest r;
 		ev_gpu_selftest(&sHal, &bars, &r);
@@ -782,12 +770,17 @@ run_device(struct HalCtx *c, const pci_info *info)
 		report("snd streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
 			r.streams, r.direction, r.setup_rc, r.play_rc,
 			r.pass ? "PASS" : "FAIL");
-	} else if (type == 19) {
-		struct EvVsockTest r;
-		ev_vsock_selftest(&sHal, &bars, &r);
-		report("vsock cid=%llu state=%d send=%d recv=%d data=%.32s -> VSOCK_TEST %s\n",
-			(unsigned long long)r.guest_cid, r.state, r.send_rc, r.recv_rc,
-			r.data, r.pass ? "PASS" : "FAIL");
+	} else if (type == 42) {
+		struct EvEvioTest r;
+		ev_evio_selftest(&sHal, &bars, &r);
+		report("evio-channel state=%d send=%d recv=%d data=%.32s -> EVIO_CHANNEL_TEST %s\n",
+			r.state, r.send_rc, r.recv_rc, r.data, r.ch_pass ? "PASS" : "FAIL");
+	} else if (type == 43) {
+		struct EvEvioTest r;
+		ev_evio_selftest(&sHal, &bars, &r);
+		report("evio-shmem base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
+			(unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
+			r.shm_notify_rc, r.shm_pass ? "PASS" : "FAIL");
 	}
 }
 

@@ -101,11 +101,9 @@ struct evcore_softc {
 	int balloon_mode;
 	int net_mode;
 	int input_mode;
-	int p9_mode;
-	int scsi_mode;
 	int gpu_mode;
 	int snd_mode;
-	int vsock_mode;
+	int evio_mode;
 	int port;
 	struct proc *kproc;
 
@@ -1862,34 +1860,19 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		sc->input_mode = 1;
 		return;
 	}
-	if (PCI_PRODUCT(pa->pa_id) == 0x1049) {
-		struct EvP9Test t;
+	if (PCI_PRODUCT(pa->pa_id) == 0x106a) {
+		struct EvEvioTest t;
 
-		ev_p9_selftest(&sc->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			printf("evcore: virtio_p9_init_pci failed rc=%d\n", t.init_rc);
+		ev_evio_selftest(&sc->hal, &bars, &t);
+		if (t.ch_init_rc != 0) {
+			printf("evcore: evio_channel_init_pci failed rc=%d\n", t.ch_init_rc);
 			goto fail;
 		}
-		printf("evcore: p9 tag=%s ver=%d attach=%d read=%d data=%.31s\n",
-		    t.tag, t.ver_rc, t.attach_rc, t.read_rc, t.data);
-		printf(t.pass ? "evcore: P9_TEST PASS\n" : "evcore: P9_TEST FAIL\n");
-		sc->p9_mode = 1;
-		return;
-	}
-	if (PCI_PRODUCT(pa->pa_id) == 0x1048) {
-		struct EvScsiTest t;
-
-		ev_scsi_selftest(&sc->hal, &bars, "SCSI-WRITE-TEST-OPENBSD", &t);
-		if (t.init_rc != 0) {
-			printf("evcore: virtio_scsi_init_pci failed rc=%d\n", t.init_rc);
-			goto fail;
-		}
-		printf("evcore: scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s\n",
-		    t.tur_rc, t.inq_rc, t.cap_rc, t.last_lba, t.block_len, t.write_rc,
-		    t.read_rc, t.data);
-		printf(t.pass ? "evcore: SCSI_TEST PASS\n" : "evcore: SCSI_TEST FAIL\n");
-		sc->scsi_mode = 1;
-		return;
+		printf("evcore: evio-channel state=%d send=%d recv=%d data=%.32s\n",
+		    t.state, t.send_rc, t.recv_rc, t.data);
+		printf(t.ch_pass ? "evcore: EVIO_CHANNEL_TEST PASS\n" : "evcore: EVIO_CHANNEL_TEST FAIL\n");
+		sc->evio_mode = 1;
+		return 0;
 	}
 	if (PCI_PRODUCT(pa->pa_id) == 0x1050) {
 		struct EvGpuTest t;
@@ -1919,19 +1902,19 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		sc->snd_mode = 1;
 		return;
 	}
-	if (PCI_PRODUCT(pa->pa_id) == 0x1053) {
-		struct EvVsockTest t;
+	if (PCI_PRODUCT(pa->pa_id) == 0x106b) {
+		struct EvEvioTest t;
 
-		ev_vsock_selftest(&sc->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			printf("evcore: virtio_vsock_init_pci failed rc=%d\n", t.init_rc);
+		ev_evio_selftest(&sc->hal, &bars, &t);
+		if (t.shm_init_rc != 0) {
+			printf("evcore: evio_shmem_init_pci failed rc=%d\n", t.shm_init_rc);
 			goto fail;
 		}
-		printf("evcore: vsock cid=%llu state=%d send=%d recv=%d data=%.32s\n",
-		    (unsigned long long)t.guest_cid, t.state, t.send_rc, t.recv_rc, t.data);
-		printf(t.pass ? "evcore: VSOCK_TEST PASS\n" : "evcore: VSOCK_TEST FAIL\n");
-		sc->vsock_mode = 1;
-		return;
+		printf("evcore: evio-shmem base=%llx size=%llu notify=%d\n",
+		    (unsigned long long)t.shm_base, (unsigned long long)t.shm_size, t.shm_notify_rc);
+		printf(t.shm_pass ? "evcore: EVIO_SHMEM_TEST PASS\n" : "evcore: EVIO_SHMEM_TEST FAIL\n");
+		sc->evio_mode = 1;
+		return 0;
 	}
 
 	rc = virtio_serial_init_pci(&sc->hal, &bars);

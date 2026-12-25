@@ -91,11 +91,9 @@ struct evcore_state {
 	int poll_exited;
 	int blk_mode;
 	int input_mode;
-	int p9_mode;
-	int scsi_mode;
 	int gpu_mode;
 	int snd_mode;
-	int vsock_mode;
+	int evio_mode;
 	int rng_mode;
 	int balloon_mode;
 	int port;
@@ -1813,45 +1811,19 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
 	}
-	if (did == 0x1049) {
-		struct EvP9Test t;
+	if (did == 0x106a) {
+		struct EvEvioTest t;
 
-		ev_p9_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_p9_init_pci failed rc=%d", t.init_rc);
+		ev_evio_selftest(&st->hal, &bars, &t);
+		if (t.ch_init_rc != 0) {
+			dev_err(dip, CE_WARN, "evio_channel_init_pci failed rc=%d", t.ch_init_rc);
 			goto fail;
 		}
-		dev_err(dip, CE_NOTE, "p9 tag=%s ver=%d attach=%d read=%d data=%.31s",
-		    t.tag, t.ver_rc, t.attach_rc, t.read_rc, t.data);
-		dev_err(dip, CE_NOTE, t.pass ? "P9_TEST PASS" : "P9_TEST FAIL");
+		dev_err(dip, CE_NOTE, "evio-channel state=%d send=%d recv=%d data=%.32s",
+		    t.state, t.send_rc, t.recv_rc, t.data);
+		dev_err(dip, CE_NOTE, t.ch_pass ? "EVIO_CHANNEL_TEST PASS" : "EVIO_CHANNEL_TEST FAIL");
 		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->p9_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
-		return (DDI_SUCCESS);
-	}
-	if (did == 0x1048) {
-		struct EvScsiTest t;
-
-		ev_scsi_selftest(&st->hal, &bars, "SCSI-WRITE-TEST-ILLUMOS", &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_scsi_init_pci failed rc=%d", t.init_rc);
-			goto fail;
-		}
-		dev_err(dip, CE_NOTE, "scsi tur=%d inq=%d cap=%d lba=%u bs=%u wr=%d rd=%d data=%.24s",
-		    t.tur_rc, t.inq_rc, t.cap_rc, t.last_lba, t.block_len, t.write_rc,
-		    t.read_rc, t.data);
-		dev_err(dip, CE_NOTE, t.pass ? "SCSI_TEST PASS" : "SCSI_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->scsi_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
+		st->evio_mode = 1;
 		return (DDI_SUCCESS);
 	}
 	if (did == 0x1050) {
@@ -1894,24 +1866,19 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
 	}
-	if (did == 0x1053) {
-		struct EvVsockTest t;
+	if (did == 0x106b) {
+		struct EvEvioTest t;
 
-		ev_vsock_selftest(&st->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			dev_err(dip, CE_WARN, "virtio_vsock_init_pci failed rc=%d", t.init_rc);
+		ev_evio_selftest(&st->hal, &bars, &t);
+		if (t.shm_init_rc != 0) {
+			dev_err(dip, CE_WARN, "evio_shmem_init_pci failed rc=%d", t.shm_init_rc);
 			goto fail;
 		}
-		dev_err(dip, CE_NOTE, "vsock cid=%llu state=%d send=%d recv=%d data=%.32s",
-		    (unsigned long long)t.guest_cid, t.state, t.send_rc, t.recv_rc, t.data);
-		dev_err(dip, CE_NOTE, t.pass ? "VSOCK_TEST PASS" : "VSOCK_TEST FAIL");
+		dev_err(dip, CE_NOTE, "evio-shmem base=%llx size=%llu notify=%d",
+		    (unsigned long long)t.shm_base, (unsigned long long)t.shm_size, t.shm_notify_rc);
+		dev_err(dip, CE_NOTE, t.shm_pass ? "EVIO_SHMEM_TEST PASS" : "EVIO_SHMEM_TEST FAIL");
 		ev_unmap_bars(st);
-		ev_free_dma(st);
-		pci_config_teardown(&st->pci_h);
-		st->vsock_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
-		mutex_exit(&evcore_attach_lock);
+		st->evio_mode = 1;
 		return (DDI_SUCCESS);
 	}
 
@@ -1979,15 +1946,13 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 	if (st->blk_mode)
 		evblk_detach(st);
 	if (st->blk_mode || st->rng_mode || st->balloon_mode ||
-	    st->input_mode || st->p9_mode || st->scsi_mode || st->gpu_mode ||
-	    st->snd_mode || st->vsock_mode) {
+	    st->input_mode || st->gpu_mode ||
+	    st->snd_mode || st->evio_mode) {
 		st->blk_mode = 0;
 		st->input_mode = 0;
-		st->p9_mode = 0;
-		st->scsi_mode = 0;
 		st->gpu_mode = 0;
 		st->snd_mode = 0;
-		st->vsock_mode = 0;
+		st->evio_mode = 0;
 		st->rng_mode = 0;
 		st->balloon_mode = 0;
 		evcore_ndev--;
