@@ -1710,9 +1710,13 @@ fn main() {
         std::process::exit(if all_pass { 0 } else { 1 });
     }
     let devs = scan_pci();
+    let mut rpc_evio = false;
     let dev = match devs.iter().copied().find(|d| d.device_id == 0x1043) {
         Some(d) => d,
-        None => { eprintln!("evcore-redox: no virtio-serial device"); std::process::exit(1); }
+        None => match devs.iter().copied().find(|d| d.device_id == 0x106a) {
+            Some(d) => { rpc_evio = true; d }
+            None => { eprintln!("evcore-redox: no virtio-serial or evio-channel device"); std::process::exit(1); }
+        }
     };
     let ctx = Box::new(HalCtx { bus: dev.bus, dev: dev.dev, func: dev.func });
     let ctx_ptr = Box::into_raw(ctx);
@@ -1722,16 +1726,31 @@ fn main() {
     if !map_bars(c, &dev, &mut bars) { eprintln!("evcore-redox: BAR map failed"); std::process::exit(1); }
     let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
     unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
-    let rc = unsafe { virtio_core::serial_dev::virtio_serial_init_pci(&hal, &bars) };
-    if rc != 0 { eprintln!("evcore-redox: serial init rc={}", rc); std::process::exit(1); }
     let mut port = -1;
-    for _ in 0..2000 {
-        unsafe { virtio_core::serial_dev::virtio_serial_poll() };
-        port = unsafe { virtio_core::serial_dev::virtio_serial_port() };
-        if port > 0 { break; }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    if rpc_evio {
+        let rc = unsafe { virtio_core::evio_channel_dev::evio_channel_init_pci(&hal, &bars) };
+        if rc != 0 { eprintln!("evcore-redox: evio_channel_init_pci rc={}", rc); std::process::exit(1); }
+        let rc = unsafe { virtio_core::evio_channel_dev::evio_channel_connect(1) };
+        if rc != 0 { eprintln!("evcore-redox: evio_channel_connect rc={}", rc); std::process::exit(1); }
+        let mut state = -1;
+        for _ in 0..2000 {
+            unsafe { virtio_core::evio_channel_dev::evio_channel_poll() };
+            state = unsafe { virtio_core::evio_channel_dev::evio_channel_state() };
+            if state == 2 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if state != 2 { eprintln!("evcore-redox: evio-channel connect failed state={}", state); std::process::exit(1); }
+    } else {
+        let rc = unsafe { virtio_core::serial_dev::virtio_serial_init_pci(&hal, &bars) };
+        if rc != 0 { eprintln!("evcore-redox: serial init rc={}", rc); std::process::exit(1); }
+        for _ in 0..2000 {
+            unsafe { virtio_core::serial_dev::virtio_serial_poll() };
+            port = unsafe { virtio_core::serial_dev::virtio_serial_port() };
+            if port > 0 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if port <= 0 { eprintln!("evcore-redox: no serial port"); std::process::exit(1); }
     }
-    if port <= 0 { eprintln!("evcore-redox: no serial port"); std::process::exit(1); }
     let table = FileOpsTable {
         ctx: core::ptr::null_mut(),
         read_file: ops_read_file,
@@ -1749,7 +1768,11 @@ fn main() {
         let ops = &EVRP_OPS.lock().unwrap().as_ref().unwrap().0 as *const FileOpsTable;
         serial_rpc::virtio_rpc_init(ops, b"redox\0".as_ptr(), b"fileos-redox-1\0".as_ptr());
     }
-    eprintln!("evcore-redox: EVRP server running on port {}", port);
+    if rpc_evio {
+        eprintln!("evcore-redox: EVRP server running on evio-channel");
+    } else {
+        eprintln!("evcore-redox: EVRP server running on port {}", port);
+    }
     let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal);
     start_schemes(blk_cfg, net_cfg);
     loop {
@@ -1757,8 +1780,13 @@ fn main() {
             let _g = CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             CUR_PCI.with(|c| c.set(0));
             unsafe {
-                virtio_core::serial_dev::virtio_serial_poll();
-                let _ = serial_rpc::virtio_rpc_poll();
+                if rpc_evio {
+                    let _ = virtio_core::evio_channel_dev::evio_channel_poll();
+                    let _ = virtio_core::evio_channel_rpc::virtio_rpc_poll_evio();
+                } else {
+                    virtio_core::serial_dev::virtio_serial_poll();
+                    let _ = serial_rpc::virtio_rpc_poll();
+                }
             }
         }
         if let Some(mode) = SHUTDOWN_MODE.lock().unwrap().take() {
