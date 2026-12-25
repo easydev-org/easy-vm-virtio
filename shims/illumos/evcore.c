@@ -94,6 +94,7 @@ struct evcore_state {
 	int gpu_mode;
 	int snd_mode;
 	int evio_mode;
+	int rpc_evio;
 	int rng_mode;
 	int balloon_mode;
 	int port;
@@ -123,6 +124,22 @@ static void evblk_detach(struct evcore_state *st);
 static int evcore_ndev;
 /* Serialises attach()/detach(): devfsadm and add_drv can probe/attach concurrently. */
 static kmutex_t evcore_attach_lock;
+
+static int
+evcore_prop_int(dev_info_t *dip, const char *name, int def)
+{
+	int *vals = NULL;
+	uint_t n = 0;
+	int v = def;
+
+	if (ddi_prop_lookup_int_array(DDI_DEV_T_ANY, dip, DDI_PROP_DONTPASS,
+	    name, &vals, &n) == DDI_PROP_SUCCESS) {
+		if (n > 0)
+			v = vals[0];
+		ddi_prop_free(vals);
+	}
+	return (v);
+}
 
 static struct evcore_state *
 ev_from_hal(void *ctx)
@@ -1447,8 +1464,13 @@ evcore_poll_loop(void *arg)
 			break;
 		}
 		mutex_exit(&st->lock);
-		virtio_serial_poll();
-		(void) virtio_rpc_poll();
+		if (st->rpc_evio) {
+			(void) evio_channel_poll();
+			(void) virtio_rpc_poll_evio();
+		} else {
+			virtio_serial_poll();
+			(void) virtio_rpc_poll();
+		}
 		if (evcore_shutdown_mode >= 0) {
 			delay(drv_usectohz(200000));
 			if (evcore_shutdown_mode == 2)
@@ -1814,6 +1836,42 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	if (did == 0x106a) {
 		struct EvEvioTest t;
 
+		if (evcore_prop_int(dip, "rpc_evio", 0) != 0) {
+			rc = evio_channel_init_pci(&st->hal, &bars);
+			if (rc != 0) {
+				dev_err(dip, CE_WARN, "evio_channel_init_pci failed rc=%d", rc);
+				goto fail;
+			}
+			rc = evio_channel_connect(1);
+			for (i = 0; rc == 0 && i < 2000; i++) {
+				(void) evio_channel_poll();
+				if (evio_channel_state() == 2)
+					break;
+				drv_usecwait(1000);
+			}
+			if (rc != 0 || evio_channel_state() != 2) {
+				dev_err(dip, CE_WARN, "evio-channel connect failed rc=%d state=%d",
+				    rc, evio_channel_state());
+				goto fail;
+			}
+			rc = virtio_rpc_init(&evcore_ops, (const uint8_t *)"illumos",
+			    (const uint8_t *)"fileos-illumos-1");
+			if (rc != 0) {
+				dev_err(dip, CE_WARN, "virtio_rpc_init failed rc=%d", rc);
+				goto fail;
+			}
+			st->rpc_evio = 1;
+			if (evcore_start_poll(st) != 0) {
+				dev_err(dip, CE_WARN, "evcore_start_poll failed");
+				goto fail;
+			}
+			st->attached = 1;
+			evcore_ndev++;
+			ddi_report_dev(dip);
+			dev_err(dip, CE_NOTE, "EVRP RPC server running on evio-channel");
+			mutex_exit(&evcore_attach_lock);
+			return (DDI_SUCCESS);
+		}
 		ev_evio_selftest(&st->hal, &bars, &t);
 		if (t.ch_init_rc != 0) {
 			dev_err(dip, CE_WARN, "evio_channel_init_pci failed rc=%d", t.ch_init_rc);
@@ -1870,6 +1928,15 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	if (did == 0x106b) {
 		struct EvEvioTest t;
 
+		if (evcore_prop_int(dip, "rpc_evio", 0) != 0) {
+			/* evio-channel owns the shared dma_pool in RPC mode */
+			ev_unmap_bars(st);
+			ev_free_dma(st);
+			pci_config_teardown(&st->pci_h);
+			st->evio_mode = 1;
+			mutex_exit(&evcore_attach_lock);
+			return (DDI_SUCCESS);
+		}
 		ev_evio_selftest(&st->hal, &bars, &t);
 		if (t.shm_init_rc != 0) {
 			dev_err(dip, CE_WARN, "evio_shmem_init_pci failed rc=%d", t.shm_init_rc);
