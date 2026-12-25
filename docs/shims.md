@@ -52,10 +52,10 @@ core 实现 11 个 virtio 1.0+ 设备驱动，均通过 C ABI 暴露给各 OS sh
 | 设备 | 文件 | C ABI | 说明 |
 |---|---|---|---|
 | virtio-serial/console (id 3) | `serial.rs` / `serial_dev.rs` / `serial_rpc.rs` | `virtio_serial_init[_pci]` / `poll` / `read` / `write` / `port` / `shutdown`，`virtio_rpc_init` / `virtio_rpc_poll` | 多 port、EVRP 文件 RPC；已接入全部 10 个 shim |
-| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown`；多实例 `virtio_blk_alloc_inst` / `init_pci_inst` / `read_inst` / `write_inst` / `flush_inst` / `capacity_inst` / `block_size_inst` / `shutdown_inst` | 3 描述符链 `[req][data][status]`，同步轮询完成；最多 4 个实例；Linux（blk-mq `/dev/evblkN`）、FreeBSD（GEOM `g_disk` `/dev/evblkN`）、NetBSD（`dk(4)` `/dev/evblkNd`）、OpenBSD（`struct disk` + `bdevsw` `/dev/evblkN`）、DragonFly（`disk_create`/`dev_ops` `/dev/evblkN`）、illumos（`cb_ops` 块设备 `/dev/evblkN`）、Haiku（legacy block hooks `/dev/disk/virtual/evblk/N/raw`）已作为 OS 真实块设备注册，其余 shim 仍为自测 |
+| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown`；多实例 `virtio_blk_alloc_inst` / `init_pci_inst` / `read_inst` / `write_inst` / `flush_inst` / `capacity_inst` / `block_size_inst` / `shutdown_inst` | 3 描述符链 `[req][data][status]`，同步轮询完成；最多 4 个实例；Linux（blk-mq `/dev/evblkN`）、FreeBSD（GEOM `g_disk` `/dev/evblkN`）、NetBSD（`dk(4)` `/dev/evblkNd`）、OpenBSD（`struct disk` + `bdevsw` `/dev/evblkN`）、DragonFly（`disk_create`/`dev_ops` `/dev/evblkN`）、illumos（`cb_ops` 块设备 `/dev/evblkN`）、Haiku（legacy block hooks `/dev/disk/virtual/evblk/N/raw`）、Redox（v2 scheme `/scheme/disk.evblk`）、Darwin（IOKit `IOBlockStorageDevice` → `/dev/disk*`/`/dev/rdisk*`）已作为 OS 真实块设备注册，其余 shim 仍为自测 |
 | virtio-rng (id 4) | `rng.rs` / `rng_dev.rs` | `virtio_rng_init[_pci]` / `read` / `features` / `shutdown` | 单队列（8 项）、单 device-writable 描述符（最多 64 字节/次），同步轮询完成；已接入全部 6 OS shim 并 QEMU 验证 |
 | virtio-balloon (id 5) | `balloon.rs` / `balloon_dev.rs` | `virtio_balloon_init[_pci]` / `features` / `num_pages` / `actual` / `config_actual` / `inflate` / `deflate` / `shutdown` | inflateq(0) + deflateq(1) 各 8 项，PFN 数组 device-readable 提交，同步轮询完成并维护配置空间 `actual`（偏移 4）；已接入全部 6 OS shim 并 QEMU 验证 |
-| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown`；多实例 `virtio_net_alloc_inst` / `init_pci_inst` / `mac_inst` / `link_up_inst` / `tx_inst` / `rx_inst` / `shutdown_inst` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；最多 4 个实例；Linux（`net_device` `evnetN`）、FreeBSD（`ifnet` `evnetN`）、NetBSD（`ifnet` `evnet0`）、OpenBSD（`arpcom`/`ifnet` `evnetN`）、DragonFly（`ifnet` `evnetN`）、Haiku（legacy ethernet `/dev/net/evnet`）已作为 OS 真实网卡注册，其余 shim 仍为自测 |
+| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown`；多实例 `virtio_net_alloc_inst` / `init_pci_inst` / `mac_inst` / `link_up_inst` / `tx_inst` / `rx_inst` / `shutdown_inst` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；最多 4 个实例；Linux（`net_device` `evnetN`）、FreeBSD（`ifnet` `evnetN`）、NetBSD（`ifnet` `evnet0`）、OpenBSD（`arpcom`/`ifnet` `evnetN`）、DragonFly（`ifnet` `evnetN`）、Haiku（legacy ethernet `/dev/net/evnet`）、Redox（v2 scheme `/scheme/network.evnet`，`smolnetd` 自动发现）、Darwin（IOKit `IOEthernetController` → `en0`）已作为 OS 真实网卡注册，其余 shim 仍为自测 |
 | virtio-input (id 18) | `input.rs` / `input_dev.rs` | `virtio_input_init[_pci]` / `features` / `name` / `devids` / `evbits` / `absinfo` / `read` / `wait` / `shutdown` | eventq(0) 8×64B 缓冲；配置空间 select/size/data 读取 name/ids/EV_BITS/ABS_INFO；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
 | virtio-9p (id 9) | `p9.rs` / `p9_dev.rs` | `virtio_p9_init[_pci]` / `features` / `tag` / `fid` / `version` / `attach` / `walk` / `lopen` / `read` / `write` / `getattr` / `clunk` / `readdir` / `statfs` / `shutdown` | 9P2000.L over 单 virtqueue(0) `[out frame][in buffer]`；Tgetattr mask 是 u64；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
 | virtio-scsi (id 8) | `scsi.rs` / `scsi_dev.rs` | `virtio_scsi_init[_pci]` / `features` / `command` / `test_unit_ready` / `inquiry` / `read_capacity` / `read10` / `write10` / `sync_cache` / `last_resp` / `shutdown` | **requestq 是队列 2**（0=controlq，1=eventq）；链顺序 data-out: `[req][data][resp]`，data-in: `[req][resp][data]`；LUN[0]=1；CDB/sense 默认 32/96；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
@@ -182,6 +182,11 @@ Redox 的驱动是用户态进程，`shims/redox` 是一个链接共享 Rust cor
   `evcore` 或 `evcore selftest [blk|rng|balloon|net|serial|input|p9|scsi|gpu|snd|vsock]` 运行自测；
 - 自动扫描 `1af4:1040..107f` 的所有 virtio PCI 设备，调用 core 的
   `virtio_{blk,rng,balloon,net,serial,input,p9,scsi,gpu,snd,vsock}_init_pci` 并跑统一自测。
+- 同时把 virtio-blk 注册为真实 v2 scheme `/scheme/disk.evblk`（目录 + `0` 整盘节点，实现
+  Open/Close/Read/Write/Fsize/Fstat/Fstatvfs/Fpath/Fsync/Fcntl/Fevent/Cancel，经
+  `virtio_blk_*_inst` 读写），把 virtio-net 注册为 `/scheme/network.evnet`（`mac` 节点 +
+  根节点数据帧，经 `virtio_net_*_inst` 收发）；`smolnetd` 会自动发现 `network.evnet`。
+  共享 core/DMA pool 用全局 `CORE_LOCK` + thread-local `CUR_PCI` 串行化。
 
 ```sh
 cd shims/redox && REDOXLIBS=/path/to/redoxlibs ./build.sh   # -> ./evcore
@@ -241,9 +246,12 @@ PureDarwin 没有 DriverKit 运行时（镜像里只有 91 个 `.kext`，没有 
   kIODirectionInOut | kIOMemoryPhysicallyContiguous, ...)` + `getPhysicalAddress()`；
 - 时间：`clock_get_uptime()` / `IODelay()`。
 
-`start()` 中按设备类型调用共享 core 的 `virtio_{blk,rng,balloon,net,serial}_init_pci` 并跑统一自测，
-结果用 `IOLog()` 输出（`evcore: ... -> BLK_TEST PASS` 等），同时镜像到 COM1
-（`EVCORE_REPORT_BEGIN..END`）；COM1 写入由 `IOLockAlloc()` 分配的锁串行化。
+`Evcore`（1043）启动 EVRP；`EvBlkDriver`（1042）注册真实 `IOBlockStorageDevice`（`/dev/disk*`、
+`/dev/rdisk*`，整块读走 `virtio_blk_*_inst`）并挂载 `EvBlkDisk`；`EvNetDriver`（1041）注册真实
+`IOEthernetController`（`en0`，`getHardwareAddress`/`outputPacket`/定时轮询 `virtio_net_rx_inst`）。
+core/DMA pool 用 `IORecursiveLock` + 全局 DMA 表 + `sCurPci` 串行化；EVRP 轮询线程同样持锁。
+自测/注册信息用 `IOLog()` 输出并镜像到 COM1（`EVCORE_REPORT_BEGIN..END`），COM1 写入由
+`IOLockAlloc()` 分配的锁串行化。
 
 构建不需要 Xcode：用 `clang++ -target x86_64-apple-darwin -fapple-kext` 编译 shim，
 `ld64.lld` 链接，再由 `macho2kext.py` 转换成真实 IOKit kext 的 Mach-O 格式
@@ -260,7 +268,12 @@ cd shims/darwin && DARWIN_SDK=/path/to/MacOSX.sdk ./build.sh   # -> ./evcore.kex
 ```
 
 加载方式：PureDarwin 用 `kc-builder`（`github.com/PureDarwin/kc-tools`）以 `-kext` 加入
-boot kernel collection（或把 bundle 放到 `/System/Library/Extensions/evcore.kext`）；真实
+boot kernel collection（或把 bundle 放到 `/System/Library/Extensions/evcore.kext`）；`build.sh`
+同时保留 `evcore.bundle`（原始 MH_BUNDLE，含 dyld bind/rebase 流）供 `kc-builder` 使用，
+`evcore.kext`（`macho2kext.py` 转换的 MH_KEXT_BUNDLE + `LC_DYSYMTAB` 经典重定位）供 OpenCore；
+`kc-builder` 不处理 `LC_DYSYMTAB` 的 external/local relocation 表，只解释 dyld bind/rebase 流，
+所以给 `kc-builder` 的必须是 `evcore.bundle`，否则 `kmod_info.start/stop` 会保持未重定位的
+image-relative 值。真实
 macOS 14 由 OpenCore 的 `Kernel/Add` 注入 boot KC（SIP 开启时 `kmutil load -p` 未签名 kext
 会返回 `KMErrorDomain Code=27`，需要用户批准）。kext 的 personality 使用默认
 `IOMatchCategory`（不要自定义，否则和系统 `AppleVirtIO` 同时匹配会互相破坏队列）；
