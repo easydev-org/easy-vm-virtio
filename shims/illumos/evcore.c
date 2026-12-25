@@ -1184,13 +1184,19 @@ static struct FileOpsTable evcore_ops = {
 
 /* ---- real virtio-blk block device (cb_ops, major/minor nodes) ---- */
 
+/*
+ * GLD uses the low minors of the driver major (style 1: PPA+1, plus clone
+ * minors), so the block device minors start above GLD's range.
+ */
+#define EVBLK_MINOR_BASE 0x2000
+
 static int evblk_next_unit;
 static struct evcore_state *evblk_by_unit[EVCORE_MAX];
 
 static struct evcore_state *
 evblk_sc(dev_t dev)
 {
-	int u = getminor(dev);
+	int u = getminor(dev) - EVBLK_MINOR_BASE;
 
 	if (u >= 0 && u < EVCORE_MAX)
 		return (evblk_by_unit[u]);
@@ -1339,6 +1345,42 @@ evblk_ioctl(dev_t dev, int cmd, intptr_t arg, int mode, cred_t *credp, int *rval
 	}
 }
 
+static struct module_info evnet_minfo = {
+	0,		/* mi_idnum */
+	"evcore",	/* mi_idname */
+	0,		/* mi_minpsz */
+	32768,		/* mi_maxpsz */
+	64 * 1024,	/* mi_hiwat */
+	0,		/* mi_lowat */
+};
+
+static struct qinit evnet_rinit = {
+	NULL,		/* qi_putp */
+	gld_rsrv,	/* qi_srvp */
+	gld_open,	/* qi_qopen */
+	gld_close,	/* qi_qclose */
+	NULL,		/* qi_qadmin */
+	&evnet_minfo,	/* qi_minfo */
+	NULL		/* qi_mstat */
+};
+
+static struct qinit evnet_winit = {
+	gld_wput,	/* qi_putp */
+	gld_wsrv,	/* qi_srvp */
+	NULL,		/* qi_qopen */
+	NULL,		/* qi_qclose */
+	NULL,		/* qi_qadmin */
+	&evnet_minfo,	/* qi_minfo */
+	NULL		/* qi_mstat */
+};
+
+static struct streamtab evnet_streamtab = {
+	&evnet_rinit,	/* st_rdinit */
+	&evnet_winit,	/* st_wrinit */
+	NULL,		/* st_muxrinit */
+	NULL		/* st_muxwrinit */
+};
+
 static struct cb_ops evblk_cb_ops = {
 	.cb_open = evblk_open,
 	.cb_close = evblk_close,
@@ -1353,7 +1395,7 @@ static struct cb_ops evblk_cb_ops = {
 	.cb_segmap = nodev,
 	.cb_chpoll = nochpoll,
 	.cb_prop_op = ddi_prop_op,
-	.cb_str = NULL,
+	.cb_str = &evnet_streamtab,
 	.cb_flag = D_MP,
 	.cb_rev = CB_REV,
 	.cb_aread = nodev,
@@ -1390,15 +1432,18 @@ evblk_attach(struct evcore_state *st, struct BarMap *bars)
 	if (st->blk_unit < EVCORE_MAX)
 		evblk_by_unit[st->blk_unit] = st;
 	(void) snprintf(name, sizeof (name), "evblk%d", st->blk_unit);
-	if (ddi_create_minor_node(st->dip, name, S_IFBLK, st->blk_unit,
-	    DDI_NT_BLOCK, 0) != DDI_SUCCESS) {
+	if (ddi_create_minor_node(st->dip, name, S_IFBLK,
+	    EVBLK_MINOR_BASE + st->blk_unit, DDI_NT_BLOCK, 0) != DDI_SUCCESS) {
 		dev_err(st->dip, CE_WARN, "ddi_create_minor_node(%s) failed", name);
 		return (-1);
 	}
-	(void) snprintf(name, sizeof (name), "evblk%d,raw", st->blk_unit);
-	(void) ddi_create_minor_node(st->dip, name, S_IFCHR, st->blk_unit,
-	    DDI_NT_BLOCK_CHAN, 0);
-	dev = makedevice(ddi_driver_major(st->dip), st->blk_unit);
+	/*
+	 * The driver major is a STREAMS driver (GLD), so character opens always
+	 * go through stropen(); a raw character node would not reach evblk_open.
+	 * The block node (minor >= EVBLK_MINOR_BASE) goes through dev_open().
+	 */
+	dev = makedevice(ddi_driver_major(st->dip),
+	    EVBLK_MINOR_BASE + st->blk_unit);
 	st->blk_dev = dev;
 	dev_err(st->dip, CE_NOTE, "virtio-blk evblk%d cap=%llu bs=%u inst=%d",
 	    st->blk_unit, (unsigned long long)cap,
@@ -1602,7 +1647,7 @@ evnet_attach(struct evcore_state *st, struct BarMap *bars)
 	macp->gldm_maxpkt = ETHERMTU;
 	macp->gldm_addrlen = ETHERADDRL;
 	macp->gldm_saplen = -2;
-	macp->gldm_ppa = inst;
+	macp->gldm_ppa = ddi_get_instance(st->dip);
 	macp->gldm_capabilities = GLD_CAP_LINKSTATE;
 	macp->gldm_reset = evnet_gld_reset;
 	macp->gldm_start = evnet_gld_start;
@@ -2308,6 +2353,10 @@ static int
 evcore_getinfo(dev_info_t *dip, ddi_info_cmd_t infocmd, void *arg, void **result)
 {
 	int inst = ddi_get_instance(dip);
+	minor_t minor = getminor((dev_t)(uintptr_t)arg);
+
+	if (minor < EVBLK_MINOR_BASE)
+		return (gld_getinfo(dip, infocmd, arg, result));
 
 	switch (infocmd) {
 	case DDI_INFO_DEVT2DEVINFO:
