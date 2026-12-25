@@ -431,6 +431,60 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
             unsafe { virtio_core::net_dev::virtio_net_shutdown() };
             out.push(SelftestResult { name: "NET", pass: tx == 60 && rx >= 0 && mac.iter().any(|&b| b != 0) });
         }
+        virtio_core::device_id::EVIO_CHANNEL => {
+            if !want("evio") { return out; }
+            let rc = unsafe { virtio_core::evio_channel_dev::evio_channel_init_pci(hal, bars) };
+            if rc != 0 {
+                out.push(SelftestResult { name: "EVIO_CHANNEL", pass: false });
+                return out;
+            }
+            let feats = unsafe { virtio_core::evio_channel_dev::evio_channel_features() };
+            let connect = unsafe { virtio_core::evio_channel_dev::evio_channel_connect(1) };
+            let mut state = -1;
+            let mut send = -1;
+            let mut recv = -1;
+            let mut data = [0u8; 64];
+            if connect == 0 {
+                for _ in 0..200 {
+                    unsafe { virtio_core::evio_channel_dev::evio_channel_poll() };
+                    state = unsafe { virtio_core::evio_channel_dev::evio_channel_state() };
+                    if state == 2 { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                if state == 2 {
+                    let msg = b"evcore-evio-hello";
+                    send = unsafe { virtio_core::evio_channel_dev::evio_channel_send(msg.as_ptr(), msg.len()) };
+                    for _ in 0..200 {
+                        let n = unsafe { virtio_core::evio_channel_dev::evio_channel_poll() };
+                        if n > 0 { break; }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    recv = unsafe { virtio_core::evio_channel_dev::evio_channel_recv(data.as_mut_ptr(), data.len()) };
+                    unsafe { virtio_core::evio_channel_dev::evio_channel_shutdown_stream() };
+                }
+            }
+            let dstr = String::from_utf8_lossy(&data[..recv.max(0) as usize]).to_string();
+            unsafe { virtio_core::evio_channel_dev::evio_channel_shutdown() };
+            let pass = connect == 0 && state == 2 && send == 17 && recv > 0;
+            eprintln!("evcore-redox: evio-channel feats=0x{:x} state={} send={} recv={} data={:?}",
+                feats, state, send, recv, dstr);
+            out.push(SelftestResult { name: "EVIO_CHANNEL", pass });
+        }
+        virtio_core::device_id::EVIO_SHMEM => {
+            if !want("evioshm") { return out; }
+            let rc = unsafe { virtio_core::evio_shmem_dev::evio_shmem_init_pci(hal, bars) };
+            if rc != 0 {
+                out.push(SelftestResult { name: "EVIO_SHMEM", pass: false });
+                return out;
+            }
+            let base = unsafe { virtio_core::evio_shmem_dev::evio_shmem_base() };
+            let size = unsafe { virtio_core::evio_shmem_dev::evio_shmem_size() };
+            let notify = unsafe { virtio_core::evio_shmem_dev::evio_shmem_notify(0, 64) };
+            unsafe { virtio_core::evio_shmem_dev::evio_shmem_shutdown() };
+            let pass = base != 0 && size >= 4096 && notify == 0;
+            eprintln!("evcore-redox: evio-shmem base={:#x} size={} notify={}", base, size, notify);
+            out.push(SelftestResult { name: "EVIO_SHMEM", pass });
+        }
         virtio_core::device_id::CONSOLE => {
             if !want("serial") { return out; }
             let rc = unsafe { virtio_core::serial_dev::virtio_serial_init_pci(hal, bars) };
@@ -1627,9 +1681,12 @@ fn start_schemes(blk: Option<BlkCfg>, net: Option<NetCfg>) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let only = args.get(1).map(|s| s.as_str());
+    eprintln!("evcore-redox: main args={:?}", args);
     acquire_ioport_rights();
     if only == Some("selftest") {
+        let filter = args.get(2).map(|s| s.as_str());
         let devs = scan_pci();
+        eprintln!("evcore-redox: selftest devs={:?}", devs.iter().map(|d| d.device_id).collect::<Vec<_>>());
         let mut all_pass = true;
         for dev in devs {
             let ctx = Box::new(HalCtx { bus: dev.bus, dev: dev.dev, func: dev.func });
@@ -1640,7 +1697,11 @@ fn main() {
             if !map_bars(c, &dev, &mut bars) { all_pass = false; unsafe { drop(Box::from_raw(ctx_ptr)); } continue; }
             let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
             unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
-            for r in run_selftests(&dev, c, &hal, &bars, None) {
+            let rs = run_selftests(&dev, c, &hal, &bars, filter);
+            if rs.is_empty() && filter.is_some() {
+                eprintln!("evcore-redox: no matching selftest for device {:04x}", dev.device_id);
+            }
+            for r in rs {
                 eprintln!("evcore-redox: {}_TEST {}", r.name, if r.pass { "PASS" } else { "FAIL" });
                 if !r.pass { all_pass = false; }
             }

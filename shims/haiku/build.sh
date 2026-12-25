@@ -33,9 +33,9 @@ CFLAGS=(-target x86_64-unknown-haiku -ffreestanding -fno-stack-protector -fno-bu
 	-I"$H/os/kernel" -I"$H/os/support" -I"$H/posix" -I"$H/config" -I"$H/private" -I"$H/private/net" -I"$H/private/kernel" -I"$H/private/kernel/util" -I"$H/private/kernel/arch/x86"
 	-O2 -Wall)
 
-if [ ! -f virtio_core_kmod.o ]; then
-	PATH="$HOME/.cargo/bin:$PATH" ./build-rust.sh
-fi
+# Always rebuild the Rust core object: it is the shared core linked into this add-on and must
+# match the current crates/virtio-core (e.g. evio-channel / evio-shmem symbols).
+PATH="$HOME/.cargo/bin:$PATH" ./build-rust.sh
 
 clang "${CFLAGS[@]}" -I../common -c evcore.c -o evcore.o
 
@@ -51,7 +51,8 @@ fi
 
 # Keep only the symbols actually referenced by the add-on.
 { nm -u evcore.o; nm -u virtio_core_kmod.o; } | awk '{print $2}' | sort -u > needed.txt
-comm -12 kernel_syms.txt needed.txt > used.txt
+sort -u kernel_syms.txt > kernel_syms.sorted
+comm -12 kernel_syms.sorted needed.txt > used.txt
 
 python3 - <<'PY'
 with open("used.txt") as f:
