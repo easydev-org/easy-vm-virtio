@@ -1641,6 +1641,97 @@ static void run_device(struct HalCtx *c, u16 did)
 		unmap_bars(c);
 }
 
+
+/* Write a short UTF-8/ASCII diagnostic line to C:\evcore-diag.txt (best effort). */
+static void ev_diag(const char *msg)
+{
+	UNICODE_STRING path;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	LARGE_INTEGER off;
+	NTSTATUS st;
+
+	RtlInitUnicodeString(&path, L"\\??\\C:\\evcore-diag.txt");
+	InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+		NULL, NULL);
+	st = ZwCreateFile(&h, FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+		FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+	if (!NT_SUCCESS(st))
+		return;
+	off.QuadPart = 0;
+	st = ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)msg, (ULONG)strlen(msg), &off, NULL);
+	ZwClose(h);
+	(void)st;
+}
+
+/* Read the PCI IDs of bus/dev/fn0..7 and start EVRP on the evio-channel function
+ * (1af4:106a) without running the other self-tests first. */
+static int ev_try_evio_rpc(void);
+static int ev_try_evio_rpc(void)
+{
+	struct HalCtx c;
+	for (ULONG dev = 0; dev < 32; dev++) {
+		for (ULONG fn = 0; fn < 8; fn++) {
+			PCI_SLOT_NUMBER slot;
+			u32 id = 0;
+			u16 ven, did;
+			slot.u.AsULONG = 0;
+			slot.u.bits.DeviceNumber = dev;
+			slot.u.bits.FunctionNumber = fn;
+			memset(&c, 0, sizeof(c));
+			c.bus = 0;
+			c.slot = slot.u.AsULONG;
+			if (pci_read_bytes(&c, 0, 4, &id) < 4)
+				continue;
+			ven = (u16)(id & 0xffff);
+			did = (u16)(id >> 16);
+			if (ven == 0x1af4 && did == 0x106a) {
+				struct BarMap bars;
+				struct EvEvioTest r;
+				memset(&bars, 0, sizeof(bars));
+				map_bars(&c, &bars);
+				win_nt_init();
+				sEvHalCtx = c;
+				sEvBars = bars;
+				sEvHal = sHal;
+				sEvHal.ctx = &sEvHalCtx;
+				ev_evio_selftest(&sEvHal, &sEvBars, &r);
+				if (evio_channel_init_pci(&sEvHal, &sEvBars) == 0) {
+					evio_channel_connect(1);
+					for (int i = 0; i < 2000; i++) {
+						evio_channel_poll();
+						if (evio_channel_state() == 2)
+							break;
+						h_delay_us(&c, 1000);
+					}
+				}
+				if (evio_channel_state() == 2 &&
+				    virtio_rpc_init(&sEvrpOps, (const uint8_t *)"windows",
+					(const uint8_t *)"fileos-windows-1") == 0) {
+					HANDLE th = NULL;
+					sEvioRpc = 1;
+					if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
+						NULL, NULL, ev_rpc_thread, NULL))) {
+						ZwClose(th);
+						sEvrpStarted = 1;
+						sEvKeepBars = 1;
+						ev_diag("EVRP_OVER_EVIO started\n");
+						ev_report("rpc server running on evio-channel\n");
+						return 1;
+					}
+					sEvioRpc = 0;
+				}
+				ev_diag("EVRP_OVER_EVIO failed\n");
+				return 0;
+			}
+		}
+	}
+	return 0;
+}
+
+static void run_all(void);
 static void run_all(void)
 {
 	struct HalCtx c;
@@ -1761,6 +1852,35 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
 	(void)RegistryPath;
 	DriverObject->DriverUnload = ev_unload;
+	ev_diag("DriverEntry\n");
+	/* EVRP over evio-channel is the primary control channel: bring it up first so the
+	 * host can drive the guest even if one of the other self-tests stalls. */
+	{
+		struct HalCtx c;
+		memset(&c, 0, sizeof(c));
+		sHal.ctx = &c;
+		sHal.mmio_read8 = h_mmio_read8;
+		sHal.mmio_write8 = h_mmio_write8;
+		sHal.mmio_read16 = h_mmio_read16;
+		sHal.mmio_write16 = h_mmio_write16;
+		sHal.mmio_read32 = h_mmio_read32;
+		sHal.mmio_write32 = h_mmio_write32;
+		sHal.pci_read_config = h_pci_read_config;
+		sHal.pci_write_config = h_pci_write_config;
+		sHal.dma_alloc = h_dma_alloc;
+		sHal.dma_free = h_dma_free;
+		sHal.dma_sync_for_device = h_dma_sync_for_device;
+		sHal.dma_sync_for_cpu = h_dma_sync_for_cpu;
+		sHal.now_us = h_now_us;
+		sHal.delay_us = h_delay_us;
+		sHal.page_size = h_page_size;
+		sHal.log = ev_log;
+		if (ev_try_evio_rpc()) {
+			ev_diag("DriverEntry done (evrp only)\n");
+			return STATUS_SUCCESS;
+		}
+	}
+	ev_diag("falling back to run_all\n");
 	if (ev_bar_ready()) {
 		run_all();
 		(void)ev_write_report();
