@@ -16,7 +16,7 @@ CFLAGS := -I../common -mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-sse2 
 all: $(KMOD)
 
 $(KMOD): evcore.o virtio_core_kmod.o
-	$(LD) -ztype=kmod -o $@ evcore.o virtio_core_kmod.o
+	$(LD) -ztype=kmod -N misc/gld -N misc/mac -N drv/ip -o $@ evcore.o virtio_core_kmod.o
 
 evcore.o: evcore.c
 	$(CC) $(CFLAGS) -c evcore.c -o $@
