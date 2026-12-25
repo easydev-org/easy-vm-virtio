@@ -961,11 +961,14 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 		ev_report("snd id=%04x streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
 			did, r.streams, r.direction, r.setup_rc, r.play_rc,
 			r.pass ? "PASS" : "FAIL");
-	} else if (type == 42) {
+	} else if (did == 0x106a) {
 		struct EvEvioTest r;
 		ev_evio_selftest(hal, &bars, &r);
 		ev_report("evio-channel id=%04x state=%d send=%d recv=%d data=%.32s -> EVIO_CHANNEL_TEST %s\n",
 			did, r.state, r.send_rc, r.recv_rc, r.data, r.ch_pass ? "PASS" : "FAIL");
+	} else if (did == 0x106b) {
+		struct EvEvioTest r;
+		ev_evio_selftest(hal, &bars, &r);
 		ev_report("evio-shmem id=%04x base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
 			did, (unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
 			r.shm_notify_rc, r.shm_pass ? "PASS" : "FAIL");
