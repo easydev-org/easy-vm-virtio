@@ -512,14 +512,21 @@ static struct BarMap sSerialBars;
 static struct HalTable sSerialHal;
 static volatile bool sSerialActive;
 static int sSerialPort = -1;
+static volatile bool sRpcEvio;
+static int sHasSerial;
 
 static status_t
 evcore_rpc_thread(void *arg)
 {
 	(void)arg;
 	while (sSerialActive) {
-		virtio_serial_poll();
-		virtio_rpc_poll();
+		if (sRpcEvio) {
+			(void)evio_channel_poll();
+			(void)virtio_rpc_poll_evio();
+		} else {
+			virtio_serial_poll();
+			virtio_rpc_poll();
+		}
 		if (sShutdownMode >= 0) {
 			snooze(150000);
 			int mode = sShutdownMode;
@@ -772,11 +779,50 @@ run_device(struct HalCtx *c, const pci_info *info)
 			r.pass ? "PASS" : "FAIL");
 	} else if (type == 42) {
 		struct EvEvioTest r;
+		if (!sHasSerial) {
+			int32 rc = evio_channel_init_pci(&sHal, &bars);
+			if (rc == 0)
+				rc = evio_channel_connect(1);
+			for (int i = 0; rc == 0 && i < 2000; i++) {
+				(void)evio_channel_poll();
+				if (evio_channel_state() == 2)
+					break;
+				snooze(1000);
+			}
+			if (rc == 0 && evio_channel_state() == 2) {
+				rc = virtio_rpc_init(&sRpcOps, (const uint8_t *)"haiku",
+					(const uint8_t *)"fileos-haiku-1");
+				if (rc == 0) {
+					sSerialBars = bars;
+					sSerialHal = sHal;
+					sRpcEvio = true;
+					sSerialActive = true;
+					thread_id th = spawn_kernel_thread(evcore_rpc_thread,
+						"evcore-rpc", B_NORMAL_PRIORITY, NULL);
+					if (th >= B_OK)
+						resume_thread(th);
+					else
+						sSerialActive = false;
+					report("EVRP RPC server running on evio-channel (thread %d)\n",
+						(int)th);
+				} else {
+					report("virtio_rpc_init failed rc=%d\n", (int)rc);
+				}
+			} else {
+				report("evio-channel connect failed rc=%d state=%d\n",
+					(int)rc, evio_channel_state());
+			}
+			return;
+		}
 		ev_evio_selftest(&sHal, &bars, &r);
 		report("evio-channel state=%d send=%d recv=%d data=%.32s -> EVIO_CHANNEL_TEST %s\n",
 			r.state, r.send_rc, r.recv_rc, r.data, r.ch_pass ? "PASS" : "FAIL");
 	} else if (type == 43) {
 		struct EvEvioTest r;
+		if (!sHasSerial) {
+			/* evio-channel owns the shared dma_pool in RPC mode */
+			return;
+		}
 		ev_evio_selftest(&sHal, &bars, &r);
 		report("evio-shmem base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
 			(unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
@@ -811,6 +857,15 @@ run_all(void)
 	sCtx.pci = sPci;
 
 	int found = 0;
+	sHasSerial = 0;
+	for (long index = 0;; index++) {
+		pci_info info;
+		memset(&info, 0, sizeof(info));
+		if (sPci->get_nth_pci_info(index, &info) != B_OK)
+			break;
+		if (info.vendor_id == 0x1af4 && info.device_id == 0x1043)
+			sHasSerial = 1;
+	}
 	for (long index = 0;; index++) {
 		pci_info info;
 		memset(&info, 0, sizeof(info));
