@@ -115,6 +115,7 @@ struct evcore_softc {
 	int gpu_mode;
 	int snd_mode;
 	int evio_mode;
+	int rpc_evio;
 	int rng_mode;
 	int balloon_mode;
 	int net_mode;
@@ -140,6 +141,8 @@ struct evcore_softc {
 	volatile int net_stop;
 	volatile int net_done;
 };
+
+static int evcore_rpc_evio_mode;
 
 /* Forward declarations of the block and network drivers. */
 static int evblk_attach(struct evcore_softc *sc, struct BarMap *bars);
@@ -1632,6 +1635,9 @@ evcore_poll_thread(void *arg)
 {
 	struct evcore_softc *sc = arg;
 
+	/* The module attaches at boot before rootvnode is set; EVRP file ops walk from it. */
+	while (!sc->stopped && rootvnode == NULL)
+		kpause("evcorer", false, MAX(1, mstohz(10)), NULL);
 	for (;;) {
 		mutex_enter(&sc->lock);
 		if (sc->stopped) {
@@ -1640,8 +1646,13 @@ evcore_poll_thread(void *arg)
 			break;
 		}
 		mutex_exit(&sc->lock);
-		virtio_serial_poll();
-		(void)virtio_rpc_poll();
+		if (sc->rpc_evio) {
+			(void)evio_channel_poll();
+			(void)virtio_rpc_poll_evio();
+		} else {
+			virtio_serial_poll();
+			(void)virtio_rpc_poll();
+		}
 		if (evcore_shutdown_mode >= 0) {
 			delay(200000);
 			kern_reboot(evcore_shutdown_mode == 2 ? RB_AUTOBOOT :
@@ -1946,6 +1957,42 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 	if (did == 0x106a) {
 		struct EvEvioTest t;
 
+		if (evcore_rpc_evio_mode) {
+			rc = evio_channel_init_pci(&sc->hal, &bars);
+			if (rc != 0) {
+				printf("evcore: evio_channel_init_pci failed rc=%d\n", rc);
+				goto fail;
+			}
+			rc = evio_channel_connect(1);
+			for (i = 0; rc == 0 && i < 2000; i++) {
+				(void)evio_channel_poll();
+				if (evio_channel_state() == 2)
+					break;
+				delay(1000);
+			}
+			if (rc != 0 || evio_channel_state() != 2) {
+				printf("evcore: evio-channel connect failed rc=%d state=%d\n",
+				    rc, evio_channel_state());
+				goto fail;
+			}
+			rc = virtio_rpc_init(&evcore_ops, (const uint8_t *)"netbsd",
+			    (const uint8_t *)"fileos-netbsd-1");
+			if (rc != 0) {
+				printf("evcore: virtio_rpc_init failed rc=%d\n", rc);
+				goto fail;
+			}
+			sc->rpc_evio = 1;
+			sc->stopped = 0;
+			sc->attached = 1;
+			if (kthread_create(PRI_NONE, 0, NULL, evcore_poll_thread, sc,
+			    &sc->lwp, "evcore") != 0) {
+				printf("evcore: kthread_create failed\n");
+				sc->attached = 0;
+				goto fail;
+			}
+			printf("evcore: EVRP RPC server running on evio-channel\n");
+			return;
+		}
 		ev_evio_selftest(&sc->hal, &bars, &t);
 		if (t.ch_init_rc != 0) {
 			printf("evcore: evio_channel_init_pci failed rc=%d\n", t.ch_init_rc);
@@ -2001,6 +2048,10 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 	if (did == 0x106b) {
 		struct EvEvioTest t;
 
+		if (evcore_rpc_evio_mode) {
+			ev_unmap_bars(sc);
+			return;
+		}
 		ev_evio_selftest(&sc->hal, &bars, &t);
 		if (t.shm_init_rc != 0) {
 			printf("evcore: evio_shmem_init_pci failed rc=%d\n", t.shm_init_rc);
@@ -2147,10 +2198,21 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 		evcore_release_native();
 
 		/* Serial/EVRP function first: the RPC server lives here. */
-		if (evcore_find_one(0x1043, &pa)) {
-			evcore_pci_quiesce(&pa);
-			evcore_attach(&evcore_sc, &pa);
-			any = 1;
+		{
+			struct pci_attach_args evpa;
+
+			evcore_rpc_evio_mode = 0;
+			if (!evcore_find_one(0x1043, &pa) &&
+			    evcore_find_one(0x106a, &evpa)) {
+				evcore_rpc_evio_mode = 1;
+				evcore_pci_quiesce(&evpa);
+				evcore_attach(&evcore_sc, &evpa);
+				any = 1;
+			} else if (evcore_find_one(0x1043, &pa)) {
+				evcore_pci_quiesce(&pa);
+				evcore_attach(&evcore_sc, &pa);
+				any = 1;
+			}
 		}
 		/* Real virtio-blk block device(s). */
 		if (evcore_find_one(0x1042, &pa)) {
@@ -2175,6 +2237,8 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 				0x106a, 0x106b,
 			};
 			for (size_t i = 0; i < sizeof(test_ids) / sizeof(test_ids[0]); i++) {
+				if (test_ids[i] == 0x106a && evcore_rpc_evio_mode)
+					continue;
 				if (evcore_find_one(test_ids[i], &pa)) {
 					evcore_pci_quiesce(&pa);
 					evcore_attach(&evcore_sc, &pa);
