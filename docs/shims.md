@@ -40,6 +40,7 @@ Windows WDM 驱动，以及 Redox 用户态 `evcore`（`/scheme/evcore/evrp`）�
 - `ev_path()` 路径拷贝；
 - `ev_blk_selftest()` 统一 virtio-blk 自测（cap/blksize/read0/write/flush/readback）；
 - `ev_rng_selftest()` 统一 virtio-rng 自测（两次 32 字节读取，非零且互不相同）；
+- 原生 OS 设备注册：Linux kmod（`shims/linux/evcore_main.c`）把 virtio-rng 注册为 `hwrng`（`/dev/hwrng`）、virtio-input 注册为 `evdev`（`/dev/input/event0`），guest 实测通过；FreeBSD（`shims/freebsd/evcore.c`）把 virtio-rng 注册为 `random(4)` 快速熵源（`VirtIO Entropy Adapter (evcore)`）、virtio-input 注册为 `evdev`（`/dev/input/event0`），guest 实测通过；Windows 有 EvGpu WDDM KMDOD、Darwin 有 EvGpu IOFramebuffer。
 - `ev_balloon_selftest()` 统一 virtio-balloon 自测（DMA 页 PFN 的真实 inflate+deflate 往返并核对 `actual` 配置字段）；
 - `ev_net_selftest()` 统一 virtio-net 自测（读 MAC / link 状态并在 transmitq1 上真实发送一帧 60 字节 ARP 请求）。
 
