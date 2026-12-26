@@ -48,7 +48,7 @@
             <key>IOPCIPrimaryMatch</key>
             <string>0x10421af4</string>
             <key>IOProbeScore</key>
-            <integer>10000000</integer>
+            <integer>100000</integer>
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
             <key>IOMatchCategory</key>
@@ -61,9 +61,9 @@
             <key>IOClass</key>
             <string>EvNetDriver</string>
             <key>IOPCIPrimaryMatch</key>
-            <string>0x10411af4</string>
+            <string>0x10001af4 0x10411af4</string>
             <key>IOProbeScore</key>
-            <integer>10000000</integer>
+            <integer>100000</integer>
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
             <key>IOMatchCategory</key>
