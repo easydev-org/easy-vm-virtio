@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <winsvc.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
 #include "evcore_exec_abi.h"
@@ -25,6 +26,28 @@
 
 static HANDLE g_dev = INVALID_HANDLE_VALUE;
 static volatile LONG g_stop = 0;
+
+static void svc_log(const char *fmt, ...)
+{
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    if ((size_t)n > sizeof(line) - 2)
+        n = (int)sizeof(line) - 2;
+    line[n++] = (char)10;
+    HANDLE h = CreateFileA("C:\\ProgramData\\EvCoreExec\\svc.log",
+                           FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD w;
+        WriteFile(h, line, (DWORD)n, &w, NULL);
+        CloseHandle(h);
+    }
+}
 
 static HANDLE open_dev(void)
 {
@@ -190,6 +213,7 @@ static void run_job(const EVEXEC_JOB_DESC *d, const char *script)
     CloseHandle(r2);
     DeleteFileA(dir);
 
+    svc_log("job %u done code=%ld killed=%d", d->id, (long)code, killed);
     EVEXEC_DONE dn;
     dn.id = d->id;
     dn.code = killed ? -9 : (int32_t)code;
@@ -202,6 +226,7 @@ static void worker_loop(void)
     CreateDirectoryA("C:\\ProgramData", NULL);
     CreateDirectoryA(WORK_DIR, NULL);
     g_dev = open_dev();
+    svc_log("worker start dev=%p err=%lu", (void *)g_dev, GetLastError());
     if (g_dev == INVALID_HANDLE_VALUE)
         return;
     uint8_t buf[sizeof(EVEXEC_JOB_DESC) + EVEXEC_MAX_SCRIPT];
@@ -214,6 +239,7 @@ static void worker_loop(void)
             got >= sizeof(EVEXEC_JOB_DESC)) {
             EVEXEC_JOB_DESC d;
             memcpy(&d, buf, sizeof(d));
+            svc_log("job %u fetched len=%u timeout=%u", d.id, d.script_len, d.timeout_sec);
             if (d.script_len <= EVEXEC_MAX_SCRIPT - sizeof(d)) {
                 char script[EVEXEC_MAX_SCRIPT + 1];
                 memcpy(script, buf + sizeof(d), d.script_len);

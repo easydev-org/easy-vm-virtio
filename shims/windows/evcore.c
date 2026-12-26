@@ -1407,7 +1407,7 @@ w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 		size_t k = cwd_len < sizeof(cd) - 1 ? cwd_len : sizeof(cd) - 1;
 		memcpy(cd, cwd, k); cd[k] = 0;
 		char line[340];
-		int ln = ev_vwfmt(line, sizeof(line), "cd /d \"%s\"\r\n", cd);
+		int ln = wfmt(line, sizeof(line), "cd /d \"%s\"\r\n", cd);
 		if (ln > 0 && bl + (size_t)ln + 4 < cap) { memcpy(bat + bl, line, (size_t)ln); bl += (size_t)ln; }
 	}
 	if (shell_len > 0) {
