@@ -420,9 +420,26 @@ static volatile int sShutdownMode = -1;
  * with MACH_SEND_INVALID_DEST; there we fall back to the small launchd runner
  * (/bin/fileos-evrp-runner): write a todo marker containing the script path;
  * the runner picks it up, deletes the marker and runs the script. */
+static int ev_runner_present(void)
+{
+	vfs_context_t ctx = vfs_context_create(nullptr);
+	vnode_t vp = nullptr;
+	int ok = (vnode_open("/usr/local/bin/evcore-evrp-runner", FREAD, 0, 0, &vp, ctx) == 0);
+	if (ok) {
+		vnode_close(vp, FREAD, ctx);
+		vfs_context_rele(ctx);
+		return 1;
+	}
+	vfs_context_rele(ctx);
+	return 0;
+}
+
 static int32_t ev_kick_script(const char *script_path)
 {
-	if (KUNCExecute((char *)script_path, 0 /* kOpenAppAsRoot */, 0 /* kOpenApplicationPath */) == 0)
+	/* If the launchd todo-runner is installed, prefer it: KUNCExecute on this
+	 * image returns success but can block/drop the request before launchd runs it. */
+	if (!ev_runner_present() &&
+	    KUNCExecute((char *)script_path, 0 /* kOpenAppAsRoot */, 0 /* kOpenApplicationPath */) == 0)
 		return 0;
 	char todo[160];
 	uint32_t seq = ++sSpawnSeq;
