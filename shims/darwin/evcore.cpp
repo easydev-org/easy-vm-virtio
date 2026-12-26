@@ -754,6 +754,14 @@ static int32_t d_proc_poll(void *c, uint64_t pid, uint8_t *out, size_t outcap, s
 	*exited = (uint8_t)p->reaped;
 	*code = p->code;
 	*sig = p->sig;
+	if (p->reaped) {
+		/* Release the table slot once the caller has observed the exit status.
+		 * The job table in the Rust core drops the job right after this poll, so
+		 * no further poll/kill for this pid is expected; keeping the slot would
+		 * exhaust the 16-entry table after 16 EXEC requests. */
+		p->used = 0;
+		p->pid = 0;
+	}
 	return 0;
 }
 
