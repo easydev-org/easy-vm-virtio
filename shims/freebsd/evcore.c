@@ -1514,8 +1514,10 @@ evcore_attach(device_t dev)
 				if (evdev_register(sc->evdev) == 0) {
 					sc->input_mode = 1;
 					sc->input_stop = 0;
+					/* 16 pages: the Rust core's event path is not safe on the
+					 * default 4-page kproc stack (overflows into the guard page). */
 					if (kproc_create(evcore_input_thread, sc, &sc->input_kproc,
-					    0, 4, "evinput") != 0)
+					    0, 16, "evinput") != 0)
 						sc->input_kproc = NULL;
 					device_printf(dev, "virtio-input registered as evdev\n");
 				} else {
