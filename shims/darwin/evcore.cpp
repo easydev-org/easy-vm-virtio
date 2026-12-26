@@ -81,6 +81,7 @@ static struct HalTable sEvHal;
 static EvHalCtx *sEvCtx;
 static IORecursiveLock *sCoreLock;
 static IORecursiveLock *sDmaLock;
+static IORecursiveLock *sRpcStartLock;
 static IOPCIDevice *sCurPci;
 static EvDmaAlloc sGdma[512];
 static int sGndma;
@@ -106,6 +107,7 @@ __attribute__((constructor)) static void evcore_ctor(void)
 	ev_report_lock = IOLockAlloc();
 	sCoreLock = IORecursiveLockAlloc();
 	sDmaLock = IORecursiveLockAlloc();
+	sRpcStartLock = IORecursiveLockAlloc();
 	ev_hal_init();
 }
 
@@ -2035,17 +2037,26 @@ bool Evcore::start(IOService *provider)
 	ev_run_device(c, hal, (uint16_t)id);
 	IORecursiveLockUnlock(c->lock);
 #ifndef EVCORE_NO_RPC
-	if (id == 0x106a && sRpcActive && !sRpcThreadStarted) {
-		thread_t th = nullptr;
-		kern_return_t krc = kernel_thread_start(evcore_rpc_thread, c, &th);
-		if (krc == KERN_SUCCESS) {
-			sRpcThreadStarted = true;
-			sEvCtx = c;
-			thread_deallocate(th);
-			ev_report("rpc server running\n");
-		} else {
-			sRpcActive = false;
+	/*
+	 * 106a can be start()ed concurrently more than once during early boot; only one
+	 * instance may own the EVRP poll thread, otherwise two threads race on the static
+	 * evio-channel RX/TX buffers and EVRP requests hang or get corrupted.
+	 */
+	if (id == 0x106a && sRpcStartLock) {
+		IORecursiveLockLock(sRpcStartLock);
+		if (sRpcActive && !sRpcThreadStarted) {
+			thread_t th = nullptr;
+			kern_return_t krc = kernel_thread_start(evcore_rpc_thread, c, &th);
+			if (krc == KERN_SUCCESS) {
+				sRpcThreadStarted = true;
+				sEvCtx = c;
+				thread_deallocate(th);
+				ev_report("rpc server running\n");
+			} else {
+				sRpcActive = false;
+			}
 		}
+		IORecursiveLockUnlock(sRpcStartLock);
 	}
 #endif
 	ev_com1_write("EVCORE_REPORT_END\r\n", 19);
