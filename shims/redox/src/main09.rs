@@ -856,6 +856,13 @@ struct OpsBox(FileOpsTable);
 unsafe impl Send for OpsBox {}
 static EVRP_OPS: Mutex<Option<OpsBox>> = Mutex::new(None);
 
+/// A HAL with no EVRP transport device; per-device PCI config comes from the
+/// thread-local CUR_PCI set by with_core().
+fn hal_for_native() -> HalTable {
+    let ctx: &'static mut HalCtx = Box::leak(Box::new(HalCtx { bus: 0, dev: 0, func: 0 }));
+    make_hal(ctx as *mut HalCtx)
+}
+
 fn make_hal(ctx_ptr: *mut HalCtx) -> HalTable {
     HalTable {
         ctx: ctx_ptr as *mut core::ffi::c_void,
@@ -1646,6 +1653,59 @@ fn init_extra_devices(devs: &[PciDev], hal: &HalTable) -> (Option<BlkCfg>, Optio
     (blk, net)
 }
 
+/// Native entropy registration on Redox: read 64 bytes from the virtio-rng device and
+/// write them into the system `rand` scheme (/scheme/rand), which reseeds randd's
+/// ChaCha20 CSPRNG (see randd's SchemeMut::write).
+fn register_native_rng(devs: &[PciDev]) -> Option<String> {
+    let dev = devs.iter().copied().find(|d| d.device_id == 0x1044)?;
+    let ctx = Box::new(HalCtx { bus: dev.bus, dev: dev.dev, func: dev.func });
+    let ctx_ptr = Box::into_raw(ctx);
+    let c = unsafe { &*ctx_ptr };
+    let hal = make_hal(ctx_ptr);
+    let mut bars = BarMap::default();
+    if !map_bars(c, &dev, &mut bars) {
+        eprintln!("evcore-redox: rng BAR map failed");
+        unsafe { drop(Box::from_raw(ctx_ptr)); }
+        return None;
+    }
+    let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
+    unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
+    let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+        virtio_core::rng_dev::virtio_rng_init_pci(&hal, &bars)
+    });
+    if rc != 0 {
+        eprintln!("evcore-redox: virtio-rng init failed rc={}", rc);
+        unsafe { drop(Box::from_raw(ctx_ptr)); }
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let n = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+        virtio_core::rng_dev::virtio_rng_read(buf.as_mut_ptr(), buf.len())
+    });
+    with_core(dev.bus, dev.dev, dev.func, || unsafe {
+        virtio_core::rng_dev::virtio_rng_shutdown()
+    });
+    unsafe { drop(Box::from_raw(ctx_ptr)); }
+    if n <= 0 {
+        eprintln!("evcore-redox: virtio-rng read failed rc={}", n);
+        return None;
+    }
+    let path = std::ffi::CString::new("/scheme/rand").unwrap();
+    let fd = unsafe {
+        libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC, 0)
+    };
+    if fd < 0 {
+        eprintln!("evcore-redox: virtio-rng: open /scheme/rand failed errno={}",
+            std::io::Error::last_os_error());
+        return None;
+    }
+    let wr = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, n as libc::size_t) };
+    unsafe { libc::close(fd) };
+    let msg = format!("virtio-rng added {} bytes to randd (write ret={})", n, wr);
+    eprintln!("evcore-redox: {}", msg);
+    Some(msg)
+}
+
 fn start_schemes(blk: Option<BlkCfg>, net: Option<NetCfg>) {
     if let Some(b) = blk {
         let fd = open_scheme("disk.evblk", false);
@@ -1715,7 +1775,17 @@ fn main() {
         Some(d) => d,
         None => match devs.iter().copied().find(|d| d.device_id == 0x106a) {
             Some(d) => { rpc_evio = true; d }
-            None => { eprintln!("evcore-redox: no virtio-serial or evio-channel device"); std::process::exit(1); }
+            None => {
+                /* No EVRP transport present: still register native devices (virtio-rng
+                 * feeds the system rand scheme) so the driver is useful on its own. */
+                eprintln!("evcore-redox: no RPC transport; registering native devices only");
+                let _ = register_native_rng(&devs);
+                let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal_for_native());
+                start_schemes(blk_cfg, net_cfg);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            }
         }
     };
     let ctx = Box::new(HalCtx { bus: dev.bus, dev: dev.dev, func: dev.func });
@@ -1774,6 +1844,7 @@ fn main() {
     } else {
         eprintln!("evcore-redox: EVRP server running on port {}", port);
     }
+    let _ = register_native_rng(&devs);
     let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal);
     start_schemes(blk_cfg, net_cfg);
     loop {
