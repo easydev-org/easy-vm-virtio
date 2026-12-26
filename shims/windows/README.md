@@ -104,3 +104,32 @@ serial ... -> SERIAL_TEST PASS
   shutdown uses `NtShutdownSystem`.  `evrp_test.py` installs the signed driver
   into tiny11core, enables testsigning, reboots, starts the service and speaks
   EVRP (`PING`, `INFO`, `FS_WRITE/READ/STAT/LIST`, `EXEC`/`JOB`).
+
+## EVRP EXEC on Windows: control device + `evcore_exec.exe` service
+
+A kernel driver cannot create a user-mode process reliably (calling
+`ZwCreateUserProcess`/`NtCreateUserProcess` from a driver resets the Windows 11
+25H2 guest), so EXEC is split between a kernel control device and a normal
+Win32 service, the same division of labour as the macOS kext + launchd runner
+but over Windows-native device IOCTLs instead of marker files:
+
+- `evcore.sys` creates `\\Device\\EvCoreExec` (symlink `\\DosDevices\\EvCoreExec`).
+  `w_proc_spawn` only queues a job (id, timeout, cmd batch script composed from
+  env/cwd/shell-or-argv); `w_proc_poll` drains the stdout/stderr buffers that
+  the service posts back and reports the exit code / killed flag; `w_proc_kill`
+  sets the kill flag.  IOCTLs and structs are in `evcore_exec_abi.h`:
+  `EVEXEC_IOCTL_FETCH` (0x00222000), `OUTPUT` (0x00222004), `DONE`
+  (0x00222008), `KILLED` (0x0022200C).
+- `evcore_exec.exe` (`evcore_exec.c`) is an auto-start Win32 service
+  (`EvCoreExec`, `C:\\ProgramData\\EvCoreExec\\evcore_exec.exe`).  It opens
+  `\\.\\EvCoreExec`, fetches one job at a time, writes the batch script to a temp
+  file and runs `cmd.exe /c <file>` with `CreateProcessW` inside a Job Object,
+  streaming stdout/stderr over anonymous pipes back through `OUTPUT` and
+  reporting the real exit code through `DONE`.  Timeout or kill calls
+  `TerminateJobObject` (whole process tree) and reports status -9.
+  `evcore_exec.exe install` registers and starts the service; `run` runs the
+  worker in the foreground for debugging.
+
+If the service is not running, EXEC queues the job and times out cleanly
+(status -9 after the EVRP timeout) instead of hanging.  Build with `./build.sh`
+(also produces `evcore_exec.exe`).

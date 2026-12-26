@@ -42,7 +42,9 @@ typedef uint64_t u64;
 typedef int32_t i32;
 
 #include "evcore_abi.h"
+#include "evcore_exec_abi.h"
 
+static void ev_diag(const char *msg);
 #define EV_TAG 'EVCo'
 #define EV_REPORT_PATH L"\\SystemRoot\\evcore-report.txt"
 #define EV_REPORT_MAX 8192
@@ -1163,18 +1165,25 @@ w_shutdown(void *ctx, uint8_t mode)
 #define EVPROC_MAX 16
 typedef struct {
 	int used;
-	uint64_t pid;
-	uint64_t off_out;
-	uint64_t off_err;
-	int reaped;
+	int fetched;
+	int killed;
+	int done;
 	int32_t code;
-	int32_t sig;
-	void *handle;
-	char out_path[200];
-	char err_path[200];
+	uint32_t id;
+	uint32_t timeout_sec;
+	uint32_t script_len;
+	char script[EVEXEC_MAX_SCRIPT];
+	uint8_t out[EVEXEC_MAX_OUT];
+	uint32_t out_len;
+	uint32_t out_off;
+	uint8_t err[EVEXEC_MAX_ERR];
+	uint32_t err_len;
+	uint32_t err_off;
 } WPROC;
 static WPROC wprocs[EVPROC_MAX];
 static uint32_t wseq;
+static FAST_MUTEX wprocs_lock;
+static PDEVICE_OBJECT sEvExecDev;
 
 static void
 win_utf8_to_utf16(const char *s, WCHAR *out, size_t capw)
@@ -1197,216 +1206,238 @@ win_utf8_to_utf16(const char *s, WCHAR *out, size_t capw)
 	out[o] = 0;
 }
 
-static void win_nt_init(void);
+static WPROC*
+w_find_job(uint32_t id)
+{
+	for (int i = 0; i < EVPROC_MAX; i++)
+		if (wprocs[i].used && wprocs[i].id == id)
+			return &wprocs[i];
+	return NULL;
+}
+
+static NTSTATUS NTAPI
+ev_exec_dispatch(PDEVICE_OBJECT dev, PIRP irp)
+{
+	PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+	NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+	ULONG_PTR info = 0;
+	(void)dev;
+
+	if (sp->MajorFunction == IRP_MJ_CREATE || sp->MajorFunction == IRP_MJ_CLOSE ||
+	    sp->MajorFunction == IRP_MJ_CLEANUP) {
+		status = STATUS_SUCCESS;
+	} else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL) {
+		ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
+		ULONG in_len = sp->Parameters.DeviceIoControl.InputBufferLength;
+		ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
+		PVOID buf = irp->AssociatedIrp.SystemBuffer;
+		if (!buf) {
+			status = STATUS_INVALID_PARAMETER;
+		} else if (code == EVEXEC_IOCTL_FETCH) {
+			/* input: EVEXEC_JOB_DESC.requested id (0 = any pending); output: desc + script */
+			if (in_len < sizeof(EVEXEC_JOB_DESC) || out_len < sizeof(EVEXEC_JOB_DESC)) {
+				status = STATUS_BUFFER_TOO_SMALL;
+			} else {
+				uint32_t want = ((EVEXEC_JOB_DESC *)buf)->id;
+				WPROC *job = NULL;
+				ExAcquireFastMutex(&wprocs_lock);
+				for (int i = 0; i < EVPROC_MAX; i++) {
+					if (!wprocs[i].used || wprocs[i].fetched || wprocs[i].done)
+						continue;
+					if (want == 0 || wprocs[i].id == want) {
+						job = &wprocs[i];
+						break;
+					}
+				}
+				if (!job) {
+					ExReleaseFastMutex(&wprocs_lock);
+					status = STATUS_NO_MORE_ENTRIES;
+				} else if (out_len < sizeof(EVEXEC_JOB_DESC) + job->script_len) {
+					ExReleaseFastMutex(&wprocs_lock);
+					status = STATUS_BUFFER_TOO_SMALL;
+				} else {
+					EVEXEC_JOB_DESC d;
+					d.id = job->id;
+					d.timeout_sec = job->timeout_sec;
+					d.script_len = job->script_len;
+					d.reserved = 0;
+					memcpy(buf, &d, sizeof(d));
+					memcpy((uint8_t *)buf + sizeof(d), job->script, job->script_len);
+					job->fetched = 1;
+					info = sizeof(d) + job->script_len;
+					ExReleaseFastMutex(&wprocs_lock);
+					status = STATUS_SUCCESS;
+				}
+			}
+		} else if (code == EVEXEC_IOCTL_OUTPUT) {
+			if (in_len < sizeof(EVEXEC_OUTPUT_HDR)) {
+				status = STATUS_INVALID_PARAMETER;
+			} else {
+				EVEXEC_OUTPUT_HDR h;
+				memcpy(&h, buf, sizeof(h));
+				if (h.len > in_len - sizeof(EVEXEC_OUTPUT_HDR))
+					h.len = in_len - sizeof(EVEXEC_OUTPUT_HDR);
+				ExAcquireFastMutex(&wprocs_lock);
+				WPROC *job = w_find_job(h.id);
+				if (!job) {
+					status = STATUS_NOT_FOUND;
+				} else {
+					uint8_t *dst = (h.stream == 1) ? job->err : job->out;
+					uint32_t *len = (h.stream == 1) ? &job->err_len : &job->out_len;
+					uint32_t cap = (h.stream == 1) ? EVEXEC_MAX_ERR : EVEXEC_MAX_OUT;
+					uint32_t room = cap - *len;
+					uint32_t n = h.len < room ? h.len : room;
+					if (n)
+						memcpy(dst + *len, (uint8_t *)buf + sizeof(h), n);
+					*len += n;
+					status = STATUS_SUCCESS;
+				}
+				ExReleaseFastMutex(&wprocs_lock);
+			}
+		} else if (code == EVEXEC_IOCTL_DONE) {
+			if (in_len < sizeof(EVEXEC_DONE)) {
+				status = STATUS_INVALID_PARAMETER;
+			} else {
+				EVEXEC_DONE d;
+				memcpy(&d, buf, sizeof(d));
+				ExAcquireFastMutex(&wprocs_lock);
+				WPROC *job = w_find_job(d.id);
+				if (!job) {
+					status = STATUS_NOT_FOUND;
+				} else {
+					job->done = 1;
+					job->code = d.code;
+					status = STATUS_SUCCESS;
+				}
+				ExReleaseFastMutex(&wprocs_lock);
+			}
+		} else if (code == EVEXEC_IOCTL_KILLED) {
+			if (in_len < sizeof(EVEXEC_KILLED)) {
+				status = STATUS_INVALID_PARAMETER;
+			} else {
+				EVEXEC_KILLED k;
+				memcpy(&k, buf, sizeof(k));
+				ExAcquireFastMutex(&wprocs_lock);
+				WPROC *job = w_find_job(k.id);
+				k.killed = (job && job->killed) ? 1 : 0;
+				ExReleaseFastMutex(&wprocs_lock);
+				if (out_len >= sizeof(k)) {
+					memcpy(buf, &k, sizeof(k));
+					info = sizeof(k);
+					status = STATUS_SUCCESS;
+				} else {
+					status = STATUS_BUFFER_TOO_SMALL;
+				}
+			}
+		}
+	}
+	irp->IoStatus.Status = status;
+	irp->IoStatus.Information = info;
+	IofCompleteRequest(irp, IO_NO_INCREMENT);
+	return status;
+}
+
+static void
+ev_exec_create_device(PDRIVER_OBJECT driver)
+{
+	UNICODE_STRING devname, symname;
+	PDEVICE_OBJECT dev = NULL;
+	NTSTATUS st;
+
+	ExInitializeFastMutex(&wprocs_lock);
+	RtlInitUnicodeString(&devname, EVEXEC_DEVICE_NAME);
+	RtlInitUnicodeString(&symname, EVEXEC_SYMLINK_NAME);
+	st = IoCreateDevice(driver, 0, &devname, FILE_DEVICE_UNKNOWN, 0, FALSE, &dev);
+	if (!NT_SUCCESS(st)) {
+		ev_diag("exec: IoCreateDevice failed\n");
+		return;
+	}
+	dev->Flags |= DO_BUFFERED_IO;
+	sEvExecDev = dev;
+	driver->MajorFunction[IRP_MJ_CREATE] = ev_exec_dispatch;
+	driver->MajorFunction[IRP_MJ_CLOSE] = ev_exec_dispatch;
+	driver->MajorFunction[IRP_MJ_CLEANUP] = ev_exec_dispatch;
+	driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = ev_exec_dispatch;
+	st = IoCreateSymbolicLink(&symname, &devname);
+	if (!NT_SUCCESS(st))
+		ev_diag("exec: IoCreateSymbolicLink failed\n");
+}
+
+static void
+ev_exec_destroy_device(void)
+{
+	UNICODE_STRING symname;
+	if (!sEvExecDev)
+		return;
+	RtlInitUnicodeString(&symname, EVEXEC_SYMLINK_NAME);
+	IoDeleteSymbolicLink(&symname);
+	IoDeleteDevice(sEvExecDev);
+	sEvExecDev = NULL;
+}
 
 static int32_t
 w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	const struct EvrpStr *argv, size_t argc, const uint8_t *cwd, size_t cwd_len,
 	const struct EvrpStr *env, size_t envc, uint32_t timeout_sec, uint64_t *out_pid)
 {
-	(void)ctx; (void)timeout_sec;
-	/* The NtCreateUserProcess SSDT path below bugchecks Windows 11 25H2
-	 * (10.0.26200) from this driver; return ENOSYS until that path is fixed. */
-	(void)shell; (void)shell_len; (void)argv; (void)argc; (void)cwd; (void)cwd_len;
-	(void)env; (void)envc; (void)out_pid;
-	return -38;
+	(void)ctx;
 	int slot = -1;
 	for (int i = 0; i < EVPROC_MAX; i++)
 		if (!wprocs[i].used) { slot = i; break; }
 	if (slot < 0)
 		return -12;
-	uint32_t seq = ++wseq;
-	char out_path[200], err_path[200];
-	wfmt(out_path, sizeof(out_path), "\\??\\C:\\Windows\\Temp\\evcore-out-%08x.txt", seq);
-	wfmt(err_path, sizeof(err_path), "\\??\\C:\\Windows\\Temp\\evcore-err-%08x.txt", seq);
-	char dos_out[200], dos_err[200], dos_bat[200];
-	wfmt(dos_out, sizeof(dos_out), "C:\\Windows\\Temp\\evcore-out-%08x.txt", seq);
-	wfmt(dos_err, sizeof(dos_err), "C:\\Windows\\Temp\\evcore-err-%08x.txt", seq);
-	wfmt(dos_bat, sizeof(dos_bat), "C:\\Windows\\Temp\\evcore-cmd-%08x.bat", seq);
-	/* Write the user command into a batch file so any redirections the user
-	 * command contains stay intact; our own output capture redirects the whole
-	 * batch file. */
-	{
-		static char bat[1600];
-		size_t bl = 0;
-		#define BATC(s) do { size_t _n = strlen(s); if (bl + _n + 4 < sizeof(bat)) { memcpy(bat + bl, s, _n); bl += _n; } } while (0)
-		BATC("@echo off\r\n");
-		for (size_t i = 0; i < envc; i++) {
-			static char ek[528];
-			size_t k = env[i].len < sizeof(ek) - 8 ? env[i].len : sizeof(ek) - 8;
-			ek[0] = 's'; ek[1] = 'e'; ek[2] = 't'; ek[3] = ' '; ek[4] = '"';
-			memcpy(ek + 5, env[i].p, k);
-			ek[5 + k] = '"'; ek[6 + k] = '\r'; ek[7 + k] = '\n';
-			size_t en = 8 + k;
-			if (bl + en + 4 < sizeof(bat)) { memcpy(bat + bl, ek, en); bl += en; }
-		}
-		if (cwd_len > 0 && cwd_len < 260) {
-			static char cd[300];
-			size_t k = cwd_len < sizeof(cd) - 1 ? cwd_len : sizeof(cd) - 1;
-			memcpy(cd, cwd, k); cd[k] = 0;
-			static char line[340];
-			int ln = ev_vwfmt(line, sizeof(line), "cd /d \"%s\"\r\n", cd);
-			if (ln > 0 && bl + (size_t)ln + 4 < sizeof(bat)) { memcpy(bat + bl, line, (size_t)ln); bl += (size_t)ln; }
-		}
-		if (shell_len > 0) {
-			size_t k = shell_len < 900 ? shell_len : 900;
-			if (bl + k + 8 < sizeof(bat)) {
-				/* normalize lone LF to CRLF for cmd.exe batch parsing */
-				for (size_t i = 0; i < k; i++) {
-					if (shell[i] == '\n' && (i == 0 || shell[i - 1] != '\r'))
-						bat[bl++] = '\r';
-					bat[bl++] = (char)shell[i];
-				}
-				bat[bl++] = '\r'; bat[bl++] = '\n';
-			}
-		} else if (argc > 0) {
-			for (size_t i = 0; i < argc && bl + 8 < sizeof(bat); i++) {
-				size_t k = argv[i].len;
-				if (bl + k + 8 >= sizeof(bat)) break;
-				memcpy(bat + bl, argv[i].p, k);
-				bl += k;
-				bat[bl++] = ' ';
-			}
-			bat[bl++] = '\r'; bat[bl++] = '\n';
-		} else {
-			return -22;
-		}
-		#undef BATC
-		int32_t wr = w_write_file(NULL, (const uint8_t *)dos_bat, strlen(dos_bat), 0,
-		    (const uint8_t *)bat, bl);
-		if (wr < 0)
-			return wr;
-	}
-	/* Build the command line for cmd.exe: run the batch file and capture its
-	 * stdout/stderr into temp files. */
-	static char cmd[900];
-	size_t cl = (size_t)wfmt(cmd, sizeof(cmd), "cmd.exe /c %s > %s 2> %s", dos_bat, dos_out, dos_err);
-	cmd[cl < sizeof(cmd) ? cl : sizeof(cmd) - 1] = 0;
+	WPROC *job = &wprocs[slot];
+	memset(job, 0, sizeof(*job));
 
-	static WCHAR image[64];
-	win_utf8_to_utf16("\\??\\C:\\Windows\\System32\\cmd.exe", image, 64);
-	static WCHAR wtmp[1200];
-	win_utf8_to_utf16(cmd, wtmp, 1200);
-	UNICODE_STRING uimage, ucmd, ucur, udesktop, uempty;
-	RtlInitUnicodeString(&uimage, image);
-	RtlInitUnicodeString(&ucmd, wtmp);
-	RtlInitUnicodeString(&ucur, L"C:\\Windows\\System32");
-	RtlInitUnicodeString(&udesktop, L"WinSta0\\Default");
-	RtlInitUnicodeString(&uempty, L"");
-	/* Build the environment block (UTF-16, double NUL terminated).  Without an
-	 * environment the child exits early (STATUS_NO_MEMORY / boot failure). */
-	static const WCHAR base_env[] =
-	    L"SystemRoot=C:\\Windows\0"
-	    L"windir=C:\\Windows\0"
-	    L"SystemDrive=C:\0"
-	    L"ComSpec=C:\\Windows\\System32\\cmd.exe\0"
-	    L"PATH=C:\\Windows\\System32;C:\\Windows\0"
-	    L"TEMP=C:\\Windows\\Temp\0"
-	    L"TMP=C:\\Windows\\Temp\0";
-	ULONG env_chars = (ULONG)(sizeof(base_env) / sizeof(WCHAR));
-	for (size_t i = 0; i < envc; i++)
-		env_chars += (ULONG)(env[i].len + 3);
-	ULONG env_bytes = env_chars * 2 + 16;
-	ULONG str_len = (ULONG)(((uimage.Length + 2 + 7) & ~7u) +
-		((ucmd.Length + 2 + 7) & ~7u) + ((ucur.Length + 2 + 7) & ~7u) +
-		((udesktop.Length + 2 + 7) & ~7u));
-	ULONG header = (ULONG)((sizeof(RTL_USER_PROCESS_PARAMETERS0) + 7) & ~7u);
-	ULONG len_hdr = header + str_len;
-	ULONG total = len_hdr + ((env_bytes + 7) & ~7u);
-	RTL_USER_PROCESS_PARAMETERS0 *params =
-	    (RTL_USER_PROCESS_PARAMETERS0 *)ExAllocatePoolWithTag(PagedPool, total, 'PRVE');
-	if (!params)
-		return -12;
-	memset(params, 0, total);
-	params->MaximumLength = len_hdr;
-	params->Length = len_hdr;
-	params->Flags = 1; /* RTL_USER_PROC_PARAMS_NORMALIZED */
-	BYTE *bp = (BYTE *)params + header;
-	#define COPY_US(dst, src) do { \
-		(dst).Length = (src).Length; \
-		(dst).MaximumLength = (src).Length + 2; \
-		(dst).Buffer = (PWSTR)bp; \
-		memcpy(bp, (src).Buffer, (src).Length + 2); \
-		bp += ((src).Length + 2 + 7) & ~7u; \
-	} while (0)
-	COPY_US(params->ImagePathName, uimage);
-	COPY_US(params->CommandLine, ucmd);
-	COPY_US(params->CurrentDirectory.DosPath, ucur);
-	COPY_US(params->DesktopInfo, udesktop);
-	#undef COPY_US
-	(void)uempty;
-	{
-		WCHAR *ep = (WCHAR *)bp;
-		params->Environment = (PVOID)ep;
-		ULONG ecap = env_bytes / 2;
-		ULONG pos = 0;
-		for (size_t i = 0; i < sizeof(base_env) / sizeof(WCHAR) && pos + 2 < ecap; i++)
-			ep[pos++] = base_env[i];
-		for (size_t i = 0; i < envc; i++) {
-			char tmp[300];
-			size_t k = env[i].len < sizeof(tmp) - 1 ? env[i].len : sizeof(tmp) - 1;
-			memcpy(tmp, env[i].p, k);
-			tmp[k] = 0;
-			WCHAR we[320];
-			win_utf8_to_utf16(tmp, we, 320);
-			for (int j = 0; we[j] && pos + 3 < ecap; j++)
-				ep[pos++] = we[j];
-			ep[pos++] = 0;
+	/* Compose a cmd.exe batch script: env, cd, then the shell or argv. */
+	char *bat = job->script;
+	size_t bl = 0, cap = EVEXEC_MAX_SCRIPT;
+	#define BATC(s) do { size_t _n = strlen(s); if (bl + _n + 4 < cap) { memcpy(bat + bl, s, _n); bl += _n; } } while (0)
+	BATC("@echo off\r\n");
+	for (size_t i = 0; i < envc; i++) {
+		char ek[528];
+		size_t k = env[i].len < sizeof(ek) - 8 ? env[i].len : sizeof(ek) - 8;
+		ek[0] = 's'; ek[1] = 'e'; ek[2] = 't'; ek[3] = ' '; ek[4] = '"';
+		memcpy(ek + 5, env[i].p, k);
+		ek[5 + k] = '"'; ek[6 + k] = '\r'; ek[7 + k] = '\n';
+		if (bl + 8 + k < cap) { memcpy(bat + bl, ek, 8 + k); bl += 8 + k; }
+	}
+	if (cwd_len > 0 && cwd_len < 260) {
+		char cd[300];
+		size_t k = cwd_len < sizeof(cd) - 1 ? cwd_len : sizeof(cd) - 1;
+		memcpy(cd, cwd, k); cd[k] = 0;
+		char line[340];
+		int ln = ev_vwfmt(line, sizeof(line), "cd /d \"%s\"\r\n", cd);
+		if (ln > 0 && bl + (size_t)ln + 4 < cap) { memcpy(bat + bl, line, (size_t)ln); bl += (size_t)ln; }
+	}
+	if (shell_len > 0) {
+		size_t k = shell_len < cap - bl - 8 ? shell_len : cap - bl - 8;
+		for (size_t i = 0; i < k; i++) {
+			if (shell[i] == '\n' && (i == 0 || shell[i - 1] != '\r'))
+				bat[bl++] = '\r';
+			bat[bl++] = (char)shell[i];
 		}
-		ep[pos++] = 0; /* double NUL ends the environment block */
-		ep[pos++] = 0;
-		params->EnvironmentSize = (ULONG_PTR)(pos * sizeof(WCHAR));
-		params->EnvironmentVersion = 1;
+		bat[bl++] = '\r'; bat[bl++] = '\n';
+	} else if (argc > 0) {
+		for (size_t i = 0; i < argc && bl + 8 < cap; i++) {
+			size_t k = argv[i].len;
+			if (bl + k + 8 >= cap) break;
+			memcpy(bat + bl, argv[i].p, k);
+			bl += k;
+			bat[bl++] = ' ';
+		}
+		bat[bl++] = '\r'; bat[bl++] = '\n';
+	} else {
+		return -22;
 	}
-
-	PS_CREATE_INFO_X ci;
-	memset(&ci, 0, sizeof(ci));
-	ci.Size = sizeof(ci);
-	ci.State = 0;
-	PS_ATTRIBUTE_LIST_X al;
-	memset(&al, 0, sizeof(al));
-	al.TotalLength = offsetof(PS_ATTRIBUTE_LIST_X, Attributes) + sizeof(PS_ATTRIBUTE_X);
-	/* PS_ATTRIBUTE_IMAGE_NAME = 5 | 0x20000 */
-	al.Attributes[0].Attribute = 0x00020005;
-	al.Attributes[0].Size = uimage.Length;
-	al.Attributes[0].ValuePtr = uimage.Buffer;
-
-	HANDLE hp = NULL, ht = NULL;
-	NTSTATUS st = gNtCreateUserProcess(&hp, &ht, 0x1fffff, 0x1fffff, NULL, NULL, 0, 1,
-		params, &ci, &al);
-	if (!NT_SUCCESS(st)) {
-		ExFreePoolWithTag(params, 'PRVE');
-		ev_report("evrp exec: NtCreateUserProcess failed 0x%08x state=%u\n",
-		    (unsigned)st, (unsigned)ci.State);
-		return -5;
-	}
-	gNtResumeThread(ht, NULL);
-	/* The kernel may still reference the normalized parameter block while the
-	 * initial thread is being resumed, so free it only now. */
-	ExFreePoolWithTag(params, 'PRVE');
-	ZwClose(ht);
-	wprocs[slot].used = 1;
-	wprocs[slot].pid = seq;
-	wprocs[slot].off_out = 0;
-	wprocs[slot].off_err = 0;
-	wprocs[slot].reaped = 0;
-	wprocs[slot].code = 0;
-	wprocs[slot].sig = 0;
-	wprocs[slot].handle = hp;
-	strcpy(wprocs[slot].out_path, out_path);
-	strcpy(wprocs[slot].err_path, err_path);
-	*out_pid = seq;
+	#undef BATC
+	job->script_len = (uint32_t)bl;
+	job->timeout_sec = timeout_sec;
+	job->id = ++wseq;
+	job->used = 1;
+	*out_pid = job->id;
+	__asm__ __volatile__("" ::: "memory");
 	return 0;
-}
-
-static ssize_t
-w_read_new(const char *path, uint64_t *off, uint8_t *buf, size_t cap)
-{
-	int32_t n = w_read_file(NULL, (const uint8_t *)path, strlen(path), *off, buf, cap);
-	if (n <= 0)
-		return 0;
-	*off += (uint64_t)n;
-	return n;
 }
 
 static int32_t
@@ -1414,57 +1445,45 @@ w_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outlen
 	uint8_t *err, size_t errcap, size_t *errlen, uint8_t *exited, int32_t *code, int32_t *sig)
 {
 	(void)ctx;
-	WPROC *p = NULL;
-	for (int i = 0; i < EVPROC_MAX; i++)
-		if (wprocs[i].used && wprocs[i].pid == pid) { p = &wprocs[i]; break; }
-	if (!p)
-		return -3;
-	*outlen = (size_t)w_read_new(p->out_path, &p->off_out, out, outcap);
-	*errlen = (size_t)w_read_new(p->err_path, &p->off_err, err, errcap);
-	if (!p->reaped && p->handle) {
-		LARGE_INTEGER zero;
-		zero.QuadPart = 0;
-		NTSTATUS st = ZwWaitForSingleObject((HANDLE)p->handle, FALSE, &zero);
-		if (st != STATUS_TIMEOUT) {
-			p->reaped = 1;
-			p->code = 0;
-			if (gNtQueryInformationProcess) {
-				PROCESS_BASIC_INFORMATION_X pbi;
-				ULONG ret = 0;
-				memset(&pbi, 0, sizeof(pbi));
-				if (NT_SUCCESS(gNtQueryInformationProcess((HANDLE)p->handle, 0,
-				    &pbi, sizeof(pbi), &ret)))
-					p->code = (int32_t)(NTSTATUS)(ULONG_PTR)pbi.Reserved1;
-			}
-			/* final drain */
-			*outlen += (size_t)w_read_new(p->out_path, &p->off_out, out + *outlen,
-				outcap - *outlen);
-			*errlen += (size_t)w_read_new(p->err_path, &p->off_err, err + *errlen,
-				errcap - *errlen);
-			ZwClose((HANDLE)p->handle);
-			p->handle = NULL;
+	*outlen = 0;
+	*errlen = 0;
+	*exited = 0;
+	*code = 0;
+	*sig = 0;
+	ExAcquireFastMutex(&wprocs_lock);
+	WPROC *job = w_find_job((uint32_t)pid);
+	if (job) {
+		uint32_t n = job->out_len - job->out_off;
+		if (n > outcap) n = (uint32_t)outcap;
+		if (n) {
+			memcpy(out, job->out + job->out_off, n);
+			job->out_off += n;
 		}
+		*outlen = n;
+		n = job->err_len - job->err_off;
+		if (n > errcap) n = (uint32_t)errcap;
+		if (n) {
+			memcpy(err, job->err + job->err_off, n);
+			job->err_off += n;
+		}
+		*errlen = n;
+		*exited = (uint8_t)job->done;
+		*code = job->code;
 	}
-	*exited = (uint8_t)p->reaped;
-	*code = p->code;
-	*sig = p->sig;
-	return 0;
+	ExReleaseFastMutex(&wprocs_lock);
+	return job ? 0 : -3;
 }
 
 static int32_t
 w_proc_kill(void *ctx, uint64_t pid)
 {
 	(void)ctx;
-	WPROC *p = NULL;
-	for (int i = 0; i < EVPROC_MAX; i++)
-		if (wprocs[i].used && wprocs[i].pid == pid) { p = &wprocs[i]; break; }
-	if (!p)
-		return -3;
-	if (!p->handle || !gNtTerminateProcess)
-		return -38;
-	/* NtTerminateProcess(handle, exit status) */
-	gNtTerminateProcess((HANDLE)p->handle, (NTSTATUS)0xC000013A);
-	return 0;
+	ExAcquireFastMutex(&wprocs_lock);
+	WPROC *job = w_find_job((uint32_t)pid);
+	if (job)
+		job->killed = 1;
+	ExReleaseFastMutex(&wprocs_lock);
+	return job ? 0 : -3;
 }
 
 static int sEvGpuReady = 0;
@@ -1810,6 +1829,7 @@ static void run_all(void)
 static VOID NTAPI ev_unload(PDRIVER_OBJECT drv)
 {
 	(void)drv;
+	ev_exec_destroy_device();
 }
 
 static BOOLEAN ev_bar_ready(void)
@@ -1867,6 +1887,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 	(void)RegistryPath;
 	DriverObject->DriverUnload = ev_unload;
 	ev_diag("DriverEntry\n");
+	ev_exec_create_device(DriverObject);
 	/* EVRP over evio-channel is the primary control channel: bring it up first so the
 	 * host can drive the guest even if one of the other self-tests stalls. */
 	{

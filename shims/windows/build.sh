@@ -34,6 +34,13 @@ fi
 "$CC" -nostdlib -o evcore_x86_64.sys evcore_x86_64.o \
 	virtio_core_x86_64.a -lntoskrnl -lhal -lgcc "${LDFLAGS[@]}"
 
+# User-mode EVRP EXEC worker: a normal Win32 service that runs queued jobs with
+# CreateProcessW + Job Object and streams output back over \Device\EvCoreExec.
+if command -v x86_64-w64-mingw32-gcc >/dev/null; then
+	x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -I. -o evcore_exec.exe evcore_exec.c
+	echo "built $PWD/evcore_exec.exe"
+fi
+
 if [ -n "${EVSIGN_CERT:-}" ] && [ -n "${EVSIGN_KEY:-}" ] && command -v osslsigncode >/dev/null; then
 	osslsigncode sign -certs "$EVSIGN_CERT" -key "$EVSIGN_KEY" -n evcore \
 		-h sha256 -in evcore_x86_64.sys -out evcore_x86_64.signed.sys >/dev/null
