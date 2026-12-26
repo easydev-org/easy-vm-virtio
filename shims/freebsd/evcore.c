@@ -90,7 +90,8 @@ struct evcore_softc {
 	int gpu_mode;
 	int snd_mode;
 	int evio_mode;
-	int rpc_evio;
+	int evio_evrp;
+	struct proc *evio_kproc;
 	struct proc *kproc;
 	/* Real block device (GEOM g_disk) */
 	struct disk *blk_disk;
@@ -809,7 +810,6 @@ static struct FileOpsTable evcore_ops = {
 	.proc_poll = ops_proc_poll,
 	.proc_kill = ops_proc_kill,
 	.shutdown = ops_shutdown,
-	.set_display = NULL,
 };
 
 
@@ -1209,9 +1209,9 @@ evcore_thread(void *arg)
 	if (rootvnode != NULL)
 		pwd_set_rootvnode();
 	while (sc->attached) {
-		if (sc->rpc_evio) {
-			(void) evio_channel_poll();
-			(void) virtio_rpc_poll_evio();
+		if (sc->evio_evrp) {
+			evio_channel_poll();
+			virtio_rpc_poll_evio();
 		} else {
 			virtio_serial_poll();
 			virtio_rpc_poll();
@@ -1532,63 +1532,62 @@ evcore_attach(device_t dev)
 		return (0);
 	}
 	if (pci_get_device(dev) == 0x106a) {
-		const char *ev = kern_getenv("evcore_rpc_evio");
+		struct EvEvioTest t;
 
-		if (ev != NULL && ev[0] == '1') {
-			int rc2;
-			rc2 = evio_channel_init_pci(&sc->hal, &bars);
-			if (rc2 != 0) {
-				device_printf(dev, "evio_channel_init_pci failed rc=%d\n", rc2);
-				evcore_unmap_bars(sc);
-				return (ENXIO);
-			}
-			rc2 = evio_channel_connect(1);
-			for (i = 0; rc2 == 0 && i < 2000; i++) {
-				evio_channel_poll();
-				if (evio_channel_state() == 2)
-					break;
-				DELAY(1000);
-			}
-			if (rc2 != 0 || evio_channel_state() != 2) {
-				device_printf(dev, "evio-channel connect failed rc=%d state=%d\n",
-				    rc2, evio_channel_state());
-				evcore_unmap_bars(sc);
-				return (ENXIO);
-			}
-			rc = virtio_rpc_init(&evcore_ops, name, (uint8_t *)"fileos-freebsd-1");
-			if (rc != 0) {
-				device_printf(dev, "virtio_rpc_init failed rc=%d\n", rc);
-				evcore_unmap_bars(sc);
-				return (ENXIO);
-			}
-			sc->rpc_evio = 1;
-			sc->attached = 1;
-			evcore_sc = sc;
-			error = kproc_create(evcore_thread, sc, &sc->kproc, 0, 16, "evcore");
-			if (error != 0) {
-				device_printf(dev, "kproc_create failed %d\n", error);
-				sc->attached = 0;
-				return (error);
-			}
-			device_printf(dev, "EVRP RPC server running on evio-channel\n");
-			return (0);
+		ev_evio_selftest(&sc->hal, &bars, &t);
+		if (t.ch_init_rc != 0) {
+			device_printf(dev, "evio_channel_init_pci failed rc=%d\n", t.ch_init_rc);
+			evcore_unmap_bars(sc);
+			return (ENXIO);
 		}
-		{
-			struct EvEvioTest t;
-
-			ev_evio_selftest(&sc->hal, &bars, &t);
-			if (t.ch_init_rc != 0) {
-				device_printf(dev, "evio_channel_init_pci failed rc=%d\n", t.ch_init_rc);
-				evcore_unmap_bars(sc);
-				return (ENXIO);
-			}
-			device_printf(dev, "evio-channel state=%d send=%d recv=%d data=%.32s\n",
-			    t.state, t.send_rc, t.recv_rc, t.data);
-			device_printf(dev, t.ch_pass ? "EVIO_CHANNEL_TEST PASS\n" : "EVIO_CHANNEL_TEST FAIL\n");
+		device_printf(dev, "evio-channel state=%d send=%d recv=%d data=%.32s\n",
+		    t.state, t.send_rc, t.recv_rc, t.data);
+		device_printf(dev, t.ch_pass ? "EVIO_CHANNEL_TEST PASS\n" : "EVIO_CHANNEL_TEST FAIL\n");
+		/*
+		 * The self-test tears the channel down. Re-init and serve EVRP over
+		 * evio-channel (channel 1) instead of virtio-serial.
+		 */
+		rc = evio_channel_init_pci(&sc->hal, &bars);
+		if (rc != 0) {
+			device_printf(dev, "evio_channel_init_pci (EVRP) failed rc=%d\n", rc);
 			evcore_unmap_bars(sc);
 			sc->evio_mode = 1;
 			return (0);
 		}
+		evio_channel_connect(1);
+		for (i = 0; i < 2000; i++) {
+			evio_channel_poll();
+			if (evio_channel_state() == 2)
+				break;
+			DELAY(1000);
+		}
+		if (evio_channel_state() != 2) {
+			device_printf(dev, "evio-channel did not connect (state=%d)\n",
+			    evio_channel_state());
+			evcore_unmap_bars(sc);
+			sc->evio_mode = 1;
+			return (0);
+		}
+		rc = virtio_rpc_init(&evcore_ops, name, (uint8_t *)"fileos-freebsd-1");
+		if (rc != 0) {
+			device_printf(dev, "virtio_rpc_init (evio) failed rc=%d\n", rc);
+			evcore_unmap_bars(sc);
+			sc->evio_mode = 1;
+			return (0);
+		}
+		sc->evio_evrp = 1;
+		sc->evio_mode = 1;
+		sc->attached = 1;
+		evcore_sc = sc;
+		error = kproc_create(evcore_thread, sc, &sc->evio_kproc, 0, 16, "evcore");
+		if (error != 0) {
+			device_printf(dev, "kproc_create (evio) failed %d\n", error);
+			sc->attached = 0;
+			evcore_unmap_bars(sc);
+			return (error);
+		}
+		device_printf(dev, "EVRP server running on evio-channel\n");
+		return (0);
 	}
 	if (pci_get_device(dev) == 0x1050) {
 		struct EvGpuTest t;
@@ -1623,18 +1622,8 @@ evcore_attach(device_t dev)
 		return (0);
 	}
 	if (pci_get_device(dev) == 0x106b) {
-		const char *evs = kern_getenv("evcore_rpc_evio");
 		struct EvEvioTest t;
 
-		/*
-		 * In RPC-over-evio mode the evio-channel instance owns the shared dma_pool;
-		 * initialising evio-shmem here would re-key the pool's HAL and release the
-		 * channel's queues, so leave this device unbound.
-		 */
-		if (evs != NULL && evs[0] == '1') {
-			evcore_unmap_bars(sc);
-			return (ENXIO);
-		}
 		ev_evio_selftest(&sc->hal, &bars, &t);
 		if (t.shm_init_rc != 0) {
 			device_printf(dev, "evio_shmem_init_pci failed rc=%d\n", t.shm_init_rc);
@@ -1738,6 +1727,10 @@ evcore_detach(device_t dev)
 		sc->input_mode = 0;
 		sc->gpu_mode = 0;
 		sc->snd_mode = 0;
+		if (sc->evio_evrp) {
+			sc->evio_evrp = 0;
+			evio_channel_shutdown();
+		}
 		sc->evio_mode = 0;
 		evcore_sc = NULL;
 		evcore_unmap_bars(sc);
