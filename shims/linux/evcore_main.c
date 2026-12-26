@@ -51,6 +51,7 @@
 #include <linux/skbuff.h>
 #include <linux/random.h>
 #include <linux/hw_random.h>
+#include <linux/mm.h>
 #include <linux/input.h>
 #include <linux/input-event-codes.h>
 
@@ -1831,6 +1832,13 @@ struct evaux_dev {
 	struct task_struct *input_thread;
 	volatile int input_stop;
 	int input_opened;
+	/* Native virtio-balloon: a kthread follows config num_pages and
+	 * inflates/deflates pages allocated from the kernel page allocator. */
+#define EVBALLOON_MAX_PAGES 8192
+	struct page *balloon_pages[EVBALLOON_MAX_PAGES];
+	int balloon_npages;
+	struct task_struct *balloon_thread;
+	volatile int balloon_stop;
 };
 
 static int evaux_map_bars(struct evaux_dev *d, struct BarMap *bars)
@@ -1930,6 +1938,47 @@ static int evaux_input_thread(void *arg)
 		} else {
 			msleep(5);
 		}
+	}
+	return 0;
+}
+
+static int evaux_balloon_thread(void *arg)
+{
+	struct evaux_dev *d = arg;
+
+	while (!d->balloon_stop) {
+		uint32_t target;
+
+		/* Refresh num_pages / actual from the device config space. */
+		(void)virtio_balloon_config_actual();
+		target = virtio_balloon_num_pages();
+		while (virtio_balloon_actual() < target &&
+		       d->balloon_npages < EVBALLOON_MAX_PAGES) {
+			struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+			uint32_t pfn;
+
+			if (!pg)
+				break;
+			pfn = (uint32_t)page_to_pfn(pg);
+			if (virtio_balloon_inflate(&pfn, 1) != 1) {
+				__free_page(pg);
+				break;
+			}
+			d->balloon_pages[d->balloon_npages++] = pg;
+		}
+		while (virtio_balloon_actual() > target && d->balloon_npages > 0) {
+			struct page *pg = d->balloon_pages[d->balloon_npages - 1];
+			uint32_t pfn = (uint32_t)page_to_pfn(pg);
+
+			if (virtio_balloon_deflate(&pfn, 1) != 1)
+				break;
+			d->balloon_npages--;
+			__free_page(pg);
+		}
+		/* Keep the device config `actual` in sync with the core state. */
+		if (virtio_balloon_actual() == 0 && d->balloon_npages == 0)
+			(void)virtio_balloon_config_actual();
+		msleep(100);
 	}
 	return 0;
 }
@@ -2046,6 +2095,20 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 		ev_balloon_selftest(&d->hal, &bars, &t);
 		dev_info(&pdev->dev, "virtio-balloon selftest %s\n", t.pass ? "PASS" : "FAIL");
+		if (virtio_balloon_init_pci(&d->hal, &bars) != 0) {
+			rc = -ENODEV;
+			goto err_unmap;
+		}
+		d->balloon_stop = 0;
+		d->balloon_npages = 0;
+		d->balloon_thread = kthread_run(evaux_balloon_thread, d, "evcore-balloon");
+		if (IS_ERR(d->balloon_thread)) {
+			rc = PTR_ERR(d->balloon_thread);
+			d->balloon_thread = NULL;
+			virtio_balloon_shutdown();
+			goto err_unmap;
+		}
+		dev_info(&pdev->dev, "virtio-balloon registered as native balloon device\n");
 		break;
 	}
 	case 0x1050: { /* virtio-gpu */
@@ -2102,6 +2165,22 @@ static void evaux_remove(struct pci_dev *pdev)
 	}
 	if (d->did == 0x1052)
 		virtio_input_shutdown();
+	if (d->balloon_thread) {
+		int i;
+
+		d->balloon_stop = 1;
+		kthread_stop(d->balloon_thread);
+		d->balloon_thread = NULL;
+		/* Return every ballooned page to the kernel before tearing down. */
+		for (i = d->balloon_npages - 1; i >= 0; i--) {
+			uint32_t pfn = (uint32_t)page_to_pfn(d->balloon_pages[i]);
+
+			(void)virtio_balloon_deflate(&pfn, 1);
+			__free_page(d->balloon_pages[i]);
+		}
+		d->balloon_npages = 0;
+		virtio_balloon_shutdown();
+	}
 	evaux_unmap_bars(d);
 	pci_clear_master(pdev);
 	pci_disable_device(pdev);
