@@ -20,6 +20,7 @@
 #include <sys/param.h>
 #include <sys/reboot.h>
 #include <sys/systm.h>
+#include <sys/random.h>
 #include <sys/kernel.h>
 #include <sys/module.h>
 #include <sys/malloc.h>
@@ -1727,8 +1728,18 @@ evcore_attach(device_t dev)
 		    (unsigned long long)t.feats, t.n1, t.n2,
 		    t.data[0], t.data[1], t.data[2], t.data[3]);
 		device_printf(dev, t.pass ? "RNG_TEST PASS\n" : "RNG_TEST FAIL\n");
+		if (virtio_rng_init_pci(&sc->hal, &bars) == 0) {
+			uint8_t rnd[64];
+			int n = virtio_rng_read(rnd, sizeof(rnd));
+			if (n > 0) {
+				add_buffer_randomness_src((const char *)rnd, n, 0);
+				sc->rng_mode = 1;
+				device_printf(dev, "virtio-rng added %d bytes to random(4)\n", n);
+			} else {
+				virtio_rng_shutdown();
+			}
+		}
 		sc->attached = 1;
-		sc->rng_mode = 1;
 		return (0);
 	}
 	if (pci_get_device(dev) == 0x1045) {
@@ -1933,6 +1944,8 @@ evcore_detach(device_t dev)
 		evblk_detach(sc);
 	if (sc->net_mode)
 		evnet_detach(sc);
+	if (sc->rng_mode)
+		virtio_rng_shutdown();
 	if (!sc->blk_mode && !sc->rng_mode && !sc->balloon_mode && !sc->net_mode &&
 	    !sc->input_mode && !sc->gpu_mode &&
 	    !sc->snd_mode && !sc->evio_mode)
