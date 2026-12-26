@@ -1859,7 +1859,23 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		    (unsigned long long)t.feats, t.n1, t.n2,
 		    t.data[0], t.data[1], t.data[2], t.data[3]);
 		printf(t.pass ? "evcore: RNG_TEST PASS\n" : "evcore: RNG_TEST FAIL\n");
-		sc->rng_mode = 1;
+		/* Re-init after the selftest shut the device down and feed the kernel
+		 * entropy pool via enqueue_randomness(). */
+		if (virtio_rng_init_pci(&sc->hal, &bars) == 0) {
+			uint8_t rnd[64];
+			int n = virtio_rng_read(rnd, sizeof(rnd));
+			if (n > 0) {
+				for (int i = 0; (i + 1) * (int)sizeof(u_int) <= n; i++) {
+					u_int v;
+					memcpy(&v, rnd + i * sizeof(u_int), sizeof(v));
+					enqueue_randomness(v);
+				}
+				sc->rng_mode = 1;
+				printf("evcore: virtio-rng enqueued %d bytes into rnd(4)\n", n);
+				return;
+			}
+			virtio_rng_shutdown();
+		}
 		return;
 	}
 	if (PCI_PRODUCT(pa->pa_id) == 0x1045) {
