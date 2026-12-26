@@ -61,7 +61,7 @@
             <key>IOClass</key>
             <string>EvNetDriver</string>
             <key>IOPCIPrimaryMatch</key>
-            <string>0x10411af4</string>
+            <string>0x10001af4 0x10411af4</string>
             <key>IOProbeScore</key>
             <integer>100000</integer>
             <key>IOProviderClass</key>
