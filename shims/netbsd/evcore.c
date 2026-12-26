@@ -67,6 +67,8 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcidevs.h>
 #include <sys/rndsource.h>
+#include <uvm/uvm_extern.h>
+#include <uvm/uvm_page.h>
 #include <dev/wscons/wsconsio.h>
 #include <dev/wscons/wsksymdef.h>
 #include <dev/wscons/wsksymvar.h>
@@ -127,6 +129,12 @@ struct evcore_softc {
 	int rpc_evio;
 	int rng_mode;
 	int balloon_mode;
+#define EVBALLOON_MAX_PAGES 8192
+	struct vm_page *balloon_pages[EVBALLOON_MAX_PAGES];
+	int balloon_npages;
+	lwp_t *balloon_lwp;
+	volatile int balloon_stop;
+	volatile int balloon_done;
 	int net_mode;
 	struct krndsource rnd_source;
 	lwp_t *lwp;
@@ -1816,6 +1824,55 @@ evcore_find_pci(void *cookie, const struct pci_attach_args *pa)
 	return (1);
 }
 
+/* ---- native virtio-balloon ---- */
+
+static void
+evcore_balloon_thread(void *arg)
+{
+	struct evcore_softc *sc = arg;
+
+	while (!sc->balloon_stop) {
+		uint32_t target;
+
+		(void)virtio_balloon_config_actual();
+		target = virtio_balloon_num_pages();
+		while (virtio_balloon_actual() < target &&
+		    sc->balloon_npages < EVBALLOON_MAX_PAGES) {
+			struct vm_page *pg;
+			uint32_t pfn;
+
+			KERNEL_LOCK(1, NULL);
+			pg = uvm_pagealloc(NULL, 0, NULL, UVM_PGA_ZERO);
+			KERNEL_UNLOCK_ONE(NULL);
+			if (pg == NULL)
+				break;
+			pfn = (uint32_t)(VM_PAGE_TO_PHYS(pg) >> PAGE_SHIFT);
+			if (virtio_balloon_inflate(&pfn, 1) != 1) {
+				KERNEL_LOCK(1, NULL);
+				uvm_pagefree(pg);
+				KERNEL_UNLOCK_ONE(NULL);
+				break;
+			}
+			sc->balloon_pages[sc->balloon_npages++] = pg;
+		}
+		while (virtio_balloon_actual() > target && sc->balloon_npages > 0) {
+			struct vm_page *pg = sc->balloon_pages[sc->balloon_npages - 1];
+			uint32_t pfn = (uint32_t)(VM_PAGE_TO_PHYS(pg) >> PAGE_SHIFT);
+
+			if (virtio_balloon_deflate(&pfn, 1) != 1)
+				break;
+			sc->balloon_npages--;
+			KERNEL_LOCK(1, NULL);
+			uvm_pagefree(pg);
+			KERNEL_UNLOCK_ONE(NULL);
+		}
+		kpause("evballoon", false, mstohz(100), NULL);
+	}
+	sc->balloon_done = 1;
+	sc->balloon_lwp = NULL;
+	kthread_exit(0);
+}
+
 /* ---- native virtio-input -> wscons keyboard ---- */
 
 extern const struct wskbd_mapdata pckbd_keymapdata;
@@ -2038,13 +2095,25 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		    (unsigned long long)t.feats, t.num_pages, t.inf_rc, t.actual_after_inf,
 		    t.def_rc, t.actual_after_def);
 		printf(t.pass ? "evcore: BALLOON_TEST PASS\n" : "evcore: BALLOON_TEST FAIL\n");
+		if (virtio_balloon_init_pci(&sc->hal, &bars) == 0) {
+			sc->balloon_stop = 0;
+			sc->balloon_done = 0;
+			sc->balloon_npages = 0;
+			if (kthread_create(PRI_NONE, 0, NULL, evcore_balloon_thread, sc,
+			    &sc->balloon_lwp, "evballoon") == 0) {
+				sc->attached = 1;
+				sc->balloon_mode = 1;
+				printf("evcore: virtio-balloon registered as native balloon device\n");
+				return;
+			}
+			virtio_balloon_shutdown();
+		}
 		ev_unmap_bars(sc);
 		if (sc->dmamap != NULL)
 			bus_dmamap_destroy(sc->dmat, sc->dmamap);
 		cv_destroy(&sc->cv);
 		mutex_destroy(&sc->lock);
 		sc->attached = 1;
-		sc->balloon_mode = 1;
 		return;
 	}
 	if (did == 0x1041) {
@@ -2246,6 +2315,7 @@ static struct evcore_softc evcore_sc;
 static struct evcore_softc evblk_sc;
 static struct evcore_softc evnet_sc;
 static struct evcore_softc evinput_sc;
+static struct evcore_softc evballoon_sc;
 static int evblk_have, evnet_have;
 
 /* Disable MSI-X left enabled by the in-kernel virtio driver before taking over. */
@@ -2288,6 +2358,37 @@ evcore_find_one(uint16_t product, struct pci_attach_args *pa)
 	fa.out = pa;
 	fa.product = product;
 	return (pci_find_device1(pa, evcore_find_pci, &fa) != 0);
+}
+
+static void
+evcore_balloon_detach(struct evcore_softc *sc)
+{
+	int i;
+
+	if (!sc->balloon_mode)
+		return;
+	sc->balloon_stop = 1;
+	wakeup(&sc->balloon_lwp);
+	while (!sc->balloon_done && sc->balloon_lwp != NULL)
+		kpause("evbalw", false, mstohz(1), NULL);
+	for (i = sc->balloon_npages - 1; i >= 0; i--) {
+		struct vm_page *pg = sc->balloon_pages[i];
+		uint32_t pfn = (uint32_t)(VM_PAGE_TO_PHYS(pg) >> PAGE_SHIFT);
+
+		(void)virtio_balloon_deflate(&pfn, 1);
+		KERNEL_LOCK(1, NULL);
+		uvm_pagefree(pg);
+		KERNEL_UNLOCK_ONE(NULL);
+	}
+	sc->balloon_npages = 0;
+	virtio_balloon_shutdown();
+	sc->balloon_mode = 0;
+	sc->attached = 0;
+	ev_unmap_bars(sc);
+	if (sc->dmamap != NULL)
+		bus_dmamap_destroy(sc->dmat, sc->dmamap);
+	cv_destroy(&sc->cv);
+	mutex_destroy(&sc->lock);
 }
 
 static void
@@ -2376,7 +2477,8 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 				if (evcore_find_one(test_ids[i], &pa)) {
 					struct evcore_softc *isp;
 					evcore_pci_quiesce(&pa);
-					isp = test_ids[i] == 0x1052 ? &evinput_sc : &evcore_sc;
+					isp = test_ids[i] == 0x1052 ? &evinput_sc :
+					    (test_ids[i] == 0x1045 ? &evballoon_sc : &evcore_sc);
 					evcore_attach(isp, &pa);
 					if (test_ids[i] == 0x1052 && isp->input_mode)
 						evcore_input_attach(isp);
@@ -2408,6 +2510,14 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			evnet_sc.attached = 0;
 			evnet_sc.net_mode = 0;
 		}
+		if (evinput_sc.input_mode) {
+			evinput_sc.input_stop = 1;
+			while (!evinput_sc.input_done && evinput_sc.input_lwp != NULL)
+				kpause("evinputw", false, mstohz(1), NULL);
+			virtio_input_shutdown();
+			evinput_sc.input_mode = 0;
+			evinput_sc.attached = 0;
+		}
 		if (evcore_sc.attached) {
 			if (evcore_sc.blk_mode) {
 				evblk_detach(&evcore_sc);
@@ -2430,6 +2540,10 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 					evcore_sc.lwp = NULL;
 				}
 				virtio_serial_shutdown();
+			}
+			evcore_balloon_detach(&evballoon_sc);
+			if (evcore_sc.balloon_mode) {
+				evcore_balloon_detach(&evcore_sc);
 			}
 			if (evcore_sc.rng_mode) {
 				rnd_detach_source(&evcore_sc.rnd_source);
