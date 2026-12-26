@@ -66,6 +66,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcidevs.h>
+#include <sys/rndsource.h>
 
 #include <arch/x86/include/cpu.h>
 
@@ -119,6 +120,7 @@ struct evcore_softc {
 	int rng_mode;
 	int balloon_mode;
 	int net_mode;
+	struct krndsource rnd_source;
 	lwp_t *lwp;
 	kmutex_t lock;
 	kcondvar_t cv;
@@ -1881,6 +1883,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 	}
 	if (did == 0x1044) {
 		struct EvRngTest t;
+		uint8_t rnd[64];
 
 		ev_rng_selftest(&sc->hal, &bars, &t);
 		if (t.init_rc != 0) {
@@ -1891,13 +1894,27 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		    (unsigned long long)t.feats, t.n1, t.n2,
 		    t.data[0], t.data[1], t.data[2], t.data[3]);
 		printf(t.pass ? "evcore: RNG_TEST PASS\n" : "evcore: RNG_TEST FAIL\n");
+		/* Re-init after the selftest shut the device down and feed the kernel
+		 * entropy pool with a native rnd(4) source. */
+		if (virtio_rng_init_pci(&sc->hal, &bars) == 0) {
+			int n = virtio_rng_read(rnd, sizeof(rnd));
+			if (n > 0) {
+				rnd_attach_source(&sc->rnd_source, "virtio-rng",
+				    RND_TYPE_RNG, RND_FLAG_DEFAULT);
+				rnd_add_data_sync(&sc->rnd_source, rnd, (uint32_t)n,
+				    (uint32_t)n * NBBY);
+				sc->rng_mode = 1;
+				printf("evcore: virtio-rng registered as rnd(4) source (%d bytes)\n", n);
+			} else {
+				virtio_rng_shutdown();
+			}
+		}
 		ev_unmap_bars(sc);
 		if (sc->dmamap != NULL)
 			bus_dmamap_destroy(sc->dmat, sc->dmamap);
 		cv_destroy(&sc->cv);
 		mutex_destroy(&sc->lock);
 		sc->attached = 1;
-		sc->rng_mode = 1;
 		return;
 	}
 	if (did == 0x1045) {
@@ -2293,6 +2310,10 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 					evcore_sc.lwp = NULL;
 				}
 				virtio_serial_shutdown();
+			}
+			if (evcore_sc.rng_mode) {
+				rnd_detach_source(&evcore_sc.rnd_source);
+				virtio_rng_shutdown();
 			}
 			evcore_sc.attached = 0;
 			evcore_sc.blk_mode = 0;
