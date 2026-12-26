@@ -40,6 +40,7 @@
 #include <sys/proc.h>
 #include <sys/fcntl.h>
 #include <sys/dirent.h>
+extern "C" int write_random(void *buffer, unsigned int numBytes);
 extern "C" {
 #include <sys/kpi_mbuf.h>
 }
@@ -1026,6 +1027,18 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 		ev_report("rng id=%04x feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x -> RNG_TEST %s\n",
 			did, (unsigned long long)r.feats, r.n1, r.n2, r.data[0], r.data[1],
 			r.data[2], r.data[3], r.pass ? "PASS" : "FAIL");
+		/* Re-init after the selftest shut the device down and feed the XNU
+		 * CSPRNG entropy pool through the native write_random() hook. */
+		if (virtio_rng_init_pci(hal, &bars) == 0) {
+			uint8_t rnd[64];
+			int n = virtio_rng_read(rnd, sizeof(rnd));
+			if (n > 0) {
+				int wr = write_random(rnd, (unsigned int)n);
+				ev_report("virtio-rng wrote %d bytes to XNU random (ret=%d)\n", n, wr);
+			} else {
+				virtio_rng_shutdown();
+			}
+		}
 	} else if (type == 5) {
 		struct EvBalloonTest r;
 		ev_balloon_selftest(hal, &bars, &r);
