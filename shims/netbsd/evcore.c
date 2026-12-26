@@ -67,6 +67,10 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcidevs.h>
 #include <sys/rndsource.h>
+#include <dev/wscons/wsconsio.h>
+#include <dev/wscons/wsksymdef.h>
+#include <dev/wscons/wsksymvar.h>
+#include <dev/wscons/wskbdvar.h>
 
 #include <arch/x86/include/cpu.h>
 
@@ -113,6 +117,10 @@ struct evcore_softc {
 	int port;
 	int blk_mode;
 	int input_mode;
+	device_t wskbd;
+	lwp_t *input_lwp;
+	volatile int input_stop;
+	volatile int input_done;
 	int gpu_mode;
 	int snd_mode;
 	int evio_mode;
@@ -1808,6 +1816,107 @@ evcore_find_pci(void *cookie, const struct pci_attach_args *pa)
 	return (1);
 }
 
+/* ---- native virtio-input -> wscons keyboard ---- */
+
+extern const struct wskbd_mapdata pckbd_keymapdata;
+
+static int
+ev_wskbd_enable(void *cookie, int on)
+{
+	(void)cookie; (void)on;
+	return (0);
+}
+
+static void
+ev_wskbd_set_leds(void *cookie, int leds)
+{
+	(void)cookie; (void)leds;
+}
+
+static int
+ev_wskbd_ioctl(void *cookie, u_long cmd, void *data, int flag, struct lwp *l)
+{
+	(void)cookie; (void)cmd; (void)data; (void)flag; (void)l;
+	return (0);
+}
+
+static const struct wskbd_accessops ev_wskbd_accessops = {
+	ev_wskbd_enable,
+	ev_wskbd_set_leds,
+	ev_wskbd_ioctl,
+};
+
+static void
+evcore_input_thread(void *arg)
+{
+	struct evcore_softc *sc = arg;
+	uint8_t ev[8];
+
+	while (!sc->input_stop) {
+		int n = virtio_input_read(ev);
+		if (n == 1) {
+			uint16_t ty = (uint16_t)(ev[0] | (ev[1] << 8));
+			uint16_t code = (uint16_t)(ev[2] | (ev[3] << 8));
+			uint32_t val = (uint32_t)(ev[4] | (ev[5] << 8) |
+			    (ev[6] << 16) | ((uint32_t)ev[7] << 24));
+			if (ty == 1 && sc->wskbd != NULL) { /* EV_KEY */
+				u_int wtype = val ? WSCONS_EVENT_KEY_DOWN :
+				    WSCONS_EVENT_KEY_UP;
+				KERNEL_LOCK(1, NULL);
+				wskbd_input(sc->wskbd, wtype, (int)code);
+				KERNEL_UNLOCK_ONE(NULL);
+			}
+		} else {
+			kpause("evinput", false, mstohz(2), NULL);
+		}
+	}
+	sc->input_done = 1;
+	sc->input_lwp = NULL;
+	kthread_exit(0);
+}
+
+static int
+evcore_input_attach(struct evcore_softc *sc)
+{
+	struct wskbddev_attach_args a;
+	device_t parent = NULL;
+	device_t kbd;
+
+	/* config_found() needs a parent whose cfdriver has the "wskbddev"
+	 * interface attribute; the wskbd cfdata is normally attached at pckbd
+	 * (pspec parent "pckbd").  Fall back to ukbd/adbkbd if present. */
+	parent = device_find_by_driver_unit("pckbd", 0);
+	if (parent == NULL)
+		parent = device_find_by_driver_unit("ukbd", 0);
+	if (parent == NULL) {
+		printf("evcore: no pckbd/ukbd parent for wskbd attach\n");
+		return (-1);
+	}
+	memset(&a, 0, sizeof(a));
+	a.console = 0;
+	a.keymap = &pckbd_keymapdata;
+	a.accessops = &ev_wskbd_accessops;
+	a.accesscookie = sc;
+	kbd = config_found(parent, &a, wskbddevprint,
+	    CFARGS(.iattr = "wskbddev"));
+	if (kbd == NULL) {
+		printf("evcore: config_found(wskbd) failed\n");
+		return (-1);
+	}
+	sc->wskbd = kbd;
+	sc->input_stop = 0;
+	sc->input_done = 0;
+	if (kthread_create(PRI_NONE, 0, NULL, evcore_input_thread, sc,
+	    &sc->input_lwp, "evinput") != 0) {
+		printf("evcore: kthread_create(evinput) failed\n");
+		sc->wskbd = NULL;
+		return (-1);
+	}
+	printf("evcore: virtio-input registered as wskbd (%s)\n",
+	    device_xname(kbd));
+	return (0);
+}
+
 static void
 evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 {
@@ -1963,13 +2072,19 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		printf("evcore: input name=\"%s\" has_key=%d feats=0x%llx\n",
 		    t.name, t.has_key, (unsigned long long)t.feats);
 		printf(t.pass ? "evcore: INPUT_TEST PASS\n" : "evcore: INPUT_TEST FAIL\n");
+		/* Re-init after the selftest shut the device down and keep the BAR
+		 * mappings + DMA region: the evinput kthread polls the device. */
+		if (virtio_input_init_pci(&sc->hal, &bars) == 0) {
+			sc->attached = 1;
+			sc->input_mode = 1;
+			return;
+		}
 		ev_unmap_bars(sc);
 		if (sc->dmamap != NULL)
 			bus_dmamap_destroy(sc->dmat, sc->dmamap);
 		cv_destroy(&sc->cv);
 		mutex_destroy(&sc->lock);
 		sc->attached = 1;
-		sc->input_mode = 1;
 		return;
 	}
 	if (did == 0x106a) {
@@ -2130,6 +2245,7 @@ fail:
 static struct evcore_softc evcore_sc;
 static struct evcore_softc evblk_sc;
 static struct evcore_softc evnet_sc;
+static struct evcore_softc evinput_sc;
 static int evblk_have, evnet_have;
 
 /* Disable MSI-X left enabled by the in-kernel virtio driver before taking over. */
@@ -2258,8 +2374,12 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 				if (test_ids[i] == 0x106a && evcore_rpc_evio_mode)
 					continue;
 				if (evcore_find_one(test_ids[i], &pa)) {
+					struct evcore_softc *isp;
 					evcore_pci_quiesce(&pa);
-					evcore_attach(&evcore_sc, &pa);
+					isp = test_ids[i] == 0x1052 ? &evinput_sc : &evcore_sc;
+					evcore_attach(isp, &pa);
+					if (test_ids[i] == 0x1052 && isp->input_mode)
+						evcore_input_attach(isp);
 					any = 1;
 				}
 			}
