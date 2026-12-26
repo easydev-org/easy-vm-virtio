@@ -969,24 +969,20 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 			did, r.streams, r.direction, r.setup_rc, r.play_rc,
 			r.pass ? "PASS" : "FAIL");
 	} else if (did == 0x106a) {
-		struct EvEvioTest r;
-		ev_evio_selftest(hal, &bars, &r);
-		ev_report("evio-channel id=%04x state=%d send=%d recv=%d data=%.32s -> EVIO_CHANNEL_TEST %s\n",
-			did, r.state, r.send_rc, r.recv_rc, r.data, r.ch_pass ? "PASS" : "FAIL");
 #ifndef EVCORE_NO_RPC
-		/* EVRP over evio-channel: the private evio device replaces virtio-serial as
-		 * the primary host<->guest control channel. Re-init after the selftest tore it
-		 * down (selftest calls evio_channel_shutdown), then serve EVRP on channel 1. */
+		/* EVRP over evio-channel: connect once and serve EVRP on channel 1.  Do not run
+		 * the selftest first: it tears the stream down and reconnects, which races the
+		 * host device's reader on a single-vCPU PureDarwin guest. */
 		if (!sRpcActive && !sEvioRpc) {
 			sSerialPci = c->pci;
 			int32_t irc = evio_channel_init_pci(hal, &bars);
 			if (irc == 0) {
 				evio_channel_connect(1);
-				for (int i = 0; i < 2000; i++) {
+				for (int i = 0; i < 5000; i++) {
 					evio_channel_poll();
 					if (evio_channel_state() == 2)
 						break;
-					IODelay(1000);
+					IOSleep(1);
 				}
 				if (evio_channel_state() == 2) {
 					int32_t rrc = virtio_rpc_init(&sRpcOps, (const uint8_t *)"darwin",
@@ -999,6 +995,11 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 				}
 			}
 		}
+#else
+		struct EvEvioTest r;
+		ev_evio_selftest(hal, &bars, &r);
+		ev_report("evio-channel id=%04x state=%d send=%d recv=%d data=%.32s -> EVIO_CHANNEL_TEST %s\n",
+			did, r.state, r.send_rc, r.recv_rc, r.data, r.ch_pass ? "PASS" : "FAIL");
 #endif
 	} else if (did == 0x106b) {
 		struct EvEvioTest r;
