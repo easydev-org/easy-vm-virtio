@@ -1783,10 +1783,23 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    (unsigned long long)t.feats, t.n1, t.n2,
 		    t.data[0], t.data[1], t.data[2], t.data[3]);
 		dev_err(dip, CE_NOTE, t.pass ? "RNG_TEST PASS" : "RNG_TEST FAIL");
+		/* Re-init after the selftest shut the device down and feed the kernel
+		 * entropy pool (random_add_entropy, illumos crypto framework). */
+		if (virtio_rng_init_pci(&st->hal, &bars) == 0) {
+			uint8_t rnd[64];
+			int n = virtio_rng_read(rnd, sizeof(rnd));
+			if (n > 0) {
+				extern void random_add_entropy(void *, uint32_t);
+				random_add_entropy(rnd, (uint32_t)n);
+				st->rng_mode = 1;
+				dev_err(dip, CE_NOTE, "virtio-rng added %d bytes to random(4)", n);
+			} else {
+				virtio_rng_shutdown();
+			}
+		}
 		ev_unmap_bars(st);
 		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
-		st->rng_mode = 1;
 		evcore_ndev++;
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
