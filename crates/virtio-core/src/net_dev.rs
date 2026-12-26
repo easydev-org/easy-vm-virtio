@@ -69,7 +69,7 @@ fn transport<'a>(hal: &'a HalPtr, cfg: &NetTransportCfg) -> Option<DevTransport<
 
 impl NetState {
     fn init(&mut self) -> bool {
-        let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX | feat::MAC | feat::STATUS | feat::MTU;
+        let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX | feat::MAC | feat::STATUS | feat::MTU | EVIO_ALL;
         let negotiated = {
             let t = match transport(&self.hal, &self.cfg) {
                 Some(t) => t,

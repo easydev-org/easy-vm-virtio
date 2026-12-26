@@ -158,7 +158,7 @@ impl SerialDevice {
 
     fn init(&mut self) -> bool {
         let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX
-            | serial::console_features::MULTIPORT;
+            | serial::console_features::MULTIPORT | EVIO_ALL;
         let negotiated = {
             let t = self.transport();
             if t.device_id() != crate::device_id::CONSOLE {

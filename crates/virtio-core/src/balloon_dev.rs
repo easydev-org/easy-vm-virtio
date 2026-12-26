@@ -55,7 +55,7 @@ fn transport<'a>(hal: &'a HalPtr, cfg: &BalloonTransportCfg) -> Option<DevTransp
 
 impl BalloonState {
     fn init(&mut self) -> bool {
-        let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX;
+        let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX | EVIO_ALL;
         let negotiated = {
             let t = match transport(&self.hal, &self.cfg) {
                 Some(t) => t,
