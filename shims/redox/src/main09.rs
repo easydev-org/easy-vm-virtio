@@ -1762,6 +1762,7 @@ fn main() {
         proc_poll: Some(ops_proc_poll),
         proc_kill: Some(ops_proc_kill),
         shutdown: Some(ops_shutdown),
+        set_display: None,
     };
     *EVRP_OPS.lock().unwrap() = Some(OpsBox(table));
     unsafe {

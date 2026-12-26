@@ -257,7 +257,7 @@ static int32_t ops_shutdown(void *c, uint8_t mode) {
 
 static struct FileOpsTable RPC_OPS = {
     0, ops_read_file, ops_write_file, ops_stat_file, ops_list_dir,
-    ops_delete_file, ops_proc_spawn, ops_proc_poll, ops_proc_kill, ops_shutdown
+    ops_delete_file, ops_proc_spawn, ops_proc_poll, ops_proc_kill, ops_shutdown, 0
 };
 
 /* ---- Hal implementation ---- */
