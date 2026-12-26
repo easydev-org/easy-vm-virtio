@@ -898,7 +898,7 @@ static void evcore_rpc_thread(void *arg, wait_result_t)
 					((void (*)(void *))(&_ZN14IOPMrootDomain14shutdownSystemEv))(pmv);
 			}
 		}
-		IODelay(2000);
+		IOSleep(1);
 	}
 }
 
@@ -1002,6 +1002,12 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 #endif
 	} else if (did == 0x106b) {
 		struct EvEvioTest r;
+		/* evio-channel owns the shared dma_pool once EVRP is running on it; initialising
+		 * evio-shmem here would re-key the pool and free the channel's queues. */
+		if (sEvioRpc) {
+			ev_report("evio-shmem skipped (evio-channel owns dma_pool)\n");
+			return;
+		}
 		ev_evio_selftest(hal, &bars, &r);
 		ev_report("evio-shmem id=%04x base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
 			did, (unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
