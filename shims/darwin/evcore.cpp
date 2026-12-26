@@ -559,6 +559,8 @@ static int32_t d_stat_file(void *c, const uint8_t *path, size_t plen, uint64_t *
 }
 
 extern "C" {
+extern errno_t VNOP_OPEN(vnode_t, int, vfs_context_t);
+extern errno_t VNOP_CLOSE(vnode_t, int, vfs_context_t);
 extern errno_t VNOP_READDIR(vnode_t, struct uio *, int, int *, int *, vfs_context_t);
 }
 
@@ -597,7 +599,12 @@ static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *ou
 	uint32_t count = 0;
 	int eofflag = 0;
 	off_t dirpos = 0;
-	for (;;) {
+	int opened = (VNOP_OPEN(vp, FREAD, ctx) == 0);
+	/* APFS extended direntries carry d_seekoff; use the last entry's cookie as the next
+	 * offset when the filesystem leaves uio_offset unchanged, and stop on no progress. */
+	int full = 0;
+	for (int pages = 0; pages < 64 && !full; pages++) {
+		off_t prev = dirpos;
 		uio_t uio = uio_create(1, dirpos, UIO_SYSSPACE, UIO_READ);
 		if (!uio)
 			break;
@@ -605,15 +612,18 @@ static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *ou
 		int nent = 0;
 		int err = VNOP_READDIR(vp, uio, VNODE_READDIR_EXTENDED, &eofflag, &nent, ctx);
 		size_t got = RBUF_SZ - (size_t)uio_resid(uio);
-		dirpos = uio_offset(uio);
+		off_t next = uio_offset(uio);
 		uio_free(uio);
 		if (err != 0 || got == 0)
 			break;
+		off_t seekoff = 0;
 		size_t off = 0;
 		while (off + sizeof(struct direntry) <= got) {
 			struct direntry *de = (struct direntry *)(rbuf + off);
 			if (de->d_reclen == 0 || off + de->d_reclen > got)
 				break;
+			if (de->d_seekoff != 0)
+				seekoff = (off_t)de->d_seekoff;
 			size_t nl = de->d_namlen;
 			if (nl > __DARWIN_MAXPATHLEN - 1)
 				nl = __DARWIN_MAXPATHLEN - 1;
@@ -626,13 +636,23 @@ static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *ou
 					memcpy(out + pos, de->d_name, nl);
 					pos += nl;
 					count++;
+				} else {
+					full = 1;
+					break;
 				}
 			}
 			off += de->d_reclen;
 		}
 		if (eofflag)
 			break;
+		if (next == prev && seekoff != 0)
+			next = seekoff;
+		if (next == prev)
+			break;
+		dirpos = next;
 	}
+	if (opened)
+		VNOP_CLOSE(vp, FREAD, ctx);
 	IOFree(rbuf, RBUF_SZ);
 	vnode_put(vp);
 	vfs_context_rele(ctx);
