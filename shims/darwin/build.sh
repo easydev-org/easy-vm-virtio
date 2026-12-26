@@ -46,7 +46,7 @@ if [ ! -f "$CORE_LIB" ]; then
 	( cd ../.. && PATH="$HOME/.cargo/bin:$PATH" cargo +nightly build --release \
 		--no-default-features --features freestanding \
 		--target shims/darwin/darwin-kernel.json \
-		-Z build-std=core,compiler_builtins -Z json-target-spec )
+		-Z build-std=core,alloc,compiler_builtins -Z json-target-spec )
 fi
 
 clang++ "${CXXFLAGS[@]}" -I../common -c evcore.cpp -o evcore.o

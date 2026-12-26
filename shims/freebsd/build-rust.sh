@@ -33,7 +33,7 @@ TARGET_TRIPLE="x86_64-fbsd-kmod"
 
 # shellcheck disable=SC2086
 ( cd "$ROOT" && cargo +nightly build --release --no-default-features --features freestanding \
-    --target "$TARGET_SPEC" -Z build-std=core,compiler_builtins -Z json-target-spec )
+    --target "$TARGET_SPEC" -Z build-std=core,alloc,compiler_builtins -Z json-target-spec )
 LIB="$ROOT/target/target-spec/release/libvirtio_core.a"
 
 SYMS=(
