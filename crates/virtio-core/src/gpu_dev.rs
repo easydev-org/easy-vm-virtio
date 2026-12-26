@@ -226,16 +226,110 @@ impl GpuState {
         0
     }
 
-    fn flush(&mut self) -> i32 {
+    /// Replace the current scanout resource with a new width x height surface.
+    /// Creates a new 2D resource + DMA backing, binds it to scanout 0, then drops the old one.
+    /// On failure the old framebuffer/resource stays active.
+    fn resize_fb(&mut self, width: u32, height: u32) -> i32 {
         if !self.ready {
             return -19;
         }
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return -22;
+        }
+        if width == self.width && height == self.height {
+            return 0;
+        }
+        let stride = width * 4;
+        let size = (stride as usize) * (height as usize);
+        let Some(fb) = (unsafe { self.hal.dma_alloc(size, 4096) }) else {
+            return -12;
+        };
+        let rid = self.next_resource;
+        let mut c = CmdBuf::new(cmd::RESOURCE_CREATE_2D);
+        c.u32(rid);
+        c.u32(format::B8G8R8A8_UNORM);
+        c.u32(width);
+        c.u32(height);
+        if self.send_cmd(&c) < 0 {
+            unsafe { self.hal.dma_free(fb) };
+            return -5;
+        }
+        let mut ab = [0u8; 128];
+        let mut c = CmdBuf::new(cmd::RESOURCE_ATTACH_BACKING);
+        c.u32(rid);
+        c.u32(1);
+        let cmd_len = c.as_slice().len();
+        ab[..cmd_len].copy_from_slice(c.as_slice());
+        ab[cmd_len..cmd_len + 8].copy_from_slice(&fb.dma.to_le_bytes());
+        ab[cmd_len + 8..cmd_len + 12].copy_from_slice(&(size as u32).to_le_bytes());
+        ab[cmd_len + 12..cmd_len + 16].copy_from_slice(&0u32.to_le_bytes());
+        let Some(cb) = self.cmd_buf else {
+            unsafe { self.hal.dma_free(fb) };
+            return -19;
+        };
+        let dst = unsafe { core::slice::from_raw_parts_mut(cb.virt, CMD_BUF_LEN) };
+        dst[..cmd_len + MEM_ENTRY_LEN].copy_from_slice(&ab[..cmd_len + MEM_ENTRY_LEN]);
+        if self.ctrl(cmd_len + MEM_ENTRY_LEN, core::ptr::null_mut(), 0) < 0 {
+            let mut unref = CmdBuf::new(cmd::RESOURCE_UNREF);
+            unref.u32(rid);
+            let _ = self.send_cmd(&unref);
+            unsafe { self.hal.dma_free(fb) };
+            return -5;
+        }
+        let mut sc = CmdBuf::new(cmd::SET_SCANOUT);
+        sc.rect(0, 0, width, height);
+        sc.u32(0);
+        sc.u32(rid);
+        if self.send_cmd(&sc) < 0 {
+            let mut unref = CmdBuf::new(cmd::RESOURCE_UNREF);
+            unref.u32(rid);
+            let _ = self.send_cmd(&unref);
+            unsafe { self.hal.dma_free(fb) };
+            return -5;
+        }
+        // Commit the new resource; release the old backing/resource after the scanout moved.
+        let old_rid = self.resource_id;
+        let old_fb = self.fb.replace(fb);
+        self.next_resource += 1;
+        self.resource_id = rid;
+        self.scanout_id = 0;
+        self.width = width;
+        self.height = height;
+        self.stride = stride;
+        if old_rid != 0 {
+            let mut unref = CmdBuf::new(cmd::RESOURCE_UNREF);
+            unref.u32(old_rid);
+            let _ = self.send_cmd(&unref);
+        }
+        if let Some(old) = old_fb {
+            if old.virt != fb.virt {
+                unsafe { self.hal.dma_free(old) };
+            }
+        }
+        self.flush();
+        0
+    }
+
+    fn flush(&mut self) -> i32 {
+        self.flush_rect(0, 0, self.width, self.height)
+    }
+
+    fn flush_rect(&mut self, x: u32, y: u32, w: u32, h: u32) -> i32 {
+        if !self.ready {
+            return -19;
+        }
+        let (fw, fh) = (self.width, self.height);
+        if x >= fw || y >= fh || w == 0 || h == 0 {
+            return 0;
+        }
+        let w = w.min(fw - x);
+        let h = h.min(fh - y);
         let rid = self.resource_id;
-        let (w, h) = (self.width, self.height);
-        // TRANSFER_TO_HOST_2D
+        // TRANSFER_TO_HOST_2D: rect + offset + resource id + reserved.
+        // The host copies the rectangle from the backing at (y*stride + x*4).
         let mut c = CmdBuf::new(cmd::TRANSFER_TO_HOST_2D);
-        c.rect(0, 0, w, h);
-        c.u64(0);
+        c.rect(x, y, w, h);
+        c.u64((y as u64) * (self.stride as u64) + (x as u64) * 4);
         c.u32(rid);
         c.u32(0);
         if self.send_cmd(&c) < 0 {
@@ -243,7 +337,7 @@ impl GpuState {
         }
         // RESOURCE_FLUSH
         let mut c = CmdBuf::new(cmd::RESOURCE_FLUSH);
-        c.rect(0, 0, w, h);
+        c.rect(x, y, w, h);
         c.u32(rid);
         c.u32(0);
         if self.send_cmd(&c) < 0 {
@@ -357,6 +451,13 @@ pub unsafe extern "C" fn virtio_gpu_framebuffer_init(width: u32, height: u32) ->
     with_dev(|d| d.setup_fb(width, height, true)).unwrap_or(-1)
 }
 
+/// C ABI: change the active framebuffer resolution (recreate the 2D resource and re-bind
+/// scanout 0). Dimensions must be 1..=4096. Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_resize(width: u32, height: u32) -> i32 {
+    with_dev(|d| d.resize_fb(width, height)).unwrap_or(-1)
+}
+
 /// C ABI: like `virtio_gpu_framebuffer_init` but does not bind the resource to a scanout
 /// (for hosts/shim consoles that already own the display).
 #[no_mangle]
@@ -385,6 +486,13 @@ pub unsafe extern "C" fn virtio_gpu_stride() -> u32 {
 pub unsafe extern "C" fn virtio_gpu_framebuffer() -> *mut u8 {
     with_dev(|d| d.fb.map(|b| b.virt).unwrap_or(core::ptr::null_mut()))
         .unwrap_or(core::ptr::null_mut())
+}
+
+/// C ABI: bus/guest-physical address of the current framebuffer DMA allocation (0 when none).
+/// Windows' WDDM display-only miniport reports this as the scanout surface PhysicAddress.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_framebuffer_phys() -> u64 {
+    with_dev(|d| d.fb.map(|b| b.dma).unwrap_or(0)).unwrap_or(0)
 }
 
 /// C ABI: fill the whole framebuffer with one B8G8R8A8 colour (no host transfer).
@@ -427,6 +535,12 @@ pub unsafe extern "C" fn virtio_gpu_fill_rect(x: i32, y: i32, w: i32, h: i32, b:
 #[no_mangle]
 pub unsafe extern "C" fn virtio_gpu_flush() -> i32 {
     with_dev(|d| d.flush()).unwrap_or(-1)
+}
+
+/// C ABI: transfer and flush one rectangle (x, y, w, h) of the framebuffer.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_flush_rect(x: u32, y: u32, w: u32, h: u32) -> i32 {
+    with_dev(|d| d.flush_rect(x, y, w, h)).unwrap_or(-1)
 }
 
 /// C ABI: tear down the device.

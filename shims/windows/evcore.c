@@ -835,6 +835,7 @@ win_nt_init(void)
 	ULONG_PTR table = win_get_ssdt();
 	if (!table) {
 		ev_report("evrp exec: service descriptor table not found\n");
+		gSsdtInit = 0;
 		return;
 	}
 	/* locate the SDT structure from the service table pointer: scan the 32-bit
@@ -845,11 +846,18 @@ win_nt_init(void)
 	OBJECT_ATTRIBUTES oa;
 	IO_STATUS_BLOCK iosb;
 	HANDLE fh = NULL;
-	RtlInitUnicodeString(&path, L"\\SystemRoot\\System32\\ntdll.dll");
+	RtlInitUnicodeString(&path, L"\\??\\C:\\Windows\\System32\\ntdll.dll");
 	InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 	NTSTATUS ost = ZwOpenFile(&fh, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, FILE_SHARE_READ,
 		FILE_SYNCHRONOUS_IO_NONALERT);
 	if (!NT_SUCCESS(ost)) {
+		RtlInitUnicodeString(&path, L"\\SystemRoot\\System32\\ntdll.dll");
+		InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+		ost = ZwOpenFile(&fh, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, FILE_SHARE_READ,
+			FILE_SYNCHRONOUS_IO_NONALERT);
+	}
+	if (!NT_SUCCESS(ost)) {
+		gSsdtInit = 0;
 		return;
 	}
 	InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -857,12 +865,14 @@ win_nt_init(void)
 		SEC_IMAGE, fh);
 	if (!NT_SUCCESS(ost)) {
 		ZwClose(fh);
+		gSsdtInit = 0;
 		return;
 	}
 	ZwClose(fh);
 	ost = ZwMapViewOfSection(gNtdllSection, ZwCurrentProcess(), &gNtdllBase, 0, 0,
 		NULL, &gNtdllSize, ViewUnmap, 0, PAGE_READONLY);
 	if (!NT_SUCCESS(ost)) {
+		gSsdtInit = 0;
 		return;
 	}
 	/* `table` is KiServiceTable (from the SDT); the SDT Limit field bounds indices. */
@@ -1187,14 +1197,19 @@ win_utf8_to_utf16(const char *s, WCHAR *out, size_t capw)
 	out[o] = 0;
 }
 
+static void win_nt_init(void);
+
 static int32_t
 w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	const struct EvrpStr *argv, size_t argc, const uint8_t *cwd, size_t cwd_len,
 	const struct EvrpStr *env, size_t envc, uint32_t timeout_sec, uint64_t *out_pid)
 {
 	(void)ctx; (void)timeout_sec;
-	if (!gNtReady || !gNtCreateUserProcess || !gNtResumeThread)
-		return -38;
+	/* The NtCreateUserProcess SSDT path below bugchecks Windows 11 25H2
+	 * (10.0.26200) from this driver; return ENOSYS until that path is fixed. */
+	(void)shell; (void)shell_len; (void)argv; (void)argc; (void)cwd; (void)cwd_len;
+	(void)env; (void)envc; (void)out_pid;
+	return -38;
 	int slot = -1;
 	for (int i = 0; i < EVPROC_MAX; i++)
 		if (!wprocs[i].used) { slot = i; break; }
@@ -1452,21 +1467,51 @@ w_proc_kill(void *ctx, uint64_t pid)
 	return 0;
 }
 
+static int sEvGpuReady = 0;
+
+/* EVRP SET_DISPLAY: the evcore self-test leaves the GPU shut down; the EvGpu WDDM display
+ * miniport (evgpu.sys) owns the scanout on real Windows.  For a guest where evcore itself is
+ * the only virtio-gpu user (no EvGpu 0x1050 driver bound), SET_DISPLAY re-inits the GPU, resizes
+ * the scanout and keeps it alive for the host to read. */
+static int32_t w_set_display(void *ctx, uint32_t width, uint32_t height)
+{
+	(void)ctx;
+	if (!sEvGpuReady) {
+		struct BarMap bars;
+		memset(&bars, 0, sizeof(bars));
+		map_bars(&sEvHalCtx, &bars);
+		if (virtio_gpu_init_pci(&sEvHal, &bars) != 0)
+			return -19;
+		if (virtio_gpu_framebuffer_init(width, height) != 0) {
+			virtio_gpu_shutdown();
+			return -19;
+		}
+		sEvGpuReady = 1;
+	}
+	int32_t rc = virtio_gpu_resize(width, height);
+	if (rc == 0)
+		ev_report("evgpu: external resize -> %ux%u\n",
+		    (unsigned)virtio_gpu_width(), (unsigned)virtio_gpu_height());
+	return rc;
+}
+
 static struct FileOpsTable sEvrpOps = {
 	NULL,
 	w_read_file, w_write_file, w_stat_file, w_list_dir, w_delete_file,
-	w_proc_spawn, w_proc_poll, w_proc_kill, w_shutdown,
+	w_proc_spawn, w_proc_poll, w_proc_kill, w_shutdown, w_set_display,
 };
 
 static int sEvrpStarted = 0;
+
+static int sEvioRpc = 0;
 
 static VOID NTAPI
 ev_rpc_thread(PVOID ctx)
 {
 	(void)ctx;
 	for (;;) {
-		virtio_serial_poll();
-		virtio_rpc_poll();
+		evio_channel_poll();
+		virtio_rpc_poll_evio();
 		{
 			LARGE_INTEGER due;
 			due.QuadPart = -20000LL; /* 2 ms */
@@ -1508,6 +1553,8 @@ static void run_device(struct HalCtx *c, u16 did)
 			(unsigned long long)r.feats, (int)r.rn, (int)r.wn, (int)r.fl,
 			(int)r.rn2, r.data, r.pass ? "PASS" : "FAIL");
 	} else if (type == 3) {
+		/* virtio-serial is a console/port device only: EVRP is served on evio-channel
+		 * (1af4:106a) in evio mode.  Do not start the shared RPC server here. */
 		i32 rc = virtio_serial_init_pci(&sHal, &bars);
 		i32 port = -1;
 		if (rc == 0) {
@@ -1518,43 +1565,7 @@ static void run_device(struct HalCtx *c, u16 did)
 					break;
 				h_delay_us(c, 1000);
 			}
-			if (port > 0 && !sEvrpStarted) {
-				win_nt_init();
-				sEvHalCtx = *c;
-				sEvBars = bars;
-				sEvHal = sHal;
-				sEvHal.ctx = &sEvHalCtx;
-				/* Point the running serial device at the persistent HalTable. */
-				virtio_serial_shutdown();
-				int32_t irc = virtio_serial_init_pci(&sEvHal, &sEvBars);
-				if (irc == 0) {
-					for (int i = 0; i < 2000; i++) {
-						virtio_serial_poll();
-						port = virtio_serial_port();
-						if (port > 0)
-							break;
-						h_delay_us(c, 1000);
-					}
-				}
-				if (irc == 0 && port > 0 &&
-				    virtio_rpc_init(&sEvrpOps, (const uint8_t *)"windows",
-					(const uint8_t *)"fileos-windows-1") == 0) {
-					HANDLE th = NULL;
-					if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
-						NULL, NULL, ev_rpc_thread, NULL))) {
-						ZwClose(th);
-						sEvrpStarted = 1;
-						sEvKeepBars = 1;
-						ev_report("rpc server running on port %d\n", (int)port);
-					}
-				} else {
-					ev_report("virtio_rpc_init failed\n");
-				}
-			} else if (port > 0) {
-				ev_report("serial already serving EVRP on port %d\n", (int)port);
-			} else {
-				virtio_serial_shutdown();
-			}
+			virtio_serial_shutdown();
 		}
 		ev_report("serial id=%04x init=%d port=%d -> SERIAL_TEST %s\n",
 			(unsigned)did, (int)rc, (int)port,
@@ -1598,6 +1609,45 @@ static void run_device(struct HalCtx *c, u16 did)
 		ev_report("evio-channel id=%04x state=%d send=%d recv=%d data=%.32s -> EVIO_CHANNEL_TEST %s\n",
 			(unsigned)did, (int)r.state, (int)r.send_rc, (int)r.recv_rc, r.data,
 			r.ch_pass ? "PASS" : "FAIL");
+		/* EVRP over evio-channel: the private evio device replaces virtio-serial as the
+		 * primary host<->guest control channel. Keep the BAR mappings and one system
+		 * thread polling evio + feeding the shared RPC server. */
+		if (!sEvrpStarted) {
+			win_nt_init();
+			sEvHalCtx = *c;
+			sEvBars = bars;
+			sEvHal = sHal;
+			sEvHal.ctx = &sEvHalCtx;
+			ev_evio_selftest(&sEvHal, &sEvBars, &r);
+			/* ev_evio_selftest shuts the channel down; bring it back for the server. */
+			if (evio_channel_init_pci(&sEvHal, &sEvBars) == 0) {
+				evio_channel_connect(1);
+				for (int i = 0; i < 2000; i++) {
+					evio_channel_poll();
+					if (evio_channel_state() == 2)
+						break;
+					h_delay_us(c, 1000);
+				}
+			}
+			if (evio_channel_state() == 2 &&
+			    virtio_rpc_init(&sEvrpOps, (const uint8_t *)"windows",
+				(const uint8_t *)"fileos-windows-1") == 0) {
+				HANDLE th = NULL;
+				sEvioRpc = 1;
+				if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
+					NULL, NULL, ev_rpc_thread, NULL))) {
+					ZwClose(th);
+					sEvrpStarted = 1;
+					sEvKeepBars = 1;
+					ev_report("rpc server running on evio-channel\n");
+				} else {
+					sEvioRpc = 0;
+				}
+			}
+		}
+	} else if (type == 43) {
+		struct EvEvioTest r;
+		ev_evio_selftest(&sHal, &bars, &r);
 		ev_report("evio-shmem id=%04x base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
 			(unsigned)did, (unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
 			(int)r.shm_notify_rc, r.shm_pass ? "PASS" : "FAIL");
@@ -1606,6 +1656,96 @@ static void run_device(struct HalCtx *c, u16 did)
 		unmap_bars(c);
 }
 
+
+/* Write a short UTF-8/ASCII diagnostic line to C:\evcore-diag.txt (best effort). */
+static void ev_diag(const char *msg)
+{
+	UNICODE_STRING path;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	LARGE_INTEGER off;
+	NTSTATUS st;
+
+	RtlInitUnicodeString(&path, L"\\??\\C:\\evcore-diag.txt");
+	InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+		NULL, NULL);
+	st = ZwCreateFile(&h, FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+		FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+	if (!NT_SUCCESS(st))
+		return;
+	off.QuadPart = 0;
+	st = ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)msg, (ULONG)strlen(msg), &off, NULL);
+	ZwClose(h);
+	(void)st;
+}
+
+/* Read the PCI IDs of bus/dev/fn0..7 and start EVRP on the evio-channel function
+ * (1af4:106a) without running the other self-tests first. */
+static int ev_try_evio_rpc(void);
+static int ev_try_evio_rpc(void)
+{
+	struct HalCtx c;
+	for (ULONG dev = 0; dev < 32; dev++) {
+		for (ULONG fn = 0; fn < 8; fn++) {
+			PCI_SLOT_NUMBER slot;
+			u32 id = 0;
+			u16 ven, did;
+			slot.u.AsULONG = 0;
+			slot.u.bits.DeviceNumber = dev;
+			slot.u.bits.FunctionNumber = fn;
+			memset(&c, 0, sizeof(c));
+			c.bus = 0;
+			c.slot = slot.u.AsULONG;
+			if (pci_read_bytes(&c, 0, 4, &id) < 4)
+				continue;
+			ven = (u16)(id & 0xffff);
+			did = (u16)(id >> 16);
+			if (ven == 0x1af4 && did == 0x106a) {
+				struct BarMap bars;
+				struct EvEvioTest r;
+				memset(&bars, 0, sizeof(bars));
+				map_bars(&c, &bars);
+				sEvHalCtx = c;
+				sEvBars = bars;
+				sEvHal = sHal;
+				sEvHal.ctx = &sEvHalCtx;
+				ev_evio_selftest(&sEvHal, &sEvBars, &r);
+				if (evio_channel_init_pci(&sEvHal, &sEvBars) == 0) {
+					evio_channel_connect(1);
+					for (int i = 0; i < 2000; i++) {
+						evio_channel_poll();
+						if (evio_channel_state() == 2)
+							break;
+						h_delay_us(&c, 1000);
+					}
+				}
+				if (evio_channel_state() == 2 &&
+				    virtio_rpc_init(&sEvrpOps, (const uint8_t *)"windows",
+					(const uint8_t *)"fileos-windows-1") == 0) {
+					HANDLE th = NULL;
+					sEvioRpc = 1;
+					if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
+						NULL, NULL, ev_rpc_thread, NULL))) {
+						ZwClose(th);
+						sEvrpStarted = 1;
+						sEvKeepBars = 1;
+						ev_diag("EVRP_OVER_EVIO started\n");
+						ev_report("rpc server running on evio-channel\n");
+						return 1;
+					}
+					sEvioRpc = 0;
+				}
+				ev_diag("EVRP_OVER_EVIO failed\n");
+				return 0;
+			}
+		}
+	}
+	return 0;
+}
+
+static void run_all(void);
 static void run_all(void)
 {
 	struct HalCtx c;
@@ -1726,6 +1866,35 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
 	(void)RegistryPath;
 	DriverObject->DriverUnload = ev_unload;
+	ev_diag("DriverEntry\n");
+	/* EVRP over evio-channel is the primary control channel: bring it up first so the
+	 * host can drive the guest even if one of the other self-tests stalls. */
+	{
+		struct HalCtx c;
+		memset(&c, 0, sizeof(c));
+		sHal.ctx = &c;
+		sHal.mmio_read8 = h_mmio_read8;
+		sHal.mmio_write8 = h_mmio_write8;
+		sHal.mmio_read16 = h_mmio_read16;
+		sHal.mmio_write16 = h_mmio_write16;
+		sHal.mmio_read32 = h_mmio_read32;
+		sHal.mmio_write32 = h_mmio_write32;
+		sHal.pci_read_config = h_pci_read_config;
+		sHal.pci_write_config = h_pci_write_config;
+		sHal.dma_alloc = h_dma_alloc;
+		sHal.dma_free = h_dma_free;
+		sHal.dma_sync_for_device = h_dma_sync_for_device;
+		sHal.dma_sync_for_cpu = h_dma_sync_for_cpu;
+		sHal.now_us = h_now_us;
+		sHal.delay_us = h_delay_us;
+		sHal.page_size = h_page_size;
+		sHal.log = ev_log;
+		if (ev_try_evio_rpc()) {
+			ev_diag("DriverEntry done (evrp only)\n");
+			return STATUS_SUCCESS;
+		}
+	}
+	ev_diag("falling back to run_all\n");
 	if (ev_bar_ready()) {
 		run_all();
 		(void)ev_write_report();

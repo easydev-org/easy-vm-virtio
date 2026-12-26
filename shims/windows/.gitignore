@@ -5,3 +5,8 @@
 /evload.exe
 __pycache__/
 *.pyc
+
+/shims/windows/evgpu/*.obj
+/shims/windows/evgpu/*.log
+/shims/windows/evgpu/sec.c
+/shims/windows/evgpu/*.signed.sys

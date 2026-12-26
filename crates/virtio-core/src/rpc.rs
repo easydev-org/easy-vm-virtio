@@ -26,6 +26,7 @@
 //! - `FS_DELETE` request: `u32 path_len + path`, `u8 recursive`; reply: `i32 status`, `u8 removed`.
 //! - `EXEC` request: `blob shell`, `u32 argc`, `argc * blob argv`, `blob cwd`,
 //!   `u32 envc`, `envc * blob env`, `u32 timeout_sec`; reply: `i32 status`, `u64 pid`.
+//! - `SET_DISPLAY` request: `u32 width`, `u32 height`; reply: `i32 status`.
 //! - `EXEC_STATUS` request: `u64 pid`; reply: `i32 status`, `u8 exited`, `i32 exitcode`,
 //!   `i32 signal`, `blob stdout`, `blob stderr`, `u8 out_truncated`, `u8 err_truncated`.
 //! - `JOB` request: `u64 pid`, `u8 wait`; reply: `i32 status`, `blob state` ("running"|"exited"),
@@ -53,6 +54,7 @@ pub mod kind {
     pub const JOB: u8 = 11;
     pub const KILL: u8 = 12;
     pub const AUTH: u8 = 13;
+    pub const SET_DISPLAY: u8 = 14;
 }
 
 /// Shutdown modes (same values as the hypervisor agent protocol).

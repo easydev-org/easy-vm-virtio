@@ -48,6 +48,7 @@ extern "C" {
 #include <string.h>
 
 #include "evcore.h"
+#include <IOKit/graphics/PDDisplayModes.h>
 
 extern "C" {
 #include "evcore_abi.h"
@@ -75,23 +76,30 @@ struct EvHalCtx {
 static struct BarMap sEvBars;
 static struct HalTable sEvHal;
 static EvHalCtx *sEvCtx;
-static IOLock *sCoreLock;
+static IORecursiveLock *sCoreLock;
 static IOPCIDevice *sCurPci;
 static EvDmaAlloc sGdma[512];
 static int sGndma;
 static void *sDummyCtx = (void *)0x45564331;
 
+#ifdef EVCORE_NO_RPC
+#define sRpcActive sRpcActiveDisabled
+#endif
 static bool sRpcActive;
 static IOPCIDevice *sSerialPci;
+static EvGpu *sGpu;
+static bool sEvioRpc;
+#ifndef EVCORE_NO_RPC
 extern struct FileOpsTable sRpcOps;
 static void evcore_rpc_thread(void *arg, wait_result_t);
+#endif
 static void ev_hal_init(void);
 
 /* Allocate the report lock before any Evcore instance can start. */
 __attribute__((constructor)) static void evcore_ctor(void)
 {
 	ev_report_lock = IOLockAlloc();
-	sCoreLock = IOLockAlloc();
+	sCoreLock = IORecursiveLockAlloc();
 	ev_hal_init();
 }
 
@@ -350,11 +358,13 @@ static int ev_map_bars(EvHalCtx *c, struct BarMap *bars)
 	return 0;
 }
 
+#ifndef EVCORE_NO_RPC
 /* ---- EVRP server over virtio-serial ---- */
 
 extern "C" {
 extern int vn_rdwr(enum uio_rw, struct vnode *, caddr_t, int, off_t, enum uio_seg,
     int, kauth_cred_t, int *, proc_t);
+extern kern_return_t KUNCExecute(char *, int, int);
 extern proc_t proc_self(void);
 extern int _ZN14IOPMrootDomain13restartSystemEv;
 extern int _ZN14IOPMrootDomain14shutdownSystemEv;
@@ -363,14 +373,16 @@ extern int _ZN14IOPMrootDomain14shutdownSystemEv;
 static uint32_t sSpawnSeq;
 static volatile int sShutdownMode = -1;
 
-/* PureDarwin's launchd does not register a user-notification (UND) server,
- * so the kernel's user-notification exec helper fails with
- * MACH_SEND_INVALID_DEST.  Instead, ask the small launchd runner
- * (/bin/fileos-evrp-runner) to execute a script: write a todo marker
- * containing the script path; the runner picks it up, deletes the marker
- * and runs the script in the background. */
+/* Execute a script in user context. Real macOS launchd (14+) registers the
+ * user-notification (UND) server, so KUNCExecute runs the script directly as
+ * root. PureDarwin's launchd registers no UND server and KUNCExecute fails
+ * with MACH_SEND_INVALID_DEST; there we fall back to the small launchd runner
+ * (/bin/fileos-evrp-runner): write a todo marker containing the script path;
+ * the runner picks it up, deletes the marker and runs the script. */
 static int32_t ev_kick_script(const char *script_path)
 {
+	if (KUNCExecute((char *)script_path, 0 /* kOpenAppAsRoot */, 0 /* kOpenApplicationPath */) == 0)
+		return 0;
 	char todo[160];
 	uint32_t seq = ++sSpawnSeq;
 	snprintf(todo, sizeof(todo), "/tmp/evcore-todo-%08x", seq);
@@ -848,22 +860,31 @@ static int32_t d_shutdown(void *c, uint8_t mode)
 	return 0;
 }
 
+static int32_t d_set_display(void *c, uint32_t width, uint32_t height)
+{
+	(void)c;
+	if (!sGpu)
+		return -19;
+	sGpu->applyExternalResize(width, height);
+	return 0;
+}
+
 struct FileOpsTable sRpcOps = {
 	nullptr,
 	d_read_file, d_write_file, d_stat_file, d_list_dir, d_delete_file,
-	d_proc_spawn, d_proc_poll, d_proc_kill, d_shutdown,
+	d_proc_spawn, d_proc_poll, d_proc_kill, d_shutdown, d_set_display,
 };
 
 static void evcore_rpc_thread(void *arg, wait_result_t)
 {
 	(void)arg;
 	for (;;) {
-		IOLockLock(sCoreLock);
+		IORecursiveLockLock(sCoreLock);
 		sCurPci = sSerialPci;
-		virtio_serial_poll();
-		virtio_rpc_poll();
+		evio_channel_poll();
+		virtio_rpc_poll_evio();
 		sCurPci = NULL;
-		IOLockUnlock(sCoreLock);
+		IORecursiveLockUnlock(sCoreLock);
 		if (sShutdownMode >= 0) {
 			IODelay(150000);
 			int mode = sShutdownMode;
@@ -881,6 +902,7 @@ static void evcore_rpc_thread(void *arg, wait_result_t)
 	}
 }
 
+#endif
 static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 {
 	struct BarMap bars;
@@ -898,6 +920,8 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 	} else if (type == 2) {
 		ev_report("blk id=%04x -> EvBlkDriver registered\n", did);
 	} else if (type == 3) {
+		/* virtio-serial is a console/port device only: EVRP is served on evio-channel
+		 * (1af4:106a) in evio mode.  Do not start the shared RPC server here. */
 		int32_t rc = virtio_serial_init_pci(hal, &bars);
 		int32_t port = -1;
 		if (rc == 0) {
@@ -908,18 +932,8 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 					break;
 				IODelay(1000);
 			}
-			if (port > 0 && !sRpcActive) {
-				int32_t rrc = virtio_rpc_init(&sRpcOps, (const uint8_t *)"darwin",
-				    (const uint8_t *)"fileos-darwin-1");
-				if (rrc == 0) {
-					sRpcActive = true;
-					ev_report("evrp: port=%d rpc_init=%d\n", (int)port, (int)rrc);
-				}
-			} else if (port > 0) {
-				ev_report("serial already serving EVRP\n");
-			} else {
+			if (port > 0)
 				virtio_serial_shutdown();
-			}
 		}
 		ev_report("serial id=%04x init=%d port=%d -> SERIAL_TEST %s\n", did,
 			(int)rc, (int)port, (rc == 0 && port > 0) ? "PASS" : "FAIL");
@@ -959,6 +973,33 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 		ev_evio_selftest(hal, &bars, &r);
 		ev_report("evio-channel id=%04x state=%d send=%d recv=%d data=%.32s -> EVIO_CHANNEL_TEST %s\n",
 			did, r.state, r.send_rc, r.recv_rc, r.data, r.ch_pass ? "PASS" : "FAIL");
+#ifndef EVCORE_NO_RPC
+		/* EVRP over evio-channel: the private evio device replaces virtio-serial as
+		 * the primary host<->guest control channel. Re-init after the selftest tore it
+		 * down (selftest calls evio_channel_shutdown), then serve EVRP on channel 1. */
+		if (!sRpcActive && !sEvioRpc) {
+			sSerialPci = c->pci;
+			int32_t irc = evio_channel_init_pci(hal, &bars);
+			if (irc == 0) {
+				evio_channel_connect(1);
+				for (int i = 0; i < 2000; i++) {
+					evio_channel_poll();
+					if (evio_channel_state() == 2)
+						break;
+					IODelay(1000);
+				}
+				if (evio_channel_state() == 2) {
+					int32_t rrc = virtio_rpc_init(&sRpcOps, (const uint8_t *)"darwin",
+					    (const uint8_t *)"fileos-darwin-1");
+					if (rrc == 0) {
+						sRpcActive = true;
+						sEvioRpc = true;
+						ev_report("evrp: evio-channel rpc_init=%d\n", (int)rrc);
+					}
+				}
+			}
+		}
+#endif
 	} else if (did == 0x106b) {
 		struct EvEvioTest r;
 		ev_evio_selftest(hal, &bars, &r);
@@ -1005,7 +1046,7 @@ bool EvBlkDriver::start(IOService *provider)
 	memset(&bars, 0, sizeof(bars));
 	if (ev_dev_on(fCtx, &bars, 0x1042) != 0)
 		return false;
-	IOLockLock(sCoreLock);
+	IORecursiveLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	fInst = virtio_blk_alloc_inst();
 	if (fInst >= 0 && virtio_blk_init_pci_inst(fInst, &sEvHal, &bars) != 0) {
@@ -1019,7 +1060,7 @@ bool EvBlkDriver::start(IOService *provider)
 			fBlockSize = 512;
 	}
 	sCurPci = NULL;
-	IOLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(sCoreLock);
 	if (fInst < 0 || fCapacity == 0)
 		return false;
 	EvBlkDisk *disk = new EvBlkDisk;
@@ -1041,14 +1082,14 @@ bool EvBlkDriver::start(IOService *provider)
 
 void EvBlkDriver::stop(IOService *provider)
 {
-	IOLockLock(sCoreLock);
+	IORecursiveLockLock(sCoreLock);
 	sCurPci = fCtx ? fCtx->pci : NULL;
 	if (fInst >= 0) {
 		virtio_blk_shutdown_inst(fInst);
 		fInst = -1;
 	}
 	sCurPci = NULL;
-	IOLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(sCoreLock);
 	if (fDisk) {
 		fDisk->terminate();
 		fDisk->release();
@@ -1078,21 +1119,21 @@ IOReturn EvBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemory
 				err = kIOReturnError;
 				break;
 			}
-			IOLockLock(sCoreLock);
+			IORecursiveLockLock(sCoreLock);
 			sCurPci = fCtx->pci;
 			int rc = virtio_blk_write_inst(fInst, (off + done) / 512, tmp, chunk);
 			sCurPci = NULL;
-			IOLockUnlock(sCoreLock);
+			IORecursiveLockUnlock(sCoreLock);
 			if (rc < 0) {
 				err = kIOReturnError;
 				break;
 			}
 		} else {
-			IOLockLock(sCoreLock);
+			IORecursiveLockLock(sCoreLock);
 			sCurPci = fCtx->pci;
 			int rc = virtio_blk_read_inst(fInst, (off + done) / 512, tmp, chunk);
 			sCurPci = NULL;
-			IOLockUnlock(sCoreLock);
+			IORecursiveLockUnlock(sCoreLock);
 			if (rc < 0) {
 				err = kIOReturnError;
 				break;
@@ -1110,11 +1151,11 @@ IOReturn EvBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemory
 
 IOReturn EvBlkDriver::flush()
 {
-	IOLockLock(sCoreLock);
+	IORecursiveLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	int rc = virtio_blk_flush_inst(fInst);
 	sCurPci = NULL;
-	IOLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(sCoreLock);
 	return rc < 0 ? kIOReturnError : kIOReturnSuccess;
 }
 
@@ -1248,7 +1289,7 @@ bool EvNetDriver::start(IOService *provider)
 	memset(&bars, 0, sizeof(bars));
 	if (ev_dev_on(fCtx, &bars, 0x1041) != 0)
 		return false;
-	IOLockLock(sCoreLock);
+	IORecursiveLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	fInst = virtio_net_alloc_inst();
 	if (fInst >= 0 && virtio_net_init_pci_inst(fInst, &sEvHal, &bars) != 0) {
@@ -1265,7 +1306,7 @@ bool EvNetDriver::start(IOService *provider)
 		memcpy(fMAC.bytes, mac, 6);
 	}
 	sCurPci = NULL;
-	IOLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(sCoreLock);
 	if (fInst < 0)
 		return false;
 
@@ -1308,14 +1349,14 @@ void EvNetDriver::stop(IOService *provider)
 		fInterface->release();
 		fInterface = NULL;
 	}
-	IOLockLock(sCoreLock);
+	IORecursiveLockLock(sCoreLock);
 	sCurPci = fCtx ? fCtx->pci : NULL;
 	if (fInst >= 0) {
 		virtio_net_shutdown_inst(fInst);
 		fInst = -1;
 	}
 	sCurPci = NULL;
-	IOLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(sCoreLock);
 	super::stop(provider);
 }
 
@@ -1345,11 +1386,11 @@ void EvNetDriver::pollReceive()
 	uint8_t frame[2048];
 	bool got = false;
 	for (;;) {
-		IOLockLock(sCoreLock);
+		IORecursiveLockLock(sCoreLock);
 		sCurPci = fCtx->pci;
 		int n = virtio_net_rx_inst(fInst, frame, sizeof(frame));
 		sCurPci = NULL;
-		IOLockUnlock(sCoreLock);
+		IORecursiveLockUnlock(sCoreLock);
 		if (n <= 0)
 			break;
 		mbuf_t m = allocatePacket((UInt32)n);
@@ -1403,11 +1444,11 @@ UInt32 EvNetDriver::outputPacket(mbuf_t m, void *param)
 		return kIOReturnOutputDropped;
 	}
 	freePacket(m);
-	IOLockLock(sCoreLock);
+	IORecursiveLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	int rc = virtio_net_tx_inst(fInst, frame, pktLen);
 	sCurPci = NULL;
-	IOLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(sCoreLock);
 	return rc < 0 ? kIOReturnOutputDropped : kIOReturnOutputSuccess;
 }
 
@@ -1428,6 +1469,468 @@ IOReturn EvNetDriver::setMulticastList(IOEthernetAddress *addrs, UInt32 count)
 const OSString *EvNetDriver::newVendorString() const { return OSString::withCString("easy-vm"); }
 const OSString *EvNetDriver::newModelString() const { return OSString::withCString("evnet"); }
 IOOutputQueue *EvNetDriver::createOutputQueue() { return NULL; }
+
+#undef super
+#define super IOFramebuffer
+OSDefineMetaClassAndStructors(EvGpu, IOFramebuffer)
+
+/* The mode list is static and identical for every EvGpu instance; mode IDs are
+ * the 1-based index into this table. The host's current GET_DISPLAY_INFO size
+ * is added if it is not already in the standard list (handled in start()). */
+static const EvGpuMode sGpuModes[] = {
+	{ 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 },
+	{ 1280, 1024 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 }, { 1680, 1050 },
+	{ 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 3840, 2160 },
+};
+static const uint32_t sGpuModeCount = (uint32_t)(sizeof(sGpuModes) / sizeof(sGpuModes[0]));
+
+static bool evgpu_mode_size(const EvGpuMode *modes, uint32_t count, IODisplayModeID mode,
+    uint32_t *w, uint32_t *h)
+{
+	if (mode < 1 || mode > count)
+		return false;
+	if (w) *w = modes[mode - 1].width;
+	if (h) *h = modes[mode - 1].height;
+	return true;
+}
+
+/* Build fModes[] from the standard list plus the current fWidth/fHeight if the
+ * host selected a size that is not in it. Keeps ordering by pixel count. */
+static uint32_t evgpu_build_modes(EvGpuMode *out, uint32_t cap, uint32_t hostW, uint32_t hostH)
+{
+	uint32_t n = 0;
+	bool have = false;
+	for (uint32_t i = 0; i < sGpuModeCount && n < cap; i++) {
+		out[n++] = sGpuModes[i];
+		if (sGpuModes[i].width == hostW && sGpuModes[i].height == hostH)
+			have = true;
+	}
+	if (!have && hostW && hostH && n < cap) {
+		uint32_t at = n;
+		while (at > 0 &&
+		    (uint64_t)out[at - 1].width * out[at - 1].height > (uint64_t)hostW * hostH) {
+			out[at] = out[at - 1];
+			at--;
+		}
+		out[at].width = (uint16_t)hostW;
+		out[at].height = (uint16_t)hostH;
+		n++;
+	}
+	return n;
+}
+
+static IODisplayModeID evgpu_find_mode(const EvGpuMode *modes, uint32_t count,
+    uint32_t w, uint32_t h)
+{
+	for (uint32_t i = 0; i < count; i++)
+		if (modes[i].width == w && modes[i].height == h)
+			return (IODisplayModeID)(i + 1);
+	return 1;
+}
+
+void EvGpu::publishModes(EvGpu *gpu)
+{
+	if (gpu)
+		PDDisplayModesPublish(gpu);
+}
+
+/* Re-create the 2D resource at width x height and bind scanout 0 to it. */
+int EvGpu::resizeDisplay(uint32_t width, uint32_t height)
+{
+	if (!fRunning || !fCtx || !fCtx->pci)
+		return -19;
+	if (width == 0 || height == 0 || width > 4096 || height > 4096)
+		return -22;
+	if (width == fWidth && height == fHeight)
+		return 0;
+	fModeChanging = true;
+	IORecursiveLockLock(sCoreLock);
+	sCurPci = fCtx->pci;
+	int32_t rc = virtio_gpu_resize(width, height);
+	if (rc == 0) {
+		fWidth = virtio_gpu_width();
+		fHeight = virtio_gpu_height();
+		fStride = virtio_gpu_stride();
+		fPhys = 0;
+		if (fBandHash)
+			IOFree(fBandHash, fBandCount * sizeof(uint64_t));
+		if (fBandDirty)
+			IOFree(fBandDirty, fBandCount);
+		fBandCount = (fHeight + 15) / 16;
+		fBandHash = (uint64_t *)IOMalloc(fBandCount * sizeof(uint64_t));
+		fBandDirty = (uint8_t *)IOMalloc(fBandCount);
+		if (fBandHash)
+			memset(fBandHash, 0, fBandCount * sizeof(uint64_t));
+		if (fBandDirty)
+			memset(fBandDirty, 0, fBandCount);
+		fModeID = evgpu_find_mode(fModes, fModeCount, fWidth, fHeight);
+	}
+	sCurPci = NULL;
+	IORecursiveLockUnlock(sCoreLock);
+	fModeChanging = false;
+	return rc;
+}
+
+void EvGpu::applyExternalResize(uint32_t width, uint32_t height)
+{
+	if (resizeDisplay(width, height) == 0) {
+		ev_report("evgpu: external resize -> %ux%u mode=%u\n",
+		    fWidth, fHeight, (unsigned)fModeID);
+		deliverFramebufferNotification(kIOFBNotifyDisplayModeDidChange);
+	}
+}
+
+IOService *EvGpu::probe(IOService *provider, SInt32 *score)
+{
+	if (provider && !provider->getProperty("AAPL,iokit-ignore-ndrv"))
+		provider->setProperty("AAPL,iokit-ignore-ndrv", kOSBooleanTrue);
+	if (score)
+		*score = 100000;
+	return this;
+}
+
+static void evgpu_flush_thread(void *arg, wait_result_t)
+{
+	EvGpu *gpu = (EvGpu *)arg;
+	IOSleep(3000);
+	for (;;) {
+		gpu->vblTick();
+		IOSleep(16);
+	}
+}
+
+bool EvGpu::start(IOService *provider)
+{
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+	if (!pci)
+		return false;
+	/* probe() already sets AAPL,iokit-ignore-ndrv so IONDRVFramebuffer
+	 * stays away from this PCI function; keep it as a safety net. */
+	if (!provider->getProperty("AAPL,iokit-ignore-ndrv"))
+		provider->setProperty("AAPL,iokit-ignore-ndrv", kOSBooleanTrue);
+	if (!getProperty(kIOFBDependentIDKey)) {
+		uint64_t dependentID = provider->getRegistryEntryID();
+		OSNumber *number = OSNumber::withNumber(dependentID, 64);
+		if (number) {
+			setProperty(kIOFBDependentIDKey, number);
+			number->release();
+		}
+	}
+	if (!super::start(provider))
+		return false;
+	fRunning = false;
+	fCtx = (EvHalCtx *)IOMalloc(sizeof(EvHalCtx));
+	if (!fCtx)
+		return false;
+	memset(fCtx, 0, sizeof(*fCtx));
+	fCtx->pci = pci;
+	pci->retain();
+	if (!pci->open(this)) {
+		pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
+		fCtx = NULL;
+		return false;
+	}
+	struct BarMap bars;
+	memset(&bars, 0, sizeof(bars));
+	if (ev_dev_on(fCtx, &bars, 0x1050) != 0)
+		return false;
+	IORecursiveLockLock(sCoreLock);
+	sCurPci = pci;
+	int32_t rc = virtio_gpu_init_pci(&sEvHal, &bars);
+	if (rc == 0) {
+		uint32_t x = 0, y = 0;
+		virtio_gpu_display_info(&x, &y, &fWidth, &fHeight);
+		if (fWidth == 0 || fHeight == 0) { fWidth = 1024; fHeight = 768; }
+		if (virtio_gpu_framebuffer_init(fWidth, fHeight) != 0) {
+			virtio_gpu_shutdown();
+			rc = -1;
+		} else {
+			fWidth = virtio_gpu_width();
+			fHeight = virtio_gpu_height();
+			fStride = virtio_gpu_stride();
+			fRunning = true;
+		}
+	}
+	sCurPci = NULL;
+	IORecursiveLockUnlock(sCoreLock);
+	if (!fRunning) {
+		ev_report("gpu id=1050 init=%d -> EvGpu FAIL\n", (int)rc);
+		return false;
+	}
+	fBandCount = (fHeight + 15) / 16;
+	fBandHash = (uint64_t *)IOMalloc(fBandCount * sizeof(uint64_t));
+	fBandDirty = (uint8_t *)IOMalloc(fBandCount);
+	if (fBandHash)
+		memset(fBandHash, 0, fBandCount * sizeof(uint64_t));
+	if (fBandDirty)
+		memset(fBandDirty, 0, fBandCount);
+	fModeCount = evgpu_build_modes(fModes, 16, fWidth, fHeight);
+	fModeID = evgpu_find_mode(fModes, fModeCount, fWidth, fHeight);
+	fModeChanging = false;
+	sGpu = this;
+	fFlushStop = false;
+	fFlushThread = NULL;
+	thread_t th = NULL;
+	if (kernel_thread_start(evgpu_flush_thread, this, &th) == KERN_SUCCESS) {
+		fFlushThread = th;
+		thread_deallocate(th);
+	}
+	ev_report("gpu id=1050 init=0 mode=%ux%u stride=%u phys=%llx -> EvGpu registered\n",
+	    fWidth, fHeight, fStride, (unsigned long long)fPhys);
+	publishModes(this);
+	return true;
+}
+
+void EvGpu::stop(IOService *provider)
+{
+	fFlushStop = true;
+	if (sGpu == this)
+		sGpu = NULL;
+	if (fBandHash) {
+		IOFree(fBandHash, fBandCount * sizeof(uint64_t));
+		fBandHash = NULL;
+	}
+	if (fBandDirty) {
+		IOFree(fBandDirty, fBandCount);
+		fBandDirty = NULL;
+	}
+	if (fRunning) {
+		IORecursiveLockLock(sCoreLock);
+		sCurPci = fCtx ? fCtx->pci : NULL;
+		virtio_gpu_shutdown();
+		sCurPci = NULL;
+		IORecursiveLockUnlock(sCoreLock);
+		fRunning = false;
+	}
+	if (fCtx) {
+		if (fCtx->pci) fCtx->pci->release();
+		for (int i = 0; i < 6; i++)
+			if (fCtx->maps[i]) fCtx->maps[i]->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
+		fCtx = NULL;
+	}
+	super::stop(provider);
+}
+
+IOReturn EvGpu::enableController(void) { return kIOReturnSuccess; }
+const char *EvGpu::getPixelFormats(void) { return IO32BitDirectPixels; }
+IOItemCount EvGpu::getDisplayModeCount(void) { return fModeCount; }
+IOReturn EvGpu::getDisplayModes(IODisplayModeID *allDisplayModes)
+{
+	for (uint32_t i = 0; i < fModeCount; i++)
+		allDisplayModes[i] = (IODisplayModeID)(i + 1);
+	return kIOReturnSuccess;
+}
+IOReturn EvGpu::getInformationForDisplayMode(IODisplayModeID displayMode, IODisplayModeInformation *info)
+{
+	uint32_t w = 0, h = 0;
+	if (!info || !evgpu_mode_size(fModes, fModeCount, displayMode, &w, &h))
+		return kIOReturnUnsupportedMode;
+	bzero(info, sizeof(*info));
+	info->nominalWidth = w;
+	info->nominalHeight = h;
+	info->refreshRate = 60 << 16;
+	info->maxDepthIndex = 0;
+	return kIOReturnSuccess;
+}
+UInt64 EvGpu::getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) { return 0; }
+IOReturn EvGpu::getPixelInformation(IODisplayModeID displayMode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *info)
+{
+	uint32_t w = 0, h = 0;
+	if (depth != 0 || aperture != kIOFBSystemAperture || !info ||
+	    !evgpu_mode_size(fModes, fModeCount, displayMode, &w, &h))
+		return kIOReturnUnsupportedMode;
+	bzero(info, sizeof(*info));
+	info->activeWidth = w;
+	info->activeHeight = h;
+	info->bytesPerRow = w * 4;
+	info->bytesPerPlane = 0;
+	strlcpy(info->pixelFormat, IO32BitDirectPixels, sizeof(info->pixelFormat));
+	info->pixelType = kIORGBDirectPixels;
+	info->componentMasks[0] = 0x00ff0000;
+	info->componentMasks[1] = 0x0000ff00;
+	info->componentMasks[2] = 0x000000ff;
+	info->bitsPerPixel = 32;
+	info->componentCount = 3;
+	info->bitsPerComponent = 8;
+	return kIOReturnSuccess;
+}
+IOReturn EvGpu::getCurrentDisplayMode(IODisplayModeID *displayMode, IOIndex *depth)
+{
+	if (displayMode) *displayMode = fModeID ? fModeID : 1;
+	if (depth) *depth = 0;
+	return kIOReturnSuccess;
+}
+IOReturn EvGpu::setDisplayMode(IODisplayModeID displayMode, IOIndex depth)
+{
+	uint32_t w = 0, h = 0;
+	if (depth != 0 || !evgpu_mode_size(fModes, fModeCount, displayMode, &w, &h))
+		return kIOReturnUnsupportedMode;
+	if (w == fWidth && h == fHeight) {
+		fModeID = displayMode;
+		return kIOReturnSuccess;
+	}
+	if (resizeDisplay(w, h) != 0) {
+		ev_report("evgpu: setDisplayMode %ux%u failed\n", w, h);
+		return kIOReturnIOError;
+	}
+	fModeID = displayMode;
+	ev_report("evgpu: setDisplayMode mode=%u %ux%u stride=%u\n",
+	    (unsigned)displayMode, fWidth, fHeight, fStride);
+	return kIOReturnSuccess;
+}
+IOReturn EvGpu::getStartupDisplayMode(IODisplayModeID *displayMode, IOIndex *depth)
+{
+	return getCurrentDisplayMode(displayMode, depth);
+}
+IOReturn EvGpu::setStartupDisplayMode(IODisplayModeID displayMode, IOIndex depth)
+{
+	return setDisplayMode(displayMode, depth);
+}
+IODeviceMemory *EvGpu::getApertureRange(IOPixelAperture aperture)
+{
+	if (aperture != kIOFBSystemAperture)
+		return NULL;
+	uint64_t phys = fPhys;
+	if (phys == 0) {
+		IORecursiveLockLock(sCoreLock);
+		uint8_t *fb = virtio_gpu_framebuffer();
+		if (fb) {
+			EvDmaAlloc *a = NULL;
+			for (int i = 0; i < sGndma; i++)
+				if (sGdma[i].virt == fb) { a = &sGdma[i]; break; }
+			if (a) { fPhys = (uint64_t)a->phys; phys = fPhys; }
+		}
+		IORecursiveLockUnlock(sCoreLock);
+	}
+	if (phys == 0)
+		return NULL;
+	return IODeviceMemory::withRange((IOPhysicalAddress)phys, (IOPhysicalLength)(fStride * fHeight));
+}
+IODeviceMemory *EvGpu::getVRAMRange(void) { return getApertureRange(kIOFBSystemAperture); }
+void EvGpu::hideCursor(void) {}
+void EvGpu::showCursor(IOGPoint *, int) {}
+void EvGpu::moveCursor(IOGPoint *, int) {}
+void EvGpu::flushTick(void)
+{
+	static uint32_t changes;
+	if (!fRunning || fFlushStop || fModeChanging || !fCtx || !fCtx->pci)
+		return;
+	uint8_t *fb = virtio_gpu_framebuffer();
+	if (!fb || !fBandHash || !fBandDirty)
+		return;
+	const uint32_t band_h = 16;
+	const uint32_t stride = fStride;
+	uint32_t dirty_bands = 0;
+	for (uint32_t b = 0; b < fBandCount; b++) {
+		uint32_t y0 = b * band_h;
+		uint32_t y1 = y0 + band_h;
+		if (y1 > fHeight)
+			y1 = fHeight;
+		uint64_t h = 1469598103934665603ULL;
+		const uint8_t *p = fb + (size_t)y0 * stride;
+		size_t n = (size_t)(y1 - y0) * stride;
+		for (size_t i = 0; i < n; i += 8) {
+			uint64_t v;
+			memcpy(&v, p + i, 8);
+			h = (h ^ v) * 1099511628211ULL;
+		}
+		if (h != fBandHash[b]) {
+			fBandHash[b] = h;
+			fBandDirty[b] = 1;
+			dirty_bands++;
+		} else {
+			fBandDirty[b] = 0;
+		}
+	}
+	if (!dirty_bands)
+		return;
+	IORecursiveLockLock(sCoreLock);
+	sCurPci = fCtx->pci;
+	/* Coalesce adjacent dirty bands into row ranges: a small update
+	 * (cursor, clock, menu) sends a small rect instead of the full frame. */
+	for (uint32_t b = 0; b < fBandCount; ) {
+		if (!fBandDirty[b]) { b++; continue; }
+		uint32_t b0 = b;
+		while (b < fBandCount && fBandDirty[b]) b++;
+		uint32_t y0 = b0 * band_h;
+		uint32_t y1 = b * band_h;
+		if (y1 > fHeight) y1 = fHeight;
+		virtio_gpu_flush_rect(0, y0, fWidth, y1 - y0);
+	}
+	sCurPci = NULL;
+	IORecursiveLockUnlock(sCoreLock);
+	changes++;
+	if (changes == 1 || (changes % 300) == 0)
+		ev_report("evgpu: flush changes=%u bands=%u\n", changes, dirty_bands);
+}
+
+IOReturn EvGpu::setAttribute(IOSelect attribute, uintptr_t value)
+{
+	return super::setAttribute(attribute, value);
+}
+IOReturn EvGpu::getAttribute(IOSelect attribute, uintptr_t *value)
+{
+	return super::getAttribute(attribute, value);
+}
+IOReturn EvGpu::setAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t value)
+{
+	return super::setAttributeForConnection(connectIndex, attribute, value);
+}
+IOReturn EvGpu::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value)
+{
+	return super::getAttributeForConnection(connectIndex, attribute, value);
+}
+IOReturn EvGpu::registerForInterruptType(IOSelect interruptType, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef)
+{
+	if (interruptType != kIOFBVBLInterruptType || !interruptRef)
+		return kIOReturnUnsupported;
+	fVblProc = proc;
+	fVblTarget = target;
+	fVblRef = ref;
+	*interruptRef = (void *)&fVblProc;
+	ev_report("evgpu: VBL registered\n");
+	return kIOReturnSuccess;
+}
+
+IOReturn EvGpu::unregisterInterrupt(void *interruptRef)
+{
+	if (interruptRef != (void *)&fVblProc)
+		return kIOReturnBadArgument;
+	fVblProc = NULL;
+	fVblTarget = NULL;
+	fVblRef = NULL;
+	return kIOReturnSuccess;
+}
+
+IOReturn EvGpu::setInterruptState(void *interruptRef, UInt32 state)
+{
+	if (interruptRef != (void *)&fVblProc)
+		return kIOReturnBadArgument;
+	return kIOReturnSuccess;
+}
+
+void EvGpu::vblTick(void)
+{
+	if (!fVblProc)
+		return;
+	flushTick();
+	fVblProc(fVblTarget, fVblRef);
+}
+
+void EvGpu::flushCursor(void)
+{
+	super::flushCursor();
+}
+
+void EvGpu::getBoundingRect(IOGBounds **bounds)
+{
+	static IOGBounds b = { 0, 0, 0, 0 };
+	b.maxx = (SInt16)(fWidth ? fWidth - 1 : 0);
+	b.maxy = (SInt16)(fHeight ? fHeight - 1 : 0);
+	if (bounds) *bounds = &b;
+}
 
 #undef super
 #define super IOService
@@ -1462,11 +1965,12 @@ bool Evcore::start(IOService *provider)
 	uint32_t id = (pci->configRead32(0) >> 16) & 0xffff;
 	ev_com1_write("EVCORE_REPORT_BEGIN\r\n", 21);
 	ev_report("start device id=%04x\n", (unsigned)id);
-	IOLockLock(sCoreLock);
+	IORecursiveLockLock(sCoreLock);
 	sCurPci = pci;
 	ev_run_device(c, hal, (uint16_t)id);
 	sCurPci = NULL;
-	IOLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(sCoreLock);
+#ifndef EVCORE_NO_RPC
 	if (sRpcActive) {
 		thread_t th = nullptr;
 		kern_return_t krc = kernel_thread_start(evcore_rpc_thread, c, &th);
@@ -1478,6 +1982,7 @@ bool Evcore::start(IOService *provider)
 			sRpcActive = false;
 		}
 	}
+#endif
 	ev_com1_write("EVCORE_REPORT_END\r\n", 19);
 
 	if (!sRpcActive) {

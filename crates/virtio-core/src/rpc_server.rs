@@ -101,6 +101,11 @@ pub trait FileOps {
         -38
     }
 
+    /// Host-driven display resize (physical width/height). Default: not implemented.
+    fn set_display(&self, _width: u32, _height: u32) -> i32 {
+        -38
+    }
+
     /// Check the shared secret. Default: accept everything.
     fn auth(&self, _token: &[u8]) -> i32 {
         0
@@ -120,7 +125,7 @@ pub trait FileOps {
     fn ops(&self) -> &'static [&'static str] {
         &[
             "ping", "info", "exec", "exec_status", "job", "kill", "file_get", "file_put",
-            "file_stat", "file_list", "file_delete", "shutdown",
+            "file_stat", "file_list", "file_delete", "shutdown", "set_display",
         ]
     }
 
@@ -570,6 +575,13 @@ fn dispatch_inner(
         rpc::kind::SHUTDOWN => {
             let mode = d.u8().unwrap_or(0);
             let rc = ops.shutdown(mode);
+            e.i32(rc)?;
+            Some(e.len())
+        }
+        rpc::kind::SET_DISPLAY => {
+            let width = d.u32().unwrap_or(0);
+            let height = d.u32().unwrap_or(0);
+            let rc = ops.set_display(width, height);
             e.i32(rc)?;
             Some(e.len())
         }
