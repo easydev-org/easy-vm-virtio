@@ -678,6 +678,66 @@ static struct HalTable sHal;
 static struct HalCtx sCtx;
 static pci_module_info *sPci;
 
+/* ---- native virtio-balloon page allocator glue ----
+ * Haiku's page allocator API lives in private headers that are C++-heavy; the
+ * ABI we need is tiny: a reservation is just a uint32 count, and vm_page's
+ * first member is the physical page number.  All four symbols are exported
+ * by the kernel with the KERNEL_BASE version. */
+typedef unsigned long long ev_page_num_t;
+struct ev_page_reservation { uint32 count; };
+#define EV_PAGE_STATE_WIRED 6
+#define EV_VM_PAGE_ALLOC_CLEAR 0x10
+#define EV_VM_PRIORITY_SYSTEM 1
+extern void vm_page_reserve_pages(struct ev_page_reservation*, uint32, int);
+extern void vm_page_unreserve_pages(struct ev_page_reservation*);
+extern void *vm_page_allocate_page(struct ev_page_reservation*, uint32);
+extern void vm_page_free_etc(void *, void *, struct ev_page_reservation *);
+
+#define EVBALLOON_MAX_PAGES 8192
+static void *sBalloonPages[EVBALLOON_MAX_PAGES];
+static int sBalloonNPages;
+static struct HalTable sBalloonHal;
+static struct HalCtx sBalloonCtx;
+
+static status_t
+evballoon_thread(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		(void)virtio_balloon_config_actual();
+		uint32 target = virtio_balloon_num_pages();
+		while (virtio_balloon_actual() < target
+			&& sBalloonNPages < EVBALLOON_MAX_PAGES) {
+			struct ev_page_reservation res;
+			virtio_balloon_config_actual();
+			if (virtio_balloon_actual() >= target)
+				break;
+			vm_page_reserve_pages(&res, 1, EV_VM_PRIORITY_SYSTEM);
+			void *page = vm_page_allocate_page(&res,
+				EV_PAGE_STATE_WIRED | EV_VM_PAGE_ALLOC_CLEAR);
+			vm_page_unreserve_pages(&res);
+			if (page == NULL)
+				break;
+			uint32 pfn = (uint32)(*(ev_page_num_t *)page);
+			if (virtio_balloon_inflate(&pfn, 1) != 1) {
+				vm_page_free_etc(NULL, page, NULL);
+				break;
+			}
+			sBalloonPages[sBalloonNPages++] = page;
+		}
+		while (virtio_balloon_actual() > target && sBalloonNPages > 0) {
+			void *page = sBalloonPages[sBalloonNPages - 1];
+			uint32 pfn = (uint32)(*(ev_page_num_t *)page);
+			if (virtio_balloon_deflate(&pfn, 1) != 1)
+				break;
+			sBalloonNPages--;
+			vm_page_free_etc(NULL, page, NULL);
+		}
+		snooze(100000);
+	}
+	return B_OK;
+}
+
 static int evblk_attach(struct BarMap *bars);
 static int evnet_attach(struct BarMap *bars);
 
@@ -825,6 +885,20 @@ run_device(struct HalCtx *c, const pci_info *info)
 			(unsigned long long)r.feats, r.num_pages, r.inf_rc,
 			r.actual_after_inf, r.def_rc, r.actual_after_def,
 			r.pass ? "PASS" : "FAIL");
+		if (virtio_balloon_init_pci(&sHal, &bars) == 0) {
+			sBalloonCtx = sCtx;
+			sBalloonHal = sHal;
+			sBalloonHal.ctx = &sBalloonCtx;
+			sBalloonNPages = 0;
+			thread_id th = spawn_kernel_thread(evballoon_thread,
+				"evballoon", B_NORMAL_PRIORITY, NULL);
+			if (th >= B_OK) {
+				resume_thread(th);
+				report("virtio-balloon registered as native balloon device\n");
+			} else {
+				virtio_balloon_shutdown();
+			}
+		}
 	} else if (type == 18) {
 		struct EvInputTest r;
 		ev_input_selftest(&sHal, &bars, &r);
