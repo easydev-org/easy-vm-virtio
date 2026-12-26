@@ -957,8 +957,11 @@ w_write_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off, const ui
 	if (!w_to_unicode(p, &up))
 		return -12;
 	InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	/* Truncate only on the first chunk (offset 0): EVRP /put writes large files in 32 KiB
+	 * chunks at increasing offsets, and overwriting on every chunk lost the earlier data. */
 	NTSTATUS st = ZwCreateFile(&h, FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
-		FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OVERWRITE_IF,
+		FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		off == 0 ? FILE_OVERWRITE_IF : FILE_OPEN_IF,
 		FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
 	RtlFreeUnicodeString(&up);
 	if (!NT_SUCCESS(st))
