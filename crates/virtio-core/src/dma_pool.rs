@@ -27,6 +27,9 @@ struct Chunk {
     virt: usize,
     dma: u64,
     len: usize,
+    /// HAL that allocated this chunk; chunks are always released through it, so
+    /// several devices with different `HalTable::ctx` values can share the pool.
+    hal: HalTable,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -45,7 +48,6 @@ struct Pool {
     nfree: usize,
 }
 
-const ZERO_CHUNK: Chunk = Chunk { virt: 0, dma: 0, len: 0 };
 const ZERO_HAL: HalTable = HalTable {
     ctx: core::ptr::null_mut(),
     mmio_read8: dummy_mmio_read8,
@@ -65,6 +67,7 @@ const ZERO_HAL: HalTable = HalTable {
     page_size: dummy_page_size,
     log: dummy_log,
 };
+const ZERO_CHUNK: Chunk = Chunk { virt: 0, dma: 0, len: 0, hal: ZERO_HAL };
 
 static mut POOL: Pool = Pool {
     hal: ZERO_HAL,
@@ -159,26 +162,26 @@ impl Pool {
         None
     }
 
-    unsafe fn add_chunk(&mut self, len: usize, align: usize) -> bool {
+    unsafe fn add_chunk(&mut self, hal: &HalTable, len: usize, align: usize) -> bool {
         if self.nchunks >= MAX_CHUNKS {
             return false;
         }
         let mut raw = DmaBuf { virt: ptr::null_mut(), dma: 0, len: 0 };
-        if !(self.hal.dma_alloc)(self.hal.ctx, len, align, &mut raw) {
+        if !(hal.dma_alloc)(hal.ctx, len, align, &mut raw) {
             return false;
         }
         if raw.virt.is_null() || raw.len < len {
             return false;
         }
         let idx = self.nchunks;
-        self.chunks[idx] = Chunk { virt: raw.virt as usize, dma: raw.dma, len: raw.len };
+        self.chunks[idx] = Chunk { virt: raw.virt as usize, dma: raw.dma, len: raw.len, hal: *hal };
         self.nchunks += 1;
         self.insert_free(FreeBlk { chunk: idx as u16, off: 0, len: raw.len });
         self.merge_free();
         true
     }
 
-    unsafe fn alloc(&mut self, len: usize, align: usize) -> Option<DmaBuf> {
+    unsafe fn alloc(&mut self, hal: &HalTable, len: usize, align: usize) -> Option<DmaBuf> {
         if len == 0 {
             return None;
         }
@@ -190,7 +193,7 @@ impl Pool {
         let chunk_align = if align > PAGE { align } else { PAGE };
         let mut chunk_len = align_up(if len > CHUNK_MIN { len } else { CHUNK_MIN }, PAGE);
         loop {
-            if self.add_chunk(chunk_len, chunk_align) {
+            if self.add_chunk(hal, chunk_len, chunk_align) {
                 break;
             }
             let min_len = align_up(len, PAGE);
@@ -232,25 +235,24 @@ impl Pool {
         for i in 0..self.nchunks {
             let c = self.chunks[i];
             let raw = DmaBuf { virt: c.virt as *mut u8, dma: c.dma, len: c.len };
-            (self.hal.dma_free)(self.hal.ctx, &raw);
+            (c.hal.dma_free)(c.hal.ctx, &raw);
         }
         self.nchunks = 0;
         self.nfree = 0;
     }
 }
 
-/// Get the pool, (re)initialising it in place when the platform HAL changes.
+/// Get the global pool, ignoring which HAL is calling.
+///
+/// Several devices may be active at the same time and each one carries its own
+/// `HalTable` (different `ctx`).  The pool must NOT release existing chunks when
+/// another device's HAL shows up: those chunks belong to live virtqueues.  Chunks
+/// record their allocating HAL and are released only via [`reset`] (or when the
+/// pool is explicitly reset at driver shutdown).
 /// (No large stack temporaries: kernel poll threads have small stacks.)
 unsafe fn pool_with(hal: &HalTable) -> &'static mut Pool {
     let pp = ptr::addr_of_mut!(POOL);
-    let same = (*pp).ready
-        && (*pp).hal.ctx == hal.ctx
-        && (*pp).hal.dma_alloc as usize == hal.dma_alloc as usize
-        && (*pp).hal.dma_free as usize == hal.dma_free as usize;
-    if !same {
-        if (*pp).ready {
-            (*pp).release_chunks();
-        }
+    if !(*pp).ready {
         (*pp).hal = *hal;
         (*pp).nchunks = 0;
         (*pp).nfree = 0;
@@ -261,7 +263,8 @@ unsafe fn pool_with(hal: &HalTable) -> &'static mut Pool {
 
 /// Allocate a DMA buffer through the unified pool.
 pub unsafe fn alloc(hal: &HalTable, len: usize, align: usize) -> Option<DmaBuf> {
-    pool_with(hal).alloc(len, align)
+    let p = pool_with(hal);
+    p.alloc(hal, len, align)
 }
 
 /// Return a DMA buffer to the unified pool (reused by later allocations).
@@ -330,6 +333,34 @@ mod tests {
             dma_alloc: t_alloc, dma_free: t_free,
             dma_sync_for_device: t_free, dma_sync_for_cpu: t_free,
             now_us: t_now, delay_us: t_delay, page_size: t_ps, log: t_log,
+        }
+    }
+
+    #[test]
+    fn multiple_hal_ctx_share_pool_without_release() {
+        unsafe {
+            reset();
+            NEXT = 0;
+            FREES = 0;
+            let mut h1 = hal();
+            let mut h2 = hal();
+            let mut c1 = 0u32;
+            let mut c2 = 0u32;
+            h1.ctx = &mut c1 as *mut u32 as *mut core::ffi::c_void;
+            h2.ctx = &mut c2 as *mut u32 as *mut core::ffi::c_void;
+            let a = alloc(&h1, 4096, 4096).unwrap();
+            let b = alloc(&h2, 4096, 4096).unwrap();
+            // switching HAL must not release (or invalidate) h1's live chunk
+            assert_eq!(FREES, 0);
+            assert_ne!(a.virt, b.virt);
+            free(&h1, a);
+            free(&h2, b);
+            // subsequent allocation reuses the same chunk
+            let c = alloc(&h2, 4096, 4096).unwrap();
+            assert_eq!(FREES, 0);
+            assert!(c.virt == a.virt || c.virt == b.virt);
+            reset();
+            assert_eq!(FREES, 1);
         }
     }
 
