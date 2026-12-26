@@ -1747,8 +1747,18 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		}
 		__set_bit(EV_KEY, d->input->evbit);
 		__set_bit(EV_SYN, d->input->evbit);
-		__set_bit(EV_REL, d->input->evbit);
-		__set_bit(EV_ABS, d->input->evbit);
+		if (virtio_input_evbits(EV_REL, evb) == 0) {
+			int any = 0;
+			for (i = 0; i < 128 * 8; i++)
+				if (evb[i / 8] & (1 << (i % 8))) {
+					__set_bit(i, d->input->relbit);
+					any = 1;
+				}
+			if (any)
+				__set_bit(EV_REL, d->input->evbit);
+		}
+		/* EV_ABS is not advertised: Linux refuses an absolute device without
+		 * absinfo (EINVAL) and this shim does not provide axis ranges. */
 		rc = input_register_device(d->input);
 		if (rc) {
 			dev_warn(&pdev->dev, "input_register_device failed %d\n", rc);
