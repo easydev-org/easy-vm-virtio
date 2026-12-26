@@ -50,6 +50,9 @@
 #include <linux/if_ether.h>
 #include <linux/skbuff.h>
 #include <linux/random.h>
+#include <linux/hw_random.h>
+#include <linux/input.h>
+#include <linux/input-event-codes.h>
 
 #include "evcore_abi.h"
 
@@ -1545,6 +1548,307 @@ static void evcore_remove(struct pci_dev *pdev)
 	kfree(sc);
 }
 
+
+/* ---- auxiliary virtio devices: rng (hwrng), input (evdev), balloon, gpu, snd ---- */
+
+struct evaux_dev {
+	struct pci_dev *pdev;
+	void __iomem *bar_va[EVCORE_BARS];
+	int bars_requested;
+	struct HalTable hal;
+	struct evcore_hal_ctx hctx;
+	u16 did;
+	struct hwrng rng;
+	int rng_registered;
+	struct input_dev *input;
+	struct task_struct *input_thread;
+	volatile int input_stop;
+	int input_opened;
+};
+
+static int evaux_map_bars(struct evaux_dev *d, struct BarMap *bars)
+{
+	struct pci_dev *pdev = d->pdev;
+	int i;
+
+	memset(bars, 0, sizeof(*bars));
+	d->bars_requested = pci_select_bars(pdev, IORESOURCE_MEM);
+	if (d->bars_requested)
+		pci_request_selected_regions(pdev, d->bars_requested, "evcore-aux");
+	for (i = 0; i < EVCORE_BARS; i++) {
+		resource_size_t start = pci_resource_start(pdev, i);
+		resource_size_t len = pci_resource_len(pdev, i);
+		int is64;
+
+		if (!(pci_resource_flags(pdev, i) & IORESOURCE_MEM))
+			continue;
+		if (!start || !len)
+			continue;
+		d->bar_va[i] = pci_iomap(pdev, i, 0);
+		if (!d->bar_va[i])
+			return -ENOMEM;
+		bars->bases[i] = (size_t)d->bar_va[i];
+		is64 = (pci_resource_flags(pdev, i) & IORESOURCE_MEM_64) != 0;
+		if (is64 && i + 1 < EVCORE_BARS) {
+			bars->bases[i + 1] = bars->bases[i];
+			i++;
+		}
+	}
+	return 0;
+}
+
+static void evaux_unmap_bars(struct evaux_dev *d)
+{
+	int i;
+
+	for (i = 0; i < EVCORE_BARS; i++) {
+		if (!d->bar_va[i])
+			continue;
+		if (i > 0 && d->bar_va[i] == d->bar_va[i - 1])
+			continue;
+		pci_iounmap(d->pdev, d->bar_va[i]);
+		d->bar_va[i] = NULL;
+	}
+	if (d->bars_requested)
+		pci_release_selected_regions(d->pdev, d->bars_requested);
+	d->bars_requested = 0;
+}
+
+static void evaux_hal_init(struct evaux_dev *d)
+{
+	d->hal.ctx = &d->hctx;
+	d->hal.mmio_read8 = ev_mmio_read8;
+	d->hal.mmio_write8 = ev_mmio_write8;
+	d->hal.mmio_read16 = ev_mmio_read16;
+	d->hal.mmio_write16 = ev_mmio_write16;
+	d->hal.mmio_read32 = ev_mmio_read32;
+	d->hal.mmio_write32 = ev_mmio_write32;
+	d->hal.pci_read_config = h_pci_read_config;
+	d->hal.pci_write_config = h_pci_write_config;
+	d->hal.dma_alloc = h_dma_alloc;
+	d->hal.dma_free = h_dma_free;
+	d->hal.dma_sync_for_device = h_dma_sync_for_device;
+	d->hal.dma_sync_for_cpu = h_dma_sync_for_cpu;
+	d->hal.now_us = h_now_us;
+	d->hal.delay_us = h_delay_us;
+	d->hal.page_size = h_page_size;
+	d->hal.log = h_log;
+}
+
+static int evaux_rng_read(struct hwrng *rng, void *data, size_t max, bool wait)
+{
+	int rc;
+
+	(void)wait;
+	rc = virtio_rng_read((uint8_t *)data, max);
+	if (rc < 0)
+		return 0;
+	return rc;
+}
+
+static int evaux_input_thread(void *arg)
+{
+	struct evaux_dev *d = arg;
+	uint8_t ev[8];
+
+	while (!d->input_stop) {
+		int rc = virtio_input_read(ev);
+		if (rc == 1) {
+			u16 ty = ev[0] | (ev[1] << 8);
+			u16 code = ev[2] | (ev[3] << 8);
+			u32 val = ev[4] | (ev[5] << 8) | (ev[6] << 16) | (ev[7] << 24);
+
+			input_event(d->input, ty, code, (int)val);
+			input_sync(d->input);
+		} else {
+			msleep(5);
+		}
+	}
+	return 0;
+}
+
+static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct evaux_dev *d;
+	struct BarMap bars;
+	int rc;
+
+	(void)id;
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
+		return -ENOMEM;
+	d->pdev = pdev;
+	d->hctx.pdev = pdev;
+	d->did = pdev->device;
+	rc = pci_enable_device(pdev);
+	if (rc)
+		goto err_free;
+	pci_set_master(pdev);
+	dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
+	dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(64));
+	rc = evaux_map_bars(d, &bars);
+	if (rc)
+		goto err_disable;
+	evaux_hal_init(d);
+
+	switch (d->did) {
+	case 0x1044: { /* virtio-rng -> hwrng */
+		struct EvRngTest t;
+
+		ev_rng_selftest(&d->hal, &bars, &t);
+		dev_info(&pdev->dev, "virtio-rng selftest %s (n1=%d n2=%d)\n",
+			 t.pass ? "PASS" : "FAIL", t.n1, t.n2);
+		if (virtio_rng_init_pci(&d->hal, &bars) != 0) {
+			rc = -ENODEV;
+			goto err_unmap;
+		}
+		memset(&d->rng, 0, sizeof(d->rng));
+		d->rng.name = "virtio-rng";
+		d->rng.read = evaux_rng_read;
+		d->rng.quality = 1024;
+		rc = hwrng_register(&d->rng);
+		if (rc) {
+			dev_warn(&pdev->dev, "hwrng_register failed %d\n", rc);
+			virtio_rng_shutdown();
+			goto err_unmap;
+		}
+		d->rng_registered = 1;
+		dev_info(&pdev->dev, "virtio-rng registered as hwrng\n");
+		break;
+	}
+	case 0x1052: { /* virtio-input -> evdev */
+		struct EvInputTest t;
+		uint8_t evb[128];
+		int i;
+
+		ev_input_selftest(&d->hal, &bars, &t);
+		dev_info(&pdev->dev, "virtio-input selftest %s name=\"%s\"\n",
+			 t.pass ? "PASS" : "FAIL", t.name);
+		if (virtio_input_init_pci(&d->hal, &bars) != 0) {
+			rc = -ENODEV;
+			goto err_unmap;
+		}
+		d->input = input_allocate_device();
+		if (!d->input) {
+			virtio_input_shutdown();
+			rc = -ENOMEM;
+			goto err_unmap;
+		}
+		d->input->name = "easy-vm virtio-input";
+		d->input->phys = "evcore/input0";
+		d->input->id.bustype = BUS_VIRTUAL;
+		d->input->id.vendor = 0x1af4;
+		d->input->id.product = 0x1052;
+		d->input->id.version = 1;
+		if (virtio_input_evbits(EV_KEY, evb) == 0) {
+			for (i = 0; i < 128 * 8; i++)
+				if (evb[i / 8] & (1 << (i % 8)))
+					__set_bit(i, d->input->keybit);
+		}
+		__set_bit(EV_KEY, d->input->evbit);
+		__set_bit(EV_SYN, d->input->evbit);
+		__set_bit(EV_REL, d->input->evbit);
+		__set_bit(EV_ABS, d->input->evbit);
+		rc = input_register_device(d->input);
+		if (rc) {
+			dev_warn(&pdev->dev, "input_register_device failed %d\n", rc);
+			input_free_device(d->input);
+			d->input = NULL;
+			virtio_input_shutdown();
+			goto err_unmap;
+		}
+		d->input_stop = 0;
+		d->input_thread = kthread_run(evaux_input_thread, d, "evcore-input");
+		if (IS_ERR(d->input_thread))
+			d->input_thread = NULL;
+		dev_info(&pdev->dev, "virtio-input registered as evdev\n");
+		break;
+	}
+	case 0x1045: { /* virtio-balloon */
+		struct EvBalloonTest t;
+
+		ev_balloon_selftest(&d->hal, &bars, &t);
+		dev_info(&pdev->dev, "virtio-balloon selftest %s\n", t.pass ? "PASS" : "FAIL");
+		break;
+	}
+	case 0x1050: { /* virtio-gpu */
+		struct EvGpuTest t;
+
+		ev_gpu_selftest(&d->hal, &bars, &t);
+		dev_info(&pdev->dev, "virtio-gpu selftest %s %ux%u\n",
+			 t.pass ? "PASS" : "FAIL", t.width, t.height);
+		break;
+	}
+	case 0x1059: { /* virtio-snd */
+		struct EvSndTest t;
+
+		ev_snd_selftest(&d->hal, &bars, &t);
+		dev_info(&pdev->dev, "virtio-snd selftest %s streams=%u\n",
+			 t.pass ? "PASS" : "FAIL", t.streams);
+		break;
+	}
+	default:
+		rc = -ENODEV;
+		goto err_unmap;
+	}
+	dev_set_drvdata(&pdev->dev, d);
+	return 0;
+
+err_unmap:
+	evaux_unmap_bars(d);
+err_disable:
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+err_free:
+	kfree(d);
+	return rc;
+}
+
+static void evaux_remove(struct pci_dev *pdev)
+{
+	struct evaux_dev *d = dev_get_drvdata(&pdev->dev);
+
+	if (!d)
+		return;
+	if (d->rng_registered)
+		hwrng_unregister(&d->rng);
+	if (d->did == 0x1044)
+		virtio_rng_shutdown();
+	if (d->input_thread) {
+		d->input_stop = 1;
+		kthread_stop(d->input_thread);
+		d->input_thread = NULL;
+	}
+	if (d->input) {
+		input_unregister_device(d->input);
+		d->input = NULL;
+	}
+	if (d->did == 0x1052)
+		virtio_input_shutdown();
+	evaux_unmap_bars(d);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+	kfree(d);
+}
+
+static const struct pci_device_id evaux_pci_ids[] = {
+	{ PCI_DEVICE(0x1af4, 0x1044) }, /* rng */
+	{ PCI_DEVICE(0x1af4, 0x1045) }, /* balloon */
+	{ PCI_DEVICE(0x1af4, 0x1050) }, /* gpu */
+	{ PCI_DEVICE(0x1af4, 0x1052) }, /* input */
+	{ PCI_DEVICE(0x1af4, 0x1059) }, /* snd */
+	{ 0 }
+};
+MODULE_DEVICE_TABLE(pci, evaux_pci_ids);
+
+static struct pci_driver evaux_pci_driver = {
+	.name = "evcore-aux",
+	.id_table = evaux_pci_ids,
+	.probe = evaux_probe,
+	.remove = evaux_remove,
+	.driver_managed_dma = true,
+};
+
 static const struct pci_device_id evcore_pci_ids[] = {
 	{ PCI_DEVICE(0x1af4, 0x1043) },
 	{ 0 }
@@ -1618,11 +1922,22 @@ static int __init evcore_init(void)
 	rc = pci_register_driver(&evnet_pci_driver);
 	if (rc)
 		pr_warn("evcore: evcore-net registration failed %d\n", rc);
+	{
+		static const u16 aux_ids[] = { 0x1044, 0x1045, 0x1050, 0x1052, 0x1059 };
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(aux_ids); i++)
+			evcore_release_inbox(aux_ids[i]);
+	}
+	rc = pci_register_driver(&evaux_pci_driver);
+	if (rc)
+		pr_warn("evcore: evcore-aux registration failed %d\n", rc);
 	return 0;
 }
 
 static void __exit evcore_exit(void)
 {
+	pci_unregister_driver(&evaux_pci_driver);
 	pci_unregister_driver(&evnet_pci_driver);
 	pci_unregister_driver(&evblk_pci_driver);
 	pci_unregister_driver(&evcore_pci_driver);
