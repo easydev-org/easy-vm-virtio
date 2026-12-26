@@ -87,6 +87,15 @@ pub mod features {
     pub const ORDER_PLATFORM: u64 = 1 << 36;
     pub const SR_IOV: u64 = 1 << 37;
     pub const NOTIFICATION_DATA: u64 = 1 << 38;
+    // ---- evio dual-mode extension bits (offered only when the host enables [virtio] evio_offer) ----
+    // Above Linux's VIRTIO_TRANSPORT_F_END (42), so native OS virtio drivers ignore them and the
+    // device stays a standard virtio device. The evio driver requests these bits; the host then
+    // unlocks evio-only behaviour (managed mode, shmem data plane, host events).
+    pub const EVIO_MANAGED: u64 = 1 << 52;
+    pub const EVIO_SHMEM: u64 = 1 << 53;
+    pub const EVIO_HOST_EVENTS: u64 = 1 << 54;
+    /// Mask of every evio extension bit this core understands.
+    pub const EVIO_ALL: u64 = EVIO_MANAGED | EVIO_SHMEM | EVIO_HOST_EVENTS;
 }
 
 /// Virtio device status bits.

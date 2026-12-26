@@ -64,7 +64,7 @@ fn rd32(t: &DevTransport<'_>, off: usize) -> u32 {
 
 impl SndState {
     fn init(&mut self) -> bool {
-        let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX;
+        let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX | EVIO_ALL;
         let negotiated = {
             let t = match transport(&self.hal, &self.cfg) {
                 Some(t) => t,

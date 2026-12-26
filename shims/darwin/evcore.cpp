@@ -480,7 +480,8 @@ static int32_t d_write_file(void *c, const uint8_t *path, size_t plen, uint64_t 
 		return -22;
 	vfs_context_t ctx = vfs_context_create(nullptr);
 	vnode_t vp = nullptr;
-	if (vnode_open(p, FWRITE | O_CREAT | O_TRUNC, 0644, 0, &vp, ctx) != 0) {
+	int flags = FWRITE | O_CREAT | (off == 0 ? O_TRUNC : 0);
+	if (vnode_open(p, flags, 0644, 0, &vp, ctx) != 0) {
 		vfs_context_rele(ctx);
 		return -2;
 	}
@@ -1044,6 +1045,7 @@ OSDefineMetaClassAndStructors(EvBlkDriver, IOService)
 
 bool EvBlkDriver::start(IOService *provider)
 {
+	IOLog("evcore: EvBlkDriver::start\n");
 	if (!super::start(provider))
 		return false;
 	fCtx = (EvHalCtx *)IOMalloc(sizeof(EvHalCtx));
@@ -1056,11 +1058,20 @@ bool EvBlkDriver::start(IOService *provider)
 		return false;
 	}
 	fCtx->pci->retain();
+	if (!fCtx->pci->open(this)) {
+		fCtx->pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
+		return false;
+	}
 	fInst = -1;
 	struct BarMap bars;
 	memset(&bars, 0, sizeof(bars));
-	if (ev_dev_on(fCtx, &bars, 0x1042) != 0)
+	if (ev_dev_on(fCtx, &bars, 0x1042) != 0) {
+		fCtx->pci->close(this);
+		fCtx->pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
 		return false;
+	}
 	IORecursiveLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	fInst = virtio_blk_alloc_inst();
@@ -1285,6 +1296,7 @@ OSDefineMetaClassAndStructors(EvNetDriver, IOEthernetController)
 
 bool EvNetDriver::start(IOService *provider)
 {
+	IOLog("evcore: EvNetDriver::start\n");
 	if (!super::start(provider))
 		return false;
 	fCtx = (EvHalCtx *)IOMalloc(sizeof(EvHalCtx));
@@ -1297,13 +1309,22 @@ bool EvNetDriver::start(IOService *provider)
 		return false;
 	}
 	fCtx->pci->retain();
+	if (!fCtx->pci->open(this)) {
+		fCtx->pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
+		return false;
+	}
 	fInst = -1;
 	fInterface = NULL;
 	fEnabled = false;
 	struct BarMap bars;
 	memset(&bars, 0, sizeof(bars));
-	if (ev_dev_on(fCtx, &bars, 0x1041) != 0)
+	if (ev_dev_on(fCtx, &bars, 0x1041) != 0) {
+		fCtx->pci->close(this);
+		fCtx->pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
 		return false;
+	}
 	IORecursiveLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	fInst = virtio_net_alloc_inst();
