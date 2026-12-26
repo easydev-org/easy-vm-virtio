@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "evcore_abi.h"
+#include <drivers/random.h>
 #include <Drivers.h>
 #include <ether_driver.h>
 #include <net_device.h>
@@ -91,6 +92,50 @@ extern status_t wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeou
 extern status_t kill_team(team_id team);
 extern status_t system_shutdown(bool reboot);
 extern thread_id spawn_kernel_thread(thread_func function, const char *name, int32 priority, void *arg);
+
+static uint8_t sRngSeed[64];
+static int sRngSeedLen;
+
+static status_t
+evcore_rng_seed_thread(void *arg)
+{
+	(void)arg;
+	random_for_controller_interface *rndMod = NULL;
+	int tries;
+	int fd = -1;
+
+	/* Legacy add-on init_driver() runs before the device manager initialises
+	 * the random bus manager (yarrow_init); get_module() would succeed too
+	 * early and enqueue into a NULL state.  Wait until devfs publishes
+	 * /dev/urandom, which happens after yarrow_init, then enqueue. */
+	for (tries = 0; tries < 600 && fd < 0; tries++) {
+		snooze(100000);
+		fd = _kern_open(-1, "/dev/urandom", O_RDONLY | O_CLOEXEC, 0);
+	}
+	if (fd >= 0)
+		_kern_close(fd);
+	if (tries >= 600) {
+		report("virtio-rng: /dev/urandom never appeared\n");
+		return B_ERROR;
+	}
+	if (get_module(RANDOM_FOR_CONTROLLER_MODULE_NAME,
+	    (module_info **)&rndMod) == B_OK && rndMod != NULL) {
+		if (sRngSeedLen > 0) {
+			int i;
+			for (i = 0; (i + 1) * (int)sizeof(uint64) <= sRngSeedLen; i++) {
+				uint64 v;
+				memcpy(&v, sRngSeed + i * sizeof(uint64), sizeof(v));
+				rndMod->queue_randomness(v);
+			}
+			report("virtio-rng added %d bytes to Haiku random(4)\n",
+				sRngSeedLen);
+		}
+		put_module(RANDOM_FOR_CONTROLLER_MODULE_NAME);
+		return B_OK;
+	}
+	report("virtio-rng: random controller module unavailable\n");
+	return B_ERROR;
+}
 extern status_t resume_thread(thread_id thread);
 
 #define EVCORE_B_WAIT_TILL_LOADED 0x01
@@ -753,6 +798,26 @@ run_device(struct HalCtx *c, const pci_info *info)
 		report("rng feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x -> RNG_TEST %s\n",
 			(unsigned long long)r.feats, r.n1, r.n2, r.data[0], r.data[1],
 			r.data[2], r.data[3], r.pass ? "PASS" : "FAIL");
+		/* Re-init after the selftest shut the device down and hand the bytes to
+		 * the kernel Yarrow RNG.  The random bus manager finishes initialising
+		 * (yarrow_init) after legacy add-on init_driver runs, so enqueue from a
+		 * short-lived kernel thread that waits for it. */
+		if (virtio_rng_init_pci(&sHal, &bars) == 0) {
+			uint8_t rnd[64];
+			int n = virtio_rng_read(rnd, sizeof(rnd));
+			if (n > 0) {
+				sRngSeedLen = n > (int)sizeof(sRngSeed) ? (int)sizeof(sRngSeed) : n;
+				memcpy(sRngSeed, rnd, (size_t)sRngSeedLen);
+				thread_id th = spawn_kernel_thread(evcore_rng_seed_thread,
+					"evcore-rngseed", B_NORMAL_PRIORITY, NULL);
+				if (th >= B_OK)
+					resume_thread(th);
+				else
+					report("virtio-rng: couldn't spawn seed thread\n");
+			} else {
+				virtio_rng_shutdown();
+			}
+		}
 	} else if (type == 5) {
 		struct EvBalloonTest r;
 		ev_balloon_selftest(&sHal, &bars, &r);
