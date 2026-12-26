@@ -23,13 +23,29 @@ device through the shared Rust virtio-gpu 2D core (`virtio_gpu_*` C ABI in
 
 ## Build (no Visual Studio / WDK installer)
 
-Requires LLVM `clang-cl` + `lld-link`, plus the public NuGet packages
-`Microsoft.Windows.WDK.x64` and `Microsoft.Windows.SDK.CPP` (headers merged
-into a flat include dir) — see `build.sh`.
+Requires LLVM `clang-cl`, GNU ld (`x86_64-w64-mingw32-ld` + its
+`libntoskrnl.a`/`libhal.a`), `llvm-ar`/`llvm-objcopy`, plus the public NuGet
+packages `Microsoft.Windows.WDK.x64` and `Microsoft.Windows.SDK.CPP` (headers
+merged into a flat include dir) — see `build.sh`.
 
 ```sh
-EVSIGN_CERT=cert.pem EVSIGN_KEY=key.pem ./build.sh   # -> evgpu.sys
+EVSIGN_CERT=leaf.cert.pem EVSIGN_KEY=leaf.key EVSIGN_CA=ca.pem ./build.sh   # -> evgpu.sys
 ```
+
+Use GNU ld, not `lld-link`: every lld-link variant of this driver fails to
+start with error 487 (0x1E7, invalid address).  GNU ld also leaves a COFF
+symbol table and points the empty `.bss` section at the next section's file
+offset; `build.sh` strips the symbol table, zeroes `.bss` PointerToRawData and
+packs the raw sections contiguously so that Windows CodeIntegrity computes the
+same image hash as Authenticode (otherwise the device fails with 0x34 /
+0xc0000428, "file hash could not be found").
+
+The leaf signing certificate must be CA:FALSE with the Code Signing EKU and be
+issued by a CA present in the guest's `Root` store; add the leaf certificate
+to `TrustedPublisher` as well.  The INF must ship with a catalog
+(`evgpu.cat`, e.g. generated in the guest with
+`New-FileCatalog -Path C:\evgpu -CatalogFilePath C:\evgpu\evgpu.cat -CatalogVersion 2.0`
+and signed with the same leaf).
 
 Install inside the guest (test signing on): add the test CA to `Root` and
 `TrustedPublisher`, then `pnputil /add-driver evgpu.inf /install` (or
