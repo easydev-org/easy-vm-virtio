@@ -69,6 +69,8 @@
 #include <dev/wscons/wsksymdef.h>
 #include <dev/wscons/wsksymvar.h>
 #include <dev/wscons/wskbdvar.h>
+#include <uvm/uvm_extern.h>
+#include <uvm/uvm_page.h>
 
 #include "evcore_abi.h"
 
@@ -133,6 +135,13 @@ struct evcore_softc {
 	volatile int input_stop;
 	volatile int input_done;
 	struct proc *input_proc;
+	/* Native virtio-balloon */
+#define EVBALLOON_MAX_PAGES 8192
+	struct vm_page *balloon_pages[EVBALLOON_MAX_PAGES];
+	int balloon_npages;
+	volatile int balloon_stop;
+	volatile int balloon_done;
+	struct proc *balloon_proc;
 };
 
 /* ---- HAL implementation ---- */
@@ -1620,6 +1629,72 @@ evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
 }
 
 
+/* ---- native virtio-balloon ---- */
+
+static void
+evcore_balloon_thread(void *arg)
+{
+	struct evcore_softc *sc = arg;
+
+	while (!sc->balloon_stop) {
+		uint32_t target;
+
+		(void)virtio_balloon_config_actual();
+		target = virtio_balloon_num_pages();
+		while (virtio_balloon_actual() < target &&
+		    sc->balloon_npages < EVBALLOON_MAX_PAGES) {
+			struct vm_page *pg;
+			uint32_t pfn;
+
+			KERNEL_LOCK();
+			pg = uvm_pagealloc(NULL, 0, NULL, UVM_PGA_ZERO);
+			KERNEL_UNLOCK();
+			if (pg == NULL)
+				break;
+			pfn = (uint32_t)(VM_PAGE_TO_PHYS(pg) >> PAGE_SHIFT);
+			if (virtio_balloon_inflate(&pfn, 1) != 1) {
+				KERNEL_LOCK();
+				uvm_pagefree(pg);
+				KERNEL_UNLOCK();
+				break;
+			}
+			sc->balloon_pages[sc->balloon_npages++] = pg;
+		}
+		while (virtio_balloon_actual() > target && sc->balloon_npages > 0) {
+			struct vm_page *pg = sc->balloon_pages[sc->balloon_npages - 1];
+			uint32_t pfn = (uint32_t)(VM_PAGE_TO_PHYS(pg) >> PAGE_SHIFT);
+
+			if (virtio_balloon_deflate(&pfn, 1) != 1)
+				break;
+			sc->balloon_npages--;
+			KERNEL_LOCK();
+			uvm_pagefree(pg);
+			KERNEL_UNLOCK();
+		}
+		tsleep_nsec(sc, PWAIT, "evballoon", 100000000);
+	}
+	sc->balloon_done = 1;
+	sc->balloon_proc = NULL;
+	kthread_exit(0);
+}
+
+static void
+evcore_balloon_start(void *arg)
+{
+	struct evcore_softc *sc = arg;
+
+	sc->balloon_stop = 0;
+	sc->balloon_done = 0;
+	sc->balloon_npages = 0;
+	if (kthread_create(evcore_balloon_thread, sc, &sc->balloon_proc,
+	    "evballoon") != 0) {
+		printf("evcore: kthread_create(evballoon) failed\n");
+		sc->balloon_mode = 0;
+		return;
+	}
+	printf("evcore: virtio-balloon registered as native balloon device\n");
+}
+
 /* ---- native virtio-input -> wscons keyboard ---- */
 
 extern const struct wskbd_mapdata pckbd_keymapdata;
@@ -2002,7 +2077,10 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		    (unsigned long long)t.feats, t.num_pages, t.inf_rc, t.actual_after_inf,
 		    t.def_rc, t.actual_after_def);
 		printf(t.pass ? "evcore: BALLOON_TEST PASS\n" : "evcore: BALLOON_TEST FAIL\n");
-		sc->balloon_mode = 1;
+		if (virtio_balloon_init_pci(&sc->hal, &bars) == 0) {
+			sc->balloon_mode = 1;
+			kthread_create_deferred(evcore_balloon_start, sc);
+		}
 		return;
 	}
 	if (PCI_PRODUCT(pa->pa_id) == 0x1041) {
