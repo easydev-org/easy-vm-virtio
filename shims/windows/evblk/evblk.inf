@@ -1,0 +1,55 @@
+; Windows StorPort miniport INF for evblk.sys (easy-vm EvBlk).
+;
+; A StorPort miniport for the virtio-blk modern PCI function 1af4:1042 driven by
+; the shared Rust virtio-blk core (virtio_blk_* C ABI).
+
+[Version]
+Signature="$Windows NT$"
+Class=SCSIAdapter
+ClassGUID={4d36e97b-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderString%
+CatalogFile=evblk.cat
+DriverVer=12/26/2026, 1.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+EvBlk.Files = 12
+
+[SourceDisksNames]
+0=%EvBlkDisk%
+
+[SourceDisksFiles]
+evblk.sys=0
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%EvBlkDeviceName% = EvBlk_Inst, PCI\VEN_1AF4&DEV_1042&SUBSYS_10421AF4&REV_01
+%EvBlkDeviceName% = EvBlk_Inst, PCI\VEN_1AF4&DEV_1042
+
+[EvBlk_Inst]
+CopyFiles = EvBlk.Files
+
+[EvBlk_Inst.Services]
+AddService = evblk,0x00000002,EvBlk_Service_Inst
+
+[EvBlk_Service_Inst]
+ServiceType = %SERVICE_KERNEL_DRIVER%
+StartType = %SERVICE_BOOT_START%
+ErrorControl = %SERVICE_ERROR_NORMAL%
+ServiceBinary = %12%\evblk.sys
+LoadOrderGroup = SCSI Miniport
+
+[EvBlk.Files]
+evblk.sys
+
+[Strings]
+ProviderString="EasyDev"
+ManufacturerName="EasyDev"
+EvBlkDisk="EasyVM EvBlk"
+EvBlkDeviceName="EasyVM EvBlk SCSI Adapter"
+
+SERVICE_BOOT_START = 0x00000000
+SERVICE_KERNEL_DRIVER = 0x00000001
+SERVICE_ERROR_NORMAL = 0x00000001
