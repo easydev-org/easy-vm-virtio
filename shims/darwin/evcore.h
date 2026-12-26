@@ -9,7 +9,9 @@
 #include <IOKit/storage/IOMedia.h>
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
+#ifndef EVCORE_NO_GPU
 #include <IOKit/graphics/IOFramebuffer.h>
+#endif
 
 struct EvHalCtx;
 struct HalTable;
@@ -99,6 +101,7 @@ private:
 	bool fEnabled;
 };
 
+#ifndef EVCORE_NO_GPU
 struct EvGpuMode { uint16_t width, height; };
 
 /* virtio-gpu: 2D linear framebuffer bound to 1af4:1050. */
@@ -162,4 +165,5 @@ private:
 	uint32_t fBandCount;
 };
 
+#endif
 #endif

@@ -49,7 +49,9 @@ extern "C" {
 #include <string.h>
 
 #include "evcore.h"
+#ifndef EVCORE_NO_GPU
 #include <IOKit/graphics/PDDisplayModes.h>
+#endif
 
 extern "C" {
 #include "evcore_abi.h"
@@ -93,7 +95,9 @@ static void *sDummyCtx = (void *)0x45564331;
 static bool sRpcActive;
 static bool sRpcThreadStarted;
 static IOPCIDevice *sSerialPci;
+#ifndef EVCORE_NO_GPU
 static EvGpu *sGpu;
+#endif
 static bool sEvioRpc;
 #ifndef EVCORE_NO_RPC
 extern struct FileOpsTable sRpcOps;
@@ -933,10 +937,15 @@ static int32_t d_shutdown(void *c, uint8_t mode)
 static int32_t d_set_display(void *c, uint32_t width, uint32_t height)
 {
 	(void)c;
+#ifndef EVCORE_NO_GPU
 	if (!sGpu)
 		return -19;
 	sGpu->applyExternalResize(width, height);
 	return 0;
+#else
+	(void)width; (void)height;
+	return -19;
+#endif
 }
 
 struct FileOpsTable sRpcOps = {
@@ -1025,12 +1034,14 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 		ev_report("input id=%04x name=\"%s\" has_key=%d feats=0x%llx -> INPUT_TEST %s\n",
 			did, r.name, r.has_key, (unsigned long long)r.feats,
 			r.pass ? "PASS" : "FAIL");
+#ifndef EVCORE_NO_GPU
 	} else if (type == 16) {
 		struct EvGpuTest r;
 		ev_gpu_selftest(hal, &bars, &r);
 		ev_report("gpu id=%04x disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
 			did, r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
 			r.pass ? "PASS" : "FAIL");
+#endif
 	} else if (type == 25) {
 		struct EvSndTest r;
 		ev_snd_selftest(hal, &bars, &r);
@@ -1547,6 +1558,7 @@ const OSString *EvNetDriver::newVendorString() const { return OSString::withCStr
 const OSString *EvNetDriver::newModelString() const { return OSString::withCString("evnet"); }
 IOOutputQueue *EvNetDriver::createOutputQueue() { return NULL; }
 
+#ifndef EVCORE_NO_GPU
 #undef super
 #define super IOFramebuffer
 OSDefineMetaClassAndStructors(EvGpu, IOFramebuffer)
@@ -2009,6 +2021,7 @@ void EvGpu::getBoundingRect(IOGBounds **bounds)
 	if (bounds) *bounds = &b;
 }
 
+#endif
 #undef super
 #define super IOService
 
