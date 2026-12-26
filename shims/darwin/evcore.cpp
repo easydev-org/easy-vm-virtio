@@ -2087,8 +2087,14 @@ bool Evcore::start(IOService *provider)
 	if (!pci)
 		return false;
 	if (!pci->open(this)) {
-		IOLog("evcore: failed to open IOPCIDevice\n");
-		return false;
+		/* Some macOS versions auto-bind AppleVirtIO to 1af4:1044/1045/1052 in the
+		 * default match category before evcore runs.  Seize the device from that
+		 * owner so our own virtio driver can drive it. */
+		if (!pci->open(this, kIOServiceSeize, 0)) {
+			IOLog("evcore: failed to open IOPCIDevice\n");
+			ev_com1_write("evcore: failed to open IOPCIDevice\r\n", 38);
+			return false;
+		}
 	}
 	(void)OSDynamicCast(IOService, pci);
 
