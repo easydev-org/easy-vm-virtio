@@ -395,8 +395,10 @@ static volatile int sShutdownMode = -1;
  * the runner picks it up, deletes the marker and runs the script. */
 static int32_t ev_kick_script(const char *script_path)
 {
-	if (KUNCExecute((char *)script_path, 0 /* kOpenAppAsRoot */, 0 /* kOpenApplicationPath */) == 0)
-		return 0;
+	/* KUNCExecute works on macOS (launchd UND); PureDarwin's launchd has no UND
+	 * server but still returns 0, so always drop the todo file polled by the
+	 * evrp-runner daemon as well. */
+	(void)KUNCExecute((char *)script_path, 0 /* kOpenAppAsRoot */, 0 /* kOpenApplicationPath */);
 	char todo[160];
 	uint32_t seq = ++sSpawnSeq;
 	snprintf(todo, sizeof(todo), "/tmp/evcore-todo-%08x", seq);
@@ -624,6 +626,9 @@ static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *ou
 	return (int32_t)pos;
 }
 
+extern "C" int unlink1(vfs_context_t ctx, vnode_t start_dvp, user_addr_t path_arg,
+    enum uio_seg segflg, int unlink_flags);
+
 static int32_t d_delete_file(void *c, const uint8_t *path, size_t plen, uint8_t recursive)
 {
 	(void)c;
@@ -632,6 +637,40 @@ static int32_t d_delete_file(void *c, const uint8_t *path, size_t plen, uint8_t 
 		return -22;
 	if (strcmp(p, "/") == 0)
 		return -22;
+	if (!recursive) {
+		/* unlink1() takes the parent directory vnode plus the basename. */
+		char dir[512], base[256];
+		size_t plen2 = strlen(p), sl = plen2;
+		while (sl > 0 && p[sl - 1] != '/')
+			sl--;
+		if (sl > 0 && plen2 - sl < sizeof(base)) {
+			size_t dl = sl - 1;
+			if (dl == 0) {
+				dir[0] = '/';
+				dir[1] = 0;
+			} else {
+				if (dl >= sizeof(dir)) dl = sizeof(dir) - 1;
+				memcpy(dir, p, dl);
+				dir[dl] = 0;
+			}
+			size_t bl = plen2 - sl;
+			memcpy(base, p + sl, bl);
+			base[bl] = 0;
+			vfs_context_t dctx = vfs_context_create(nullptr);
+			vnode_t dvp = nullptr;
+			int lerr = vnode_lookup(dir, 0, &dvp, dctx);
+			if (lerr == 0) {
+				int urc = unlink1(dctx, dvp, CAST_USER_ADDR_T(base), UIO_SYSSPACE,
+				    VNODE_REMOVE_SKIP_NAMESPACE_EVENT | VNODE_REMOVE_NO_AUDIT_PATH);
+				vnode_put(dvp);
+				vfs_context_rele(dctx);
+				if (urc == 0)
+					return 0;
+			} else {
+				vfs_context_rele(dctx);
+			}
+		}
+	}
 	char script_path[160], q[800];
 	uint32_t seq = ++sSpawnSeq;
 	snprintf(script_path, sizeof(script_path), "/tmp/evcore-rm-%08x", seq);
