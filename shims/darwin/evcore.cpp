@@ -209,7 +209,15 @@ static uint64_t ev_now_us(void *cookie)
 static void ev_delay_us(void *cookie, uint32_t us)
 {
 	(void)cookie;
-	IODelay(us);
+	/* The synchronous blk / evio poll loops call delay_us(50) between polls while
+	 * holding sCoreLock.  IODelay() busy-waits and on PureDarwin does not
+	 * actually delay for small values, so the poll loop burns its 5M-iteration
+	 * budget in microseconds and times out before the host completes the I/O.
+	 * Yield the CPU for these >= 50us poll intervals instead. */
+	if (us >= 50)
+		IOSleep(1);
+	else
+		IODelay(us);
 }
 
 static size_t ev_page_size(void *cookie)
