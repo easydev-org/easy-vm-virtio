@@ -32,10 +32,18 @@ EVSIGN_CERT=/work/val-win/leaf2.cert.pem EVSIGN_KEY=/work/val-win/leaf2.key ./bu
 The post-link step strips the COFF symbol table and packs raw sections like
 `../evgpu/build.sh` so Windows CodeIntegrity hashes the same bytes as Authenticode.
 
-## Status
+## Verified (Windows 11 VM val-win55, 2026-12-26)
 
-Skeleton compiled and signed (`evblk.sys`, PE32+ native, imports `storport.sys`,
-`ntoskrnl.exe`, `HAL.dll`). Not yet installed/booted in `val-win48`; the catalog
-(`evblk.cat`) still has to be generated in the guest with `New-FileCatalog` and
-signed with the same test leaf, and `pnputil /add-driver evblk.inf /install`
-verified. Hotplug/multi-volume (VOLUME_ADD/REMOVE via `evio_ctrl`) is a later phase.
+- `evblk.cat` generated in-guest with `New-FileCatalog -CatalogVersion 2.0`,
+  signed with the leaf2/CA test cert; `pnputil /add-driver C:\evblk\evblk.inf /install`
+  returned 3010 (reboot required).
+- After reboot the virtio-blk boot controller (PCI\VEN_1AF4&DEV_1042&SUBSYS_11001AF4&REV_01)
+  is bound as **"EasyVM EvBlk SCSI Adapter"** (Driver Name `oem8.inf`, Status
+  Started), the `evblk` service is registered (Start 0 = boot, Group SCSI Miniport,
+  Owners oem8.inf) and Windows boots from the evblk-attached disk (`C:\` online,
+  ~112 GiB free). The previous `viostor` package (oem4.inf) was replaced for this device.
+- Note: `evblk.inf` needs the exact `SUBSYS_11001AF4&REV_01` entry and a DriverVer
+  newer than viostor's for `pnputil /add-driver /install` to take over the device.
+- Not yet verified: read/write data integrity through the miniport (INQUIRY/READ CAPACITY
+  worked well enough for the volume to come online), multi-queue, and hotplug
+  (VOLUME_ADD/REMOVE via `evio_ctrl`, later phase).
