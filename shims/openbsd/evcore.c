@@ -65,6 +65,10 @@
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcidevs.h>
+#include <dev/wscons/wsconsio.h>
+#include <dev/wscons/wsksymdef.h>
+#include <dev/wscons/wsksymvar.h>
+#include <dev/wscons/wskbdvar.h>
 
 #include "evcore_abi.h"
 
@@ -124,6 +128,11 @@ struct evcore_softc {
 	volatile int net_stop;
 	volatile int net_done;
 	struct mutex net_mtx;
+	/* Native wscons keyboard (virtio-input) */
+	struct device *wskbd;
+	volatile int input_stop;
+	volatile int input_done;
+	struct proc *input_proc;
 };
 
 /* ---- HAL implementation ---- */
@@ -1611,6 +1620,109 @@ evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
 }
 
 
+/* ---- native virtio-input -> wscons keyboard ---- */
+
+extern const struct wskbd_mapdata pckbd_keymapdata;
+
+static int
+ev_wskbd_enable(void *cookie, int on)
+{
+	(void)cookie; (void)on;
+	return (0);
+}
+
+static void
+ev_wskbd_set_leds(void *cookie, int leds)
+{
+	(void)cookie; (void)leds;
+}
+
+static int
+ev_wskbd_ioctl(void *cookie, u_long cmd, caddr_t data, int flag, struct proc *p)
+{
+	(void)cookie; (void)cmd; (void)data; (void)flag; (void)p;
+	return (0);
+}
+
+static const struct wskbd_accessops ev_wskbd_accessops = {
+	ev_wskbd_enable,
+	ev_wskbd_set_leds,
+	ev_wskbd_ioctl,
+};
+
+static void evcore_input_thread(void *arg);
+
+/* Called during autoconf (from evcore_attach) so config_found() attaches the
+ * wscons keyboard child at the normal autoconf time, like pckbd/ukbd do. */
+static void
+evcore_input_attach(struct evcore_softc *sc)
+{
+	struct device *kbd;
+	struct wskbddev_attach_args a;
+
+	memset(&a, 0, sizeof(a));
+	a.console = 0;
+	a.keymap = &pckbd_keymapdata;
+	a.accessops = &ev_wskbd_accessops;
+	a.accesscookie = sc;
+	kbd = config_found(&sc->sc_dev, &a, wskbddevprint);
+	if (kbd == NULL) {
+		printf("evcore: config_found(wskbd) failed\n");
+		virtio_input_shutdown();
+		sc->input_mode = 0;
+		return;
+	}
+	sc->wskbd = kbd;
+	sc->input_stop = 0;
+	sc->input_done = 0;
+	printf("evcore: virtio-input registered as wskbd (%s)\n",
+	    kbd->dv_xname);
+}
+
+static void
+evcore_input_start(void *arg)
+{
+	struct evcore_softc *sc = arg;
+
+	if (sc->wskbd == NULL)
+		return;
+	if (kthread_create(evcore_input_thread, sc, &sc->input_proc, "evinput") != 0) {
+		printf("evcore: kthread_create(evinput) failed\n");
+		sc->wskbd = NULL;
+		virtio_input_shutdown();
+		sc->input_mode = 0;
+		return;
+	}
+}
+
+static void
+evcore_input_thread(void *arg)
+{
+	struct evcore_softc *sc = arg;
+	uint8_t ev[8];
+
+	while (!sc->input_stop) {
+		int n = virtio_input_read(ev);
+		if (n == 1) {
+			uint16_t ty = (uint16_t)(ev[0] | (ev[1] << 8));
+			uint16_t code = (uint16_t)(ev[2] | (ev[3] << 8));
+			uint32_t val = (uint32_t)(ev[4] | (ev[5] << 8) |
+			    (ev[6] << 16) | ((uint32_t)ev[7] << 24));
+			if (ty == 1 && sc->wskbd != NULL) { /* EV_KEY */
+				u_int wtype = val ? WSCONS_EVENT_KEY_DOWN :
+				    WSCONS_EVENT_KEY_UP;
+				KERNEL_LOCK();
+				wskbd_input(sc->wskbd, wtype, (int)code);
+				KERNEL_UNLOCK();
+			}
+		} else {
+			tsleep_nsec(sc, PWAIT, "evinput", 2000000);
+		}
+	}
+	sc->input_done = 1;
+	kthread_exit(0);
+}
+
 /* ---- polling kthread ---- */
 
 static void
@@ -1911,7 +2023,12 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		printf("evcore: input name=\"%s\" has_key=%d feats=0x%llx\n",
 		    t.name, t.has_key, (unsigned long long)t.feats);
 		printf(t.pass ? "evcore: INPUT_TEST PASS\n" : "evcore: INPUT_TEST FAIL\n");
-		sc->input_mode = 1;
+		if (virtio_input_init_pci(&sc->hal, &bars) == 0) {
+			sc->input_mode = 1;
+			evcore_input_attach(sc);
+			if (sc->input_mode)
+				kthread_create_deferred(evcore_input_start, sc);
+		}
 		return;
 	}
 	if (PCI_PRODUCT(pa->pa_id) == 0x106a) {
