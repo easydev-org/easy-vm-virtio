@@ -39,6 +39,36 @@
             <key>IOMatchCategory</key>
             <string>evcore</string>
         </dict>
+        <key>evblk</key>
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>org.easydev.driver.evcore</string>
+            <key>IOClass</key>
+            <string>EvBlkDriver</string>
+            <key>IOPCIPrimaryMatch</key>
+            <string>0x10421af4</string>
+            <key>IOProbeScore</key>
+            <integer>100000</integer>
+            <key>IOProviderClass</key>
+            <string>IOPCIDevice</string>
+            <key>IOMatchCategory</key>
+            <string>EvBlkDriver</string>
+        </dict>
+        <key>evnet</key>
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>org.easydev.driver.evcore</string>
+            <key>IOClass</key>
+            <string>EvNetDriver</string>
+            <key>IOPCIPrimaryMatch</key>
+            <string>0x10411af4</string>
+            <key>IOProbeScore</key>
+            <integer>100000</integer>
+            <key>IOProviderClass</key>
+            <string>IOPCIDevice</string>
+            <key>IOMatchCategory</key>
+            <string>EvNetDriver</string>
+        </dict>
         <key>evgpu</key>
         <dict>
             <key>CFBundleIdentifier</key>

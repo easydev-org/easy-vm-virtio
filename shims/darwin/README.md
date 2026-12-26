@@ -148,9 +148,11 @@ no VGA device):
 - **Personalities in `Info.plist`**: `evgpu` (bound to `1af4:1050`,
   `IOMatchCategory = EvGpu`) and `evcore` (bound to `1af4:1043` virtio-serial,
   `1af4:106a` evio-channel and `1af4:106b` evio-shmem, `IOMatchCategory =
-  evcore`). `evblk`/`evnet` are still disabled during bring-up (they caused
-  registry contention with EvGpu in early boot and are re-enabled separately
-  once the display path is stable).
+  evcore`), plus `evblk` (`EvBlkDriver`, `1af4:1042`) and `evnet`
+  (`EvNetDriver`, `1af4:1041`).  All four personalities are enabled: evblk
+  registers an `IOBlockStorageDevice` (`/dev/disk*`) and evnet an
+  `IOEthernetController` (`en*`) alongside EvGpu and the Evcore EVRP/evio
+  personality.
 
 ### Injecting into an existing macOS 14 disk (no OpenCore, no VGA)
 
@@ -168,5 +170,4 @@ no VGA device):
    desktop is rendered through virtio-gpu.
 
 Known follow-ups: host `virtio_gpu.rs` still copies the whole backing on
-TRANSFER/FLUSH (rect/offset not yet honored), and `evblk`/`evnet` are not yet
-re-enabled in `Info.plist`.
+TRANSFER/FLUSH (rect/offset not yet honored).
