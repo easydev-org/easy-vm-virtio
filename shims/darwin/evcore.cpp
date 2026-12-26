@@ -39,6 +39,7 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/fcntl.h>
+#include <sys/dirent.h>
 extern "C" {
 #include <sys/kpi_mbuf.h>
 }
@@ -71,12 +72,15 @@ struct EvHalCtx {
 	IOPCIDevice *pci;
 	IOMemoryMap *maps[6];
 	bool is64[6];
+	struct HalTable hal;
+	IORecursiveLock *lock;
 };
 
 static struct BarMap sEvBars;
 static struct HalTable sEvHal;
 static EvHalCtx *sEvCtx;
 static IORecursiveLock *sCoreLock;
+static IORecursiveLock *sDmaLock;
 static IOPCIDevice *sCurPci;
 static EvDmaAlloc sGdma[512];
 static int sGndma;
@@ -86,6 +90,7 @@ static void *sDummyCtx = (void *)0x45564331;
 #define sRpcActive sRpcActiveDisabled
 #endif
 static bool sRpcActive;
+static bool sRpcThreadStarted;
 static IOPCIDevice *sSerialPci;
 static EvGpu *sGpu;
 static bool sEvioRpc;
@@ -100,6 +105,7 @@ __attribute__((constructor)) static void evcore_ctor(void)
 {
 	ev_report_lock = IOLockAlloc();
 	sCoreLock = IORecursiveLockAlloc();
+	sDmaLock = IORecursiveLockAlloc();
 	ev_hal_init();
 }
 
@@ -112,9 +118,11 @@ static void ev_mmio_w32(void *c, size_t a, uint32_t v) { (void)c; *(volatile uin
 
 static uint32_t ev_pci_r(void *cookie, uint16_t off, uint8_t len)
 {
-	IOPCIDevice *pci = sCurPci;
-	if (pci == NULL && cookie != NULL && cookie != sDummyCtx)
+	IOPCIDevice *pci = NULL;
+	if (cookie != NULL && cookie != sDummyCtx)
 		pci = ((EvHalCtx *)cookie)->pci;
+	if (pci == NULL)
+		pci = sCurPci;
 	switch (len) {
 	case 1:
 		return pci->configRead8((UInt8)off);
@@ -127,9 +135,11 @@ static uint32_t ev_pci_r(void *cookie, uint16_t off, uint8_t len)
 
 static void ev_pci_w(void *cookie, uint16_t off, uint8_t len, uint32_t val)
 {
-	IOPCIDevice *pci = sCurPci;
-	if (pci == NULL && cookie != NULL && cookie != sDummyCtx)
+	IOPCIDevice *pci = NULL;
+	if (cookie != NULL && cookie != sDummyCtx)
 		pci = ((EvHalCtx *)cookie)->pci;
+	if (pci == NULL)
+		pci = sCurPci;
 	switch (len) {
 	case 1:
 		pci->configWrite8((UInt8)off, (UInt8)val);
@@ -147,9 +157,9 @@ static int ev_dma_alloc(void *cookie, size_t len, size_t align, struct DmaBuf *o
 {
 	(void)cookie;
 	(void)align;
-	IORecursiveLockLock(sCoreLock);
+	IORecursiveLockLock(sDmaLock);
 	if (sGndma >= 512) {
-		IORecursiveLockUnlock(sCoreLock);
+		IORecursiveLockUnlock(sDmaLock);
 		return 0;
 	}
 	size_t size = (len + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
@@ -157,14 +167,14 @@ static int ev_dma_alloc(void *cookie, size_t len, size_t align, struct DmaBuf *o
 		kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
 		( mach_vm_size_t)size, 0xFFFFFFFFULL);
 	if (!desc) {
-		IORecursiveLockUnlock(sCoreLock);
+		IORecursiveLockUnlock(sDmaLock);
 		return 0;
 	}
 	IOPhysicalAddress phys = desc->getPhysicalAddress();
 	void *virt = desc->getBytesNoCopy();
 	if (!virt || !phys) {
 		desc->release();
-		IORecursiveLockUnlock(sCoreLock);
+		IORecursiveLockUnlock(sDmaLock);
 		return 0;
 	}
 	memset(virt, 0, size);
@@ -176,14 +186,14 @@ static int ev_dma_alloc(void *cookie, size_t len, size_t align, struct DmaBuf *o
 	out->virt = (uint8_t *)virt;
 	out->dma = (uint64_t)phys;
 	out->len = size;
-	IORecursiveLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(sDmaLock);
 	return 1;
 }
 
 static void ev_dma_free(void *cookie, const struct DmaBuf *buf)
 {
 	(void)cookie;
-	IORecursiveLockLock(sCoreLock);
+	IORecursiveLockLock(sDmaLock);
 	for (int i = 0; i < sGndma; i++) {
 		EvDmaAlloc *a = &sGdma[i];
 		if (a->virt == buf->virt) {
@@ -196,7 +206,7 @@ static void ev_dma_free(void *cookie, const struct DmaBuf *buf)
 			break;
 		}
 	}
-	IORecursiveLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(sDmaLock);
 }
 
 static void ev_dma_sync(void *cookie, const struct DmaBuf *buf)
@@ -233,6 +243,28 @@ static void ev_log(void *cookie, uint8_t level, const uint8_t *msg, size_t len)
 	memcpy(buf, msg, n);
 	buf[n] = 0;
 	IOLog("evcore[%u]: %s", (unsigned)level, buf);
+}
+
+static void ev_hal_init_ctx(EvHalCtx *c)
+{
+	memset(&c->hal, 0, sizeof(c->hal));
+	c->hal.ctx = c;
+	c->hal.mmio_read8 = ev_mmio8;
+	c->hal.mmio_write8 = ev_mmio_w8;
+	c->hal.mmio_read16 = ev_mmio16;
+	c->hal.mmio_write16 = ev_mmio_w16;
+	c->hal.mmio_read32 = ev_mmio32;
+	c->hal.mmio_write32 = ev_mmio_w32;
+	c->hal.pci_read_config = ev_pci_r;
+	c->hal.pci_write_config = ev_pci_w;
+	c->hal.dma_alloc = ev_dma_alloc;
+	c->hal.dma_free = ev_dma_free;
+	c->hal.dma_sync_for_device = ev_dma_sync;
+	c->hal.dma_sync_for_cpu = ev_dma_sync;
+	c->hal.now_us = ev_now_us;
+	c->hal.delay_us = ev_delay_us;
+	c->hal.page_size = ev_page_size;
+	c->hal.log = ev_log;
 }
 
 static void ev_hal_init(void)
@@ -526,38 +558,8 @@ static int32_t d_stat_file(void *c, const uint8_t *path, size_t plen, uint64_t *
 	return 0;
 }
 
-struct DirIterCtx {
-	vnode_t dir;
-	char **names;
-	int count;
-	int cap;
-};
-
-static int dir_iter_cb(struct vnode *vp, void *arg)
-{
-	DirIterCtx *d = (DirIterCtx *)arg;
-	if (vp == d->dir)
-		return VNODE_RETURNED;
-	vnode_t par = vnode_getparent(vp);
-	if (!par)
-		return VNODE_RETURNED;
-	int same = (par == d->dir);
-	vnode_put(par);
-	if (!same)
-		return VNODE_RETURNED;
-	const char *name = vnode_getname(vp);
-	if (name && d->count < d->cap) {
-		size_t nl = strlen(name);
-		char *cp = (char *)IOMalloc(nl + 1);
-		if (cp) {
-			for (size_t k = 0; k <= nl; k++)
-				cp[k] = name[k];
-			d->names[d->count++] = cp;
-		}
-	}
-	if (name)
-		vnode_putname(name);
-	return VNODE_RETURNED;
+extern "C" {
+extern errno_t VNOP_READDIR(vnode_t, struct uio *, int, int *, int *, vfs_context_t);
 }
 
 static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *out, size_t cap)
@@ -582,35 +584,56 @@ static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *ou
 		vfs_context_rele(ctx);
 		return -20;
 	}
-	DirIterCtx d;
-	d.dir = vp;
-	d.cap = 64;
-	d.count = 0;
-	d.names = (char **)IOMalloc(sizeof(char *) * d.cap);
-	if (!d.names) {
+	/* Enumerate this directory only (VNOP_READDIR, extended direntry on APFS);
+	 * vnode_iterate walks the whole mount and is unbounded on the root volume. */
+	enum { RBUF_SZ = 32768 };
+	uint8_t *rbuf = (uint8_t *)IOMalloc(RBUF_SZ);
+	if (!rbuf) {
 		vnode_put(vp);
 		vfs_context_rele(ctx);
 		return -12;
 	}
-	memset(d.names, 0, sizeof(char *) * d.cap);
-	vnode_iterate(vnode_mount(vp), VNODE_ITERATE_ALL, dir_iter_cb, &d);
 	size_t pos = 4;
 	uint32_t count = 0;
-	for (int i = 0; i < d.count; i++) {
-		size_t nl = strlen(d.names[i]);
-		if (pos + 4 + nl > cap || strcmp(d.names[i], ".") == 0 || strcmp(d.names[i], "..") == 0) {
-			IOFree(d.names[i], nl + 1);
-			continue;
+	int eofflag = 0;
+	off_t dirpos = 0;
+	for (;;) {
+		uio_t uio = uio_create(1, dirpos, UIO_SYSSPACE, UIO_READ);
+		if (!uio)
+			break;
+		uio_addiov(uio, (user_addr_t)(uintptr_t)rbuf, RBUF_SZ);
+		int nent = 0;
+		int err = VNOP_READDIR(vp, uio, VNODE_READDIR_EXTENDED, &eofflag, &nent, ctx);
+		size_t got = RBUF_SZ - (size_t)uio_resid(uio);
+		dirpos = uio_offset(uio);
+		uio_free(uio);
+		if (err != 0 || got == 0)
+			break;
+		size_t off = 0;
+		while (off + sizeof(struct direntry) <= got) {
+			struct direntry *de = (struct direntry *)(rbuf + off);
+			if (de->d_reclen == 0 || off + de->d_reclen > got)
+				break;
+			size_t nl = de->d_namlen;
+			if (nl > __DARWIN_MAXPATHLEN - 1)
+				nl = __DARWIN_MAXPATHLEN - 1;
+			if (!(nl == 1 && de->d_name[0] == '.') &&
+			    !(nl == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
+				if (pos + 4 + nl <= cap) {
+					uint32_t l = (uint32_t)nl;
+					memcpy(out + pos, &l, 4);
+					pos += 4;
+					memcpy(out + pos, de->d_name, nl);
+					pos += nl;
+					count++;
+				}
+			}
+			off += de->d_reclen;
 		}
-		uint32_t l = (uint32_t)nl;
-		memcpy(out + pos, &l, 4);
-		pos += 4;
-		memcpy(out + pos, d.names[i], nl);
-		pos += nl;
-		count++;
-		IOFree(d.names[i], nl + 1);
+		if (eofflag)
+			break;
 	}
-	IOFree(d.names, sizeof(char *) * d.cap);
+	IOFree(rbuf, RBUF_SZ);
 	vnode_put(vp);
 	vfs_context_rele(ctx);
 	memcpy(out, &count, 4);
@@ -885,14 +908,13 @@ struct FileOpsTable sRpcOps = {
 
 static void evcore_rpc_thread(void *arg, wait_result_t)
 {
-	(void)arg;
+	EvHalCtx *c = (EvHalCtx *)arg;
+	IORecursiveLock *lock = c && c->lock ? c->lock : sCoreLock;
 	for (;;) {
-		IORecursiveLockLock(sCoreLock);
-		sCurPci = sSerialPci;
+		IORecursiveLockLock(lock);
 		evio_channel_poll();
 		virtio_rpc_poll_evio();
-		sCurPci = NULL;
-		IORecursiveLockUnlock(sCoreLock);
+		IORecursiveLockUnlock(lock);
 		if (sShutdownMode >= 0) {
 			IODelay(150000);
 			int mode = sShutdownMode;
@@ -1054,6 +1076,8 @@ bool EvBlkDriver::start(IOService *provider)
 		IOFree(fCtx, sizeof(EvHalCtx));
 		return false;
 	}
+	fCtx->lock = IORecursiveLockAlloc();
+	ev_hal_init_ctx(fCtx);
 	fInst = -1;
 	struct BarMap bars;
 	memset(&bars, 0, sizeof(bars));
@@ -1063,10 +1087,9 @@ bool EvBlkDriver::start(IOService *provider)
 		IOFree(fCtx, sizeof(EvHalCtx));
 		return false;
 	}
-	IORecursiveLockLock(sCoreLock);
-	sCurPci = fCtx->pci;
+	IORecursiveLockLock(fCtx->lock);
 	fInst = virtio_blk_alloc_inst();
-	if (fInst >= 0 && virtio_blk_init_pci_inst(fInst, &sEvHal, &bars) != 0) {
+	if (fInst >= 0 && virtio_blk_init_pci_inst(fInst, &fCtx->hal, &bars) != 0) {
 		virtio_blk_free_inst(fInst);
 		fInst = -1;
 	}
@@ -1076,8 +1099,7 @@ bool EvBlkDriver::start(IOService *provider)
 		if (fBlockSize == 0)
 			fBlockSize = 512;
 	}
-	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(fCtx->lock);
 	if (fInst < 0 || fCapacity == 0)
 		return false;
 	EvBlkDisk *disk = new EvBlkDisk;
@@ -1099,14 +1121,14 @@ bool EvBlkDriver::start(IOService *provider)
 
 void EvBlkDriver::stop(IOService *provider)
 {
-	IORecursiveLockLock(sCoreLock);
-	sCurPci = fCtx ? fCtx->pci : NULL;
+	if (fCtx && fCtx->lock)
+		IORecursiveLockLock(fCtx->lock);
 	if (fInst >= 0) {
 		virtio_blk_shutdown_inst(fInst);
 		fInst = -1;
 	}
-	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	if (fCtx && fCtx->lock)
+		IORecursiveLockUnlock(fCtx->lock);
 	if (fDisk) {
 		fDisk->terminate();
 		fDisk->release();
@@ -1136,21 +1158,17 @@ IOReturn EvBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemory
 				err = kIOReturnError;
 				break;
 			}
-			IORecursiveLockLock(sCoreLock);
-			sCurPci = fCtx->pci;
+			IORecursiveLockLock(fCtx->lock);
 			int rc = virtio_blk_write_inst(fInst, (off + done) / 512, tmp, chunk);
-			sCurPci = NULL;
-			IORecursiveLockUnlock(sCoreLock);
+			IORecursiveLockUnlock(fCtx->lock);
 			if (rc < 0) {
 				err = kIOReturnError;
 				break;
 			}
 		} else {
-			IORecursiveLockLock(sCoreLock);
-			sCurPci = fCtx->pci;
+			IORecursiveLockLock(fCtx->lock);
 			int rc = virtio_blk_read_inst(fInst, (off + done) / 512, tmp, chunk);
-			sCurPci = NULL;
-			IORecursiveLockUnlock(sCoreLock);
+			IORecursiveLockUnlock(fCtx->lock);
 			if (rc < 0) {
 				err = kIOReturnError;
 				break;
@@ -1168,11 +1186,9 @@ IOReturn EvBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemory
 
 IOReturn EvBlkDriver::flush()
 {
-	IORecursiveLockLock(sCoreLock);
-	sCurPci = fCtx->pci;
+	IORecursiveLockLock(fCtx->lock);
 	int rc = virtio_blk_flush_inst(fInst);
-	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(fCtx->lock);
 	return rc < 0 ? kIOReturnError : kIOReturnSuccess;
 }
 
@@ -1315,10 +1331,11 @@ bool EvNetDriver::start(IOService *provider)
 		IOFree(fCtx, sizeof(EvHalCtx));
 		return false;
 	}
-	IORecursiveLockLock(sCoreLock);
-	sCurPci = fCtx->pci;
+	fCtx->lock = IORecursiveLockAlloc();
+	ev_hal_init_ctx(fCtx);
+	IORecursiveLockLock(fCtx->lock);
 	fInst = virtio_net_alloc_inst();
-	if (fInst >= 0 && virtio_net_init_pci_inst(fInst, &sEvHal, &bars) != 0) {
+	if (fInst >= 0 && virtio_net_init_pci_inst(fInst, &fCtx->hal, &bars) != 0) {
 		virtio_net_free_inst(fInst);
 		fInst = -1;
 	}
@@ -1331,8 +1348,7 @@ bool EvNetDriver::start(IOService *provider)
 		}
 		memcpy(fMAC.bytes, mac, 6);
 	}
-	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(fCtx->lock);
 	if (fInst < 0)
 		return false;
 
@@ -1375,14 +1391,14 @@ void EvNetDriver::stop(IOService *provider)
 		fInterface->release();
 		fInterface = NULL;
 	}
-	IORecursiveLockLock(sCoreLock);
-	sCurPci = fCtx ? fCtx->pci : NULL;
+	if (fCtx && fCtx->lock)
+		IORecursiveLockLock(fCtx->lock);
 	if (fInst >= 0) {
 		virtio_net_shutdown_inst(fInst);
 		fInst = -1;
 	}
-	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	if (fCtx && fCtx->lock)
+		IORecursiveLockUnlock(fCtx->lock);
 	super::stop(provider);
 }
 
@@ -1412,11 +1428,9 @@ void EvNetDriver::pollReceive()
 	uint8_t frame[2048];
 	bool got = false;
 	for (;;) {
-		IORecursiveLockLock(sCoreLock);
-		sCurPci = fCtx->pci;
+		IORecursiveLockLock(fCtx->lock);
 		int n = virtio_net_rx_inst(fInst, frame, sizeof(frame));
-		sCurPci = NULL;
-		IORecursiveLockUnlock(sCoreLock);
+		IORecursiveLockUnlock(fCtx->lock);
 		if (n <= 0)
 			break;
 		mbuf_t m = allocatePacket((UInt32)n);
@@ -1470,11 +1484,9 @@ UInt32 EvNetDriver::outputPacket(mbuf_t m, void *param)
 		return kIOReturnOutputDropped;
 	}
 	freePacket(m);
-	IORecursiveLockLock(sCoreLock);
-	sCurPci = fCtx->pci;
+	IORecursiveLockLock(fCtx->lock);
 	int rc = virtio_net_tx_inst(fInst, frame, pktLen);
-	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(fCtx->lock);
 	return rc < 0 ? kIOReturnOutputDropped : kIOReturnOutputSuccess;
 }
 
@@ -1985,22 +1997,29 @@ bool Evcore::start(IOService *provider)
 	pci->retain();
 
 	struct HalTable *hal = &sEvHal;
-	sEvCtx = c;
-	sSerialPci = pci;
 
 	uint32_t id = (pci->configRead32(0) >> 16) & 0xffff;
+	/* Only the evio-channel function (106a) owns the EVRP transport.  The
+	 * evio-shmem function must not overwrite sSerialPci or start a second RPC
+	 * poll thread: both would race on the single evio-channel device state. */
+	c->lock = IORecursiveLockAlloc();
+	ev_hal_init_ctx(c);
+	hal = &c->hal;
+	if (id == 0x106a) {
+		sSerialPci = pci;
+		sEvCtx = c;
+	}
 	ev_com1_write("EVCORE_REPORT_BEGIN\r\n", 21);
 	ev_report("start device id=%04x\n", (unsigned)id);
-	IORecursiveLockLock(sCoreLock);
-	sCurPci = pci;
+	IORecursiveLockLock(c->lock);
 	ev_run_device(c, hal, (uint16_t)id);
-	sCurPci = NULL;
-	IORecursiveLockUnlock(sCoreLock);
+	IORecursiveLockUnlock(c->lock);
 #ifndef EVCORE_NO_RPC
-	if (sRpcActive) {
+	if (id == 0x106a && sRpcActive && !sRpcThreadStarted) {
 		thread_t th = nullptr;
 		kern_return_t krc = kernel_thread_start(evcore_rpc_thread, c, &th);
 		if (krc == KERN_SUCCESS) {
+			sRpcThreadStarted = true;
 			sEvCtx = c;
 			thread_deallocate(th);
 			ev_report("rpc server running\n");
