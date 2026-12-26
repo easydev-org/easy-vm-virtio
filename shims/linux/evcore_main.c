@@ -795,8 +795,11 @@ static int evcore_thread(void *arg)
 {
 	struct evcore_dev *sc = arg;
 
-	/* kthreads inherit kthreadd's init_fs, which has no root/pwd set: adopt the filesystem
-	 * context of userspace init so path lookups resolve against the real root. */
+	/* kthreads inherit kthreadd's fs (usually NULL): adopt the initial task's
+	 * filesystem context (init_fs via init_task.fs) so path lookups resolve
+	 * against the real root. */
+	extern struct task_struct init_task;
+	struct fs_struct *userspace_init_fs = init_task.fs;
 	if (userspace_init_fs && current->fs) {
 		struct path root, pwd;
 
@@ -1387,6 +1390,270 @@ static void evnet_remove(struct pci_dev *pdev)
 		free_netdev(d->ndev);
 }
 
+
+/* ---- evio-channel (1af4:106a) + evio-shmem (1af4:106b) ---- */
+
+static int evio_map_bars(struct pci_dev *pdev, void __iomem *bar_va[EVCORE_BARS],
+			 struct BarMap *bars)
+{
+	int i, bars_requested;
+
+	memset(bars, 0, sizeof(*bars));
+	bars_requested = pci_select_bars(pdev, IORESOURCE_MEM);
+	if (bars_requested)
+		pci_request_selected_regions(pdev, bars_requested, "evcore-evio");
+	for (i = 0; i < EVCORE_BARS; i++) {
+		resource_size_t start = pci_resource_start(pdev, i);
+		resource_size_t len = pci_resource_len(pdev, i);
+		int is64;
+
+		if (!(pci_resource_flags(pdev, i) & IORESOURCE_MEM))
+			continue;
+		if (!start || !len)
+			continue;
+		bar_va[i] = pci_iomap(pdev, i, 0);
+		if (!bar_va[i])
+			return -ENOMEM;
+		bars->bases[i] = (size_t)bar_va[i];
+		is64 = (pci_resource_flags(pdev, i) & IORESOURCE_MEM_64) != 0;
+		if (is64 && i + 1 < EVCORE_BARS) {
+			bars->bases[i + 1] = bars->bases[i];
+			bar_va[i + 1] = bar_va[i];
+			i++;
+		}
+	}
+	return bars_requested;
+}
+
+static void evio_unmap_bars(struct pci_dev *pdev, void __iomem *bar_va[EVCORE_BARS],
+			    int bars_requested)
+{
+	int i;
+
+	for (i = 0; i < EVCORE_BARS; i++) {
+		if (!bar_va[i])
+			continue;
+		if (i > 0 && bar_va[i] == bar_va[i - 1])
+			continue;
+		pci_iounmap(pdev, bar_va[i]);
+		bar_va[i] = NULL;
+	}
+	if (bars_requested)
+		pci_release_selected_regions(pdev, bars_requested);
+}
+
+static void evcore_fill_hal(struct evcore_dev *sc)
+{
+	memset(&sc->hal, 0, sizeof(sc->hal));
+	sc->hal.ctx = sc;
+	sc->hal.mmio_read8 = ev_mmio_read8;
+	sc->hal.mmio_write8 = ev_mmio_write8;
+	sc->hal.mmio_read16 = ev_mmio_read16;
+	sc->hal.mmio_write16 = ev_mmio_write16;
+	sc->hal.mmio_read32 = ev_mmio_read32;
+	sc->hal.mmio_write32 = ev_mmio_write32;
+	sc->hal.pci_read_config = h_pci_read_config;
+	sc->hal.pci_write_config = h_pci_write_config;
+	sc->hal.dma_alloc = h_dma_alloc;
+	sc->hal.dma_free = h_dma_free;
+	sc->hal.dma_sync_for_device = h_dma_sync_for_device;
+	sc->hal.dma_sync_for_cpu = h_dma_sync_for_cpu;
+	sc->hal.now_us = h_now_us;
+	sc->hal.delay_us = h_delay_us;
+	sc->hal.log = h_log;
+	sc->hal.page_size = h_page_size;
+}
+
+static int evio_thread(void *arg)
+{
+	struct evcore_dev *sc = arg;
+
+	while (!kthread_should_stop()) {
+		evio_channel_poll();
+		virtio_rpc_poll_evio();
+		if (evcore_shutdown_mode >= 0) {
+			msleep(200);
+			if (evcore_shutdown_mode == 2)
+				kernel_restart(NULL);
+			else if (evcore_shutdown_mode == 1)
+				kernel_halt();
+			else
+				kernel_power_off();
+		}
+		usleep_range_state(500, 1500, TASK_INTERRUPTIBLE);
+	}
+	return 0;
+}
+
+static int evio_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct evcore_dev *sc;
+	struct BarMap bars;
+	void __iomem *bar_va[EVCORE_BARS];
+	int i, rc, bars_requested;
+
+	(void)id;
+	if (pdev->vendor != 0x1af4 || pdev->device != 0x106a)
+		return -ENODEV;
+	sc = kzalloc(sizeof(*sc), GFP_KERNEL);
+	if (!sc)
+		return -ENOMEM;
+	sc->pdev = pdev;
+	mutex_init(&sc->lock);
+
+	rc = pci_enable_device(pdev);
+	if (rc) {
+		dev_err(&pdev->dev, "evio: pci_enable_device: %d\n", rc);
+		goto err_free;
+	}
+	pci_set_master(pdev);
+	dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
+	dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(64));
+	memset(bar_va, 0, sizeof(bar_va));
+	bars_requested = evio_map_bars(pdev, bar_va, &bars);
+	if (bars_requested < 0) {
+		rc = bars_requested;
+		goto err_unmap;
+	}
+	for (i = 0; i < EVCORE_BARS; i++)
+		sc->bar_va[i] = bar_va[i];
+	sc->bars_requested = bars_requested;
+	evcore_fill_hal(sc);
+
+	rc = evio_channel_init_pci(&sc->hal, &bars);
+	if (rc != 0) {
+		dev_err(&pdev->dev, "evio_channel_init_pci failed rc=%d\n", rc);
+		goto err_unmap;
+	}
+	evio_channel_connect(1);
+	for (i = 0; i < 2000; i++) {
+		evio_channel_poll();
+		if (evio_channel_state() == 2)
+			break;
+		msleep(1);
+	}
+	if (evio_channel_state() != 2) {
+		dev_err(&pdev->dev, "evio-channel did not connect (state=%d)\n",
+			evio_channel_state());
+		goto err_unmap;
+	}
+	rc = virtio_rpc_init(&evcore_ops, (const uint8_t *)"linux",
+			     (const uint8_t *)"fileos-linux-1");
+	if (rc != 0) {
+		dev_err(&pdev->dev, "virtio_rpc_init failed rc=%d\n", rc);
+		goto err_unmap;
+	}
+	sc->running = 1;
+	sc->thread = kthread_create_on_node(evio_thread, sc, NUMA_NO_NODE, "evcore-evio");
+	if (IS_ERR(sc->thread)) {
+		rc = PTR_ERR(sc->thread);
+		dev_err(&pdev->dev, "evio kthread_create failed %d\n", rc);
+		goto err_unmap;
+	}
+	wake_up_process(sc->thread);
+	dev_set_drvdata(&pdev->dev, sc);
+	dev_info(&pdev->dev, "EVRP server running on evio-channel (1af4:106a)\n");
+	return 0;
+
+err_unmap:
+	evio_unmap_bars(pdev, bar_va, bars_requested < 0 ? 0 : bars_requested);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+err_free:
+	kfree(sc);
+	return rc ? rc : -ENODEV;
+}
+
+static void evio_remove(struct pci_dev *pdev)
+{
+	struct evcore_dev *sc = dev_get_drvdata(&pdev->dev);
+
+	if (!sc)
+		return;
+	if (sc->thread) {
+		kthread_stop(sc->thread);
+		sc->thread = NULL;
+	}
+	evio_channel_shutdown();
+	evio_unmap_bars(pdev, sc->bar_va, sc->bars_requested);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+	kfree(sc);
+}
+
+static int evshm_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct evcore_dev *sc;
+	struct BarMap bars;
+	void __iomem *bar_va[EVCORE_BARS];
+	int i, rc, bars_requested;
+	uint64_t base, size;
+	int32_t nrc;
+
+	(void)id;
+	if (pdev->vendor != 0x1af4 || pdev->device != 0x106b)
+		return -ENODEV;
+	sc = kzalloc(sizeof(*sc), GFP_KERNEL);
+	if (!sc)
+		return -ENOMEM;
+	sc->pdev = pdev;
+	mutex_init(&sc->lock);
+
+	rc = pci_enable_device(pdev);
+	if (rc) {
+		dev_err(&pdev->dev, "evshm: pci_enable_device: %d\n", rc);
+		goto err_free;
+	}
+	pci_set_master(pdev);
+	dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
+	dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(64));
+	memset(bar_va, 0, sizeof(bar_va));
+	bars_requested = evio_map_bars(pdev, bar_va, &bars);
+	if (bars_requested < 0) {
+		rc = bars_requested;
+		goto err_unmap;
+	}
+	for (i = 0; i < EVCORE_BARS; i++)
+		sc->bar_va[i] = bar_va[i];
+	sc->bars_requested = bars_requested;
+	evcore_fill_hal(sc);
+
+	rc = evio_shmem_init_pci(&sc->hal, &bars);
+	if (rc != 0) {
+		dev_err(&pdev->dev, "evio_shmem_init_pci failed rc=%d\n", rc);
+		goto err_unmap;
+	}
+	base = evio_shmem_base();
+	size = evio_shmem_size();
+	nrc = evio_shmem_notify(0, 24);
+	dev_info(&pdev->dev, "evio-shmem base=%llx size=%llu notify=%d -> %s\n",
+		 (unsigned long long)base, (unsigned long long)size, nrc,
+		 (base && size && nrc == 0) ? "EVIO_SHMEM_TEST PASS" : "EVIO_SHMEM_TEST FAIL");
+	dev_set_drvdata(&pdev->dev, sc);
+	return 0;
+
+err_unmap:
+	evio_unmap_bars(pdev, bar_va, bars_requested < 0 ? 0 : bars_requested);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+err_free:
+	kfree(sc);
+	return rc ? rc : -ENODEV;
+}
+
+static void evshm_remove(struct pci_dev *pdev)
+{
+	struct evcore_dev *sc = dev_get_drvdata(&pdev->dev);
+
+	if (!sc)
+		return;
+	evio_shmem_shutdown();
+	evio_unmap_bars(pdev, sc->bar_va, sc->bars_requested);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+	kfree(sc);
+}
+
 /* ---- PCI driver ---- */
 
 static int evcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -1586,6 +1853,34 @@ static struct pci_driver evnet_pci_driver = {
 	.driver_managed_dma = true,
 };
 
+static const struct pci_device_id evio_pci_ids[] = {
+	{ PCI_DEVICE(0x1af4, 0x106a) },
+	{ 0 }
+};
+MODULE_DEVICE_TABLE(pci, evio_pci_ids);
+
+static struct pci_driver evio_pci_driver = {
+	.name = "evcore-evio",
+	.id_table = evio_pci_ids,
+	.probe = evio_probe,
+	.remove = evio_remove,
+	.driver_managed_dma = true,
+};
+
+static const struct pci_device_id evshm_pci_ids[] = {
+	{ PCI_DEVICE(0x1af4, 0x106b) },
+	{ 0 }
+};
+MODULE_DEVICE_TABLE(pci, evshm_pci_ids);
+
+static struct pci_driver evshm_pci_driver = {
+	.name = "evcore-evio-shmem",
+	.id_table = evshm_pci_ids,
+	.probe = evshm_probe,
+	.remove = evshm_remove,
+	.driver_managed_dma = true,
+};
+
 static void evcore_release_inbox(u16 did)
 {
 	struct pci_dev *pdev;
@@ -1617,11 +1912,21 @@ static int __init evcore_init(void)
 	rc = pci_register_driver(&evnet_pci_driver);
 	if (rc)
 		pr_warn("evcore: evcore-net registration failed %d\n", rc);
+	evcore_release_inbox(0x106a);
+	rc = pci_register_driver(&evio_pci_driver);
+	if (rc)
+		pr_warn("evcore: evcore-evio registration failed %d\n", rc);
+	evcore_release_inbox(0x106b);
+	rc = pci_register_driver(&evshm_pci_driver);
+	if (rc)
+		pr_warn("evcore: evcore-evio-shmem registration failed %d\n", rc);
 	return 0;
 }
 
 static void __exit evcore_exit(void)
 {
+	pci_unregister_driver(&evshm_pci_driver);
+	pci_unregister_driver(&evio_pci_driver);
 	pci_unregister_driver(&evnet_pci_driver);
 	pci_unregister_driver(&evblk_pci_driver);
 	pci_unregister_driver(&evcore_pci_driver);
