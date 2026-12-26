@@ -800,6 +800,8 @@ ops_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outl
 			*errlen = errcap - auio.uio_resid;
 	}
 	if (!reaped) {
+		int close_out = -1, close_err = -1;
+
 		status = 0;
 		error = kern_wait(td, (pid_t)pid, &status, WNOHANG, NULL);
 		if (error == 0 && td->td_retval[0] != 0) {
@@ -814,10 +816,20 @@ ops_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outl
 					pr->code = -1;
 					pr->sig = WTERMSIG(status);
 				}
-				if (pr->out_fd >= 0) { (void)kern_close(td, pr->out_fd); pr->out_fd = -1; }
-				if (pr->err_fd >= 0) { (void)kern_close(td, pr->err_fd); pr->err_fd = -1; }
+				/* Close the pipes after dropping evproc_mtx: kern_close() on a
+				 * pipe with unread data runs pipeselwakeup() -> vm_map_remove(),
+				 * which can sleep and trips WITNESS (lock order reversal /
+				 * sleepable-after-non-sleepable) while holding a mutex. */
+				close_out = pr->out_fd;
+				close_err = pr->err_fd;
+				pr->out_fd = -1;
+				pr->err_fd = -1;
 			}
 			mtx_unlock(&evproc_mtx);
+			if (close_out >= 0)
+				(void)kern_close(td, close_out);
+			if (close_err >= 0)
+				(void)kern_close(td, close_err);
 		}
 	}
 	mtx_lock(&evproc_mtx);
