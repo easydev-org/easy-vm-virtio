@@ -73,6 +73,9 @@
 #include <net/vlan/if_vlan_var.h>
 #include <net/vlan/if_vlan_ether.h>
 #include <net/ifq_var.h>
+#include <vm/vm.h>
+#include <vm/vm_page.h>
+#include <vm/vm_page2.h>
 
 
 #include <bus/pci/pcivar.h>
@@ -130,6 +133,13 @@ struct evcore_softc {
 	volatile int input_stop;
 	volatile int input_done;
 	thread_t input_td;
+	/* Native virtio-balloon */
+#define EVBALLOON_MAX_PAGES 8192
+	vm_page_t balloon_pages[EVBALLOON_MAX_PAGES];
+	int balloon_npages;
+	volatile int balloon_stop;
+	volatile int balloon_done;
+	thread_t balloon_td;
 	int gpu_mode;
 	int snd_mode;
 	int evio_mode;
@@ -1372,6 +1382,46 @@ evnet_thread(void *arg)
 }
 
 static void
+evbal_balloon_thread(void *arg)
+{
+	struct evcore_softc *sc = arg;
+
+	while (!sc->balloon_stop) {
+		uint32_t target;
+
+		(void)virtio_balloon_config_actual();
+		target = virtio_balloon_num_pages();
+		while (virtio_balloon_actual() < target &&
+		    sc->balloon_npages < EVBALLOON_MAX_PAGES) {
+			vm_page_t m = vm_page_alloczwq(0, VM_ALLOC_NORMAL | VM_ALLOC_ZERO |
+			    VM_ALLOC_RETRY);
+			uint32_t pfn;
+
+			if (m == NULL)
+				break;
+			pfn = (uint32_t)(VM_PAGE_TO_PHYS(m) >> PAGE_SHIFT);
+			if (virtio_balloon_inflate(&pfn, 1) != 1) {
+				vm_page_freezwq(m);
+				break;
+			}
+			sc->balloon_pages[sc->balloon_npages++] = m;
+		}
+		while (virtio_balloon_actual() > target && sc->balloon_npages > 0) {
+			vm_page_t m = sc->balloon_pages[sc->balloon_npages - 1];
+			uint32_t pfn = (uint32_t)(VM_PAGE_TO_PHYS(m) >> PAGE_SHIFT);
+
+			if (virtio_balloon_deflate(&pfn, 1) != 1)
+				break;
+			sc->balloon_npages--;
+			vm_page_freezwq(m);
+		}
+		tsleep(sc, 0, "evballoon", 10);
+	}
+	sc->balloon_done = 1;
+	kthread_exit();
+}
+
+static void
 evinput_thread(void *arg)
 {
 	struct evcore_softc *sc = arg;
@@ -1783,8 +1833,25 @@ evcore_attach(device_t dev)
 		    (unsigned long long)t.feats, t.num_pages, t.inf_rc, t.actual_after_inf,
 		    t.def_rc, t.actual_after_def);
 		device_printf(dev, t.pass ? "BALLOON_TEST PASS\n" : "BALLOON_TEST FAIL\n");
+		if (virtio_balloon_init_pci(&sc->hal, &bars) == 0) {
+			int krc;
+
+			sc->balloon_stop = 0;
+			sc->balloon_done = 0;
+			sc->balloon_npages = 0;
+			krc = kthread_create(evbal_balloon_thread, sc, &sc->balloon_td,
+			    "evballoon");
+			if (krc == 0) {
+				sc->balloon_mode = 1;
+				device_printf(dev, "virtio-balloon registered as native balloon device\n");
+			} else {
+				device_printf(dev, "kthread_create(evballoon) failed %d\n", krc);
+				virtio_balloon_shutdown();
+			}
+		} else {
+			device_printf(dev, "virtio_balloon_init_pci (native) failed\n");
+		}
 		sc->attached = 1;
-		sc->balloon_mode = 1;
 		return (0);
 	}
 	if (pci_get_device(dev) == 0x1041) {
@@ -2031,6 +2098,24 @@ evcore_detach(device_t dev)
 		}
 		virtio_input_shutdown();
 		sc->input_mode = 0;
+	}
+	if (sc->balloon_mode) {
+		int i;
+
+		sc->balloon_stop = 1;
+		wakeup(sc);
+		for (i = 0; i < 200 && !sc->balloon_done && sc->balloon_td != NULL; i++)
+			tsleep(sc, 0, "evbalw", 1);
+		for (i = sc->balloon_npages - 1; i >= 0; i--) {
+			vm_page_t m = sc->balloon_pages[i];
+			uint32_t pfn = (uint32_t)(VM_PAGE_TO_PHYS(m) >> PAGE_SHIFT);
+
+			(void)virtio_balloon_deflate(&pfn, 1);
+			vm_page_freezwq(m);
+		}
+		sc->balloon_npages = 0;
+		virtio_balloon_shutdown();
+		sc->balloon_mode = 0;
 	}
 	if (sc->rng_mode)
 		virtio_rng_shutdown();
