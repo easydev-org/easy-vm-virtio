@@ -49,6 +49,7 @@ pub mod rng_dev;
 pub mod input;
 pub mod input_dev;
 pub mod evio_channel;
+pub mod evio_ctrl;
 pub mod evio_channel_dev;
 pub mod evio_shmem;
 pub mod evio_shmem_dev;

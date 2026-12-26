@@ -82,6 +82,7 @@ static struct HalTable sEvHal;
 static EvHalCtx *sEvCtx;
 static IORecursiveLock *sCoreLock;
 static IORecursiveLock *sDmaLock;
+static IORecursiveLock *sRpcStartLock;
 static IOPCIDevice *sCurPci;
 /* Nested device entry: an RPC-triggered VFS read re-enters EvBlkDriver::readWrite
  * while the outer evio RPC poll holds the core lock and has its own HAL ctx.
@@ -113,6 +114,7 @@ __attribute__((constructor)) static void evcore_ctor(void)
 	ev_report_lock = IOLockAlloc();
 	sCoreLock = IORecursiveLockAlloc();
 	sDmaLock = IORecursiveLockAlloc();
+	sRpcStartLock = IORecursiveLockAlloc();
 	ev_hal_init();
 }
 
@@ -433,12 +435,30 @@ static volatile int sShutdownMode = -1;
  * with MACH_SEND_INVALID_DEST; there we fall back to the small launchd runner
  * (/bin/fileos-evrp-runner): write a todo marker containing the script path;
  * the runner picks it up, deletes the marker and runs the script. */
+static int ev_runner_present(void)
+{
+	vfs_context_t ctx = vfs_context_create(nullptr);
+	vnode_t vp = nullptr;
+	int ok = (vnode_open("/usr/local/bin/evcore-evrp-runner", FREAD, 0, 0, &vp, ctx) == 0);
+	if (ok) {
+		vnode_close(vp, FREAD, ctx);
+		vfs_context_rele(ctx);
+		return 1;
+	}
+	vfs_context_rele(ctx);
+	return 0;
+}
+
 static int32_t ev_kick_script(const char *script_path)
 {
-	/* KUNCExecute works on macOS (launchd UND); PureDarwin's launchd has no UND
-	 * server but still returns 0, so always drop the todo file polled by the
-	 * evrp-runner daemon as well. */
-	(void)KUNCExecute((char *)script_path, 0 /* kOpenAppAsRoot */, 0 /* kOpenApplicationPath */);
+	/* If the launchd todo-runner is installed, prefer it: KUNCExecute on this
+	 * image can return success yet never run the script.  Otherwise try
+	 * KUNCExecute (real macOS launchd UND); PureDarwin's launchd has no UND
+	 * server and can return 0 without running it, so always drop the todo file
+	 * as well. */
+	if (!ev_runner_present()) {
+		(void)KUNCExecute((char *)script_path, 0 /* kOpenAppAsRoot */, 0 /* kOpenApplicationPath */);
+	}
 	char todo[160];
 	uint32_t seq = ++sSpawnSeq;
 	snprintf(todo, sizeof(todo), "/tmp/evcore-todo-%08x", seq);
@@ -576,6 +596,8 @@ static int32_t d_stat_file(void *c, const uint8_t *path, size_t plen, uint64_t *
 }
 
 extern "C" {
+extern errno_t VNOP_OPEN(vnode_t, int, vfs_context_t);
+extern errno_t VNOP_CLOSE(vnode_t, int, vfs_context_t);
 extern errno_t VNOP_READDIR(vnode_t, struct uio *, int, int *, int *, vfs_context_t);
 }
 
@@ -614,7 +636,12 @@ static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *ou
 	uint32_t count = 0;
 	int eofflag = 0;
 	off_t dirpos = 0;
-	for (;;) {
+	int opened = (VNOP_OPEN(vp, FREAD, ctx) == 0);
+	/* APFS extended direntries carry d_seekoff; use the last entry's cookie as the next
+	 * offset when the filesystem leaves uio_offset unchanged, and stop on no progress. */
+	int full = 0;
+	for (int pages = 0; pages < 64 && !full; pages++) {
+		off_t prev = dirpos;
 		uio_t uio = uio_create(1, dirpos, UIO_SYSSPACE, UIO_READ);
 		if (!uio)
 			break;
@@ -622,15 +649,18 @@ static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *ou
 		int nent = 0;
 		int err = VNOP_READDIR(vp, uio, VNODE_READDIR_EXTENDED, &eofflag, &nent, ctx);
 		size_t got = RBUF_SZ - (size_t)uio_resid(uio);
-		dirpos = uio_offset(uio);
+		off_t next = uio_offset(uio);
 		uio_free(uio);
 		if (err != 0 || got == 0)
 			break;
+		off_t seekoff = 0;
 		size_t off = 0;
 		while (off + sizeof(struct direntry) <= got) {
 			struct direntry *de = (struct direntry *)(rbuf + off);
 			if (de->d_reclen == 0 || off + de->d_reclen > got)
 				break;
+			if (de->d_seekoff != 0)
+				seekoff = (off_t)de->d_seekoff;
 			size_t nl = de->d_namlen;
 			if (nl > __DARWIN_MAXPATHLEN - 1)
 				nl = __DARWIN_MAXPATHLEN - 1;
@@ -643,13 +673,23 @@ static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *ou
 					memcpy(out + pos, de->d_name, nl);
 					pos += nl;
 					count++;
+				} else {
+					full = 1;
+					break;
 				}
 			}
 			off += de->d_reclen;
 		}
 		if (eofflag)
 			break;
+		if (next == prev && seekoff != 0)
+			next = seekoff;
+		if (next == prev)
+			break;
+		dirpos = next;
 	}
+	if (opened)
+		VNOP_CLOSE(vp, FREAD, ctx);
 	IOFree(rbuf, RBUF_SZ);
 	vnode_put(vp);
 	vfs_context_rele(ctx);
@@ -2081,17 +2121,26 @@ bool Evcore::start(IOService *provider)
 	ev_run_device(c, hal, (uint16_t)id);
 	IORecursiveLockUnlock(c->lock);
 #ifndef EVCORE_NO_RPC
-	if (id == 0x106a && sRpcActive && !sRpcThreadStarted) {
-		thread_t th = nullptr;
-		kern_return_t krc = kernel_thread_start(evcore_rpc_thread, c, &th);
-		if (krc == KERN_SUCCESS) {
-			sRpcThreadStarted = true;
-			sEvCtx = c;
-			thread_deallocate(th);
-			ev_report("rpc server running\n");
-		} else {
-			sRpcActive = false;
+	/*
+	 * 106a can be start()ed concurrently more than once during early boot; only one
+	 * instance may own the EVRP poll thread, otherwise two threads race on the static
+	 * evio-channel RX/TX buffers and EVRP requests hang or get corrupted.
+	 */
+	if (id == 0x106a && sRpcStartLock) {
+		IORecursiveLockLock(sRpcStartLock);
+		if (sRpcActive && !sRpcThreadStarted) {
+			thread_t th = nullptr;
+			kern_return_t krc = kernel_thread_start(evcore_rpc_thread, c, &th);
+			if (krc == KERN_SUCCESS) {
+				sRpcThreadStarted = true;
+				sEvCtx = c;
+				thread_deallocate(th);
+				ev_report("rpc server running\n");
+			} else {
+				sRpcActive = false;
+			}
 		}
+		IORecursiveLockUnlock(sRpcStartLock);
 	}
 #endif
 	ev_com1_write("EVCORE_REPORT_END\r\n", 19);
