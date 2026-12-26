@@ -44,6 +44,10 @@
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <sys/vnode.h>
+#include <sys/random.h>
+#include <dev/random/randomdev.h>
+#include <dev/evdev/evdev.h>
+#include <dev/evdev/input.h>
 #include <geom/geom_disk.h>
 #include <net/if.h>
 #include <net/if_types.h>
@@ -99,9 +103,47 @@ struct evcore_softc {
 	volatile int net_thread_done;
 	int net_inst;
 	struct mtx net_mtx;
+	struct random_source rng_src;
+	struct evdev_dev *evdev;
+	volatile int input_stop;
+	struct proc *input_kproc;
 };
 
 static struct evcore_softc *evcore_sc;
+
+static void
+evcore_input_thread(void *arg)
+{
+	struct evcore_softc *sc = arg;
+	uint8_t ev[8];
+
+	while (!sc->input_stop) {
+		int n = virtio_input_read(ev);
+		if (n == 1) {
+			uint16_t ty = ev[0] | (ev[1] << 8);
+			uint16_t code = ev[2] | (ev[3] << 8);
+			int32_t val = (int32_t)(ev[4] | (ev[5] << 8) |
+			    (ev[6] << 16) | ((uint32_t)ev[7] << 24));
+			if (sc->evdev != NULL)
+				evdev_push_event(sc->evdev, ty, code, val);
+		} else {
+			pause_sbt("evinput", SBT_1MS * 5, 0, C_HARDCLOCK);
+		}
+	}
+	sc->input_kproc = NULL;
+	kproc_exit(0);
+}
+
+static u_int
+evcore_rng_read(void *buf, u_int max)
+{
+	int n;
+
+	if (max > 64)
+		max = 64;
+	n = virtio_rng_read((uint8_t *)buf, max);
+	return (n > 0 ? (u_int)n : 0);
+}
 
 /* ---- HAL implementation ---- */
 
@@ -1384,9 +1426,20 @@ evcore_attach(device_t dev)
 		device_printf(dev, "rng feats=0x%jx n1=%d n2=%d data=%02x%02x%02x%02x\n",
 		    (uintmax_t)t.feats, t.n1, t.n2, t.data[0], t.data[1], t.data[2], t.data[3]);
 		device_printf(dev, t.pass ? "RNG_TEST PASS\n" : "RNG_TEST FAIL\n");
+		/* Re-init after the selftest shut the device down and register as a
+		 * native random(4) entropy source. */
+		if (virtio_rng_init_pci(&sc->hal, &bars) == 0) {
+			sc->rng_src.rs_ident = "VirtIO Entropy Adapter (evcore)";
+			sc->rng_src.rs_source = RANDOM_PURE_VIRTIO;
+			sc->rng_src.rs_read = evcore_rng_read;
+			sc->rng_src.rs_min_entropy = 0;
+			random_source_register(&sc->rng_src);
+			sc->rng_mode = 1;
+			device_printf(dev, "virtio-rng registered as random(4) source\n");
+			return (0);
+		}
 		evcore_unmap_bars(sc);
-		sc->rng_mode = 1;
-		return (0);
+		return (ENXIO);
 	}
 
 	if (pci_get_device(dev) == 0x1045) {
@@ -1429,8 +1482,53 @@ evcore_attach(device_t dev)
 		device_printf(dev, "input name=\"%s\" has_key=%d feats=0x%jx\n",
 		    t.name, t.has_key, (uintmax_t)t.feats);
 		device_printf(dev, t.pass ? "INPUT_TEST PASS\n" : "INPUT_TEST FAIL\n");
-		evcore_unmap_bars(sc);
-		sc->input_mode = 1;
+		if (virtio_input_init_pci(&sc->hal, &bars) == 0) {
+			sc->evdev = evdev_alloc();
+			if (sc->evdev != NULL) {
+				uint8_t evb[128];
+				int i;
+				char nm[80];
+
+				virtio_input_name((uint8_t *)nm, sizeof(nm));
+				nm[sizeof(nm) - 1] = 0;
+				evdev_set_name(sc->evdev, nm[0] ? nm : "easy-vm virtio-input");
+				evdev_set_id(sc->evdev, 0x1af4, 0x1052, 1, 0);
+				evdev_set_phys(sc->evdev, "evcore/input0");
+				evdev_support_event(sc->evdev, EV_SYN);
+				evdev_support_event(sc->evdev, EV_KEY);
+				if (virtio_input_evbits(EV_KEY, evb) == 0) {
+					for (i = 0; i < 128 * 8; i++)
+						if (evb[i / 8] & (1 << (i % 8)))
+							evdev_support_key(sc->evdev, i);
+				}
+				if (virtio_input_evbits(EV_REL, evb) == 0) {
+					int any = 0;
+					for (i = 0; i < 128 * 8; i++)
+						if (evb[i / 8] & (1 << (i % 8))) {
+							evdev_support_event(sc->evdev, EV_REL);
+							evdev_support_rel(sc->evdev, i);
+							any = 1;
+						}
+					(void)any;
+				}
+				if (evdev_register(sc->evdev) == 0) {
+					sc->input_mode = 1;
+					sc->input_stop = 0;
+					if (kproc_create(evcore_input_thread, sc, &sc->input_kproc,
+					    0, 4, "evinput") != 0)
+						sc->input_kproc = NULL;
+					device_printf(dev, "virtio-input registered as evdev\n");
+				} else {
+					evdev_free(sc->evdev);
+					sc->evdev = NULL;
+					virtio_input_shutdown();
+				}
+			} else {
+				virtio_input_shutdown();
+			}
+		}
+		if (!sc->input_mode)
+			evcore_unmap_bars(sc);
 		return (0);
 	}
 	if (pci_get_device(dev) == 0x106a) {
@@ -1609,6 +1707,29 @@ evcore_detach(device_t dev)
 		sc->net_mode = 0;
 		return (0);
 	}
+	if (sc->rng_mode) {
+		random_source_deregister(&sc->rng_src);
+		virtio_rng_shutdown();
+		sc->rng_mode = 0;
+		evcore_unmap_bars(sc);
+		return (0);
+	}
+	if (sc->input_mode) {
+		sc->input_stop = 1;
+		if (sc->input_kproc != NULL) {
+			while (sc->input_kproc != NULL)
+				pause_sbt("evinput", SBT_1MS, 0, C_HARDCLOCK);
+		}
+		if (sc->evdev != NULL) {
+			evdev_unregister(sc->evdev);
+			evdev_free(sc->evdev);
+			sc->evdev = NULL;
+		}
+		virtio_input_shutdown();
+		sc->input_mode = 0;
+		evcore_unmap_bars(sc);
+		return (0);
+	}
 	if (sc->rng_mode || sc->balloon_mode ||
 	    sc->input_mode || sc->gpu_mode || sc->snd_mode || sc->evio_mode) {
 		sc->rng_mode = 0;
@@ -1687,3 +1808,4 @@ evcore_modevent(module_t mod, int what, void *arg)
 DRIVER_MODULE(evcore, pci, evcore_driver, evcore_modevent, NULL);
 MODULE_VERSION(evcore, 1);
 MODULE_DEPEND(evcore, pci, 1, 1, 1);
+MODULE_DEPEND(evcore, evdev, 1, 1, 1);
