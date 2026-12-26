@@ -1049,11 +1049,20 @@ bool EvBlkDriver::start(IOService *provider)
 		return false;
 	}
 	fCtx->pci->retain();
+	if (!fCtx->pci->open(this)) {
+		fCtx->pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
+		return false;
+	}
 	fInst = -1;
 	struct BarMap bars;
 	memset(&bars, 0, sizeof(bars));
-	if (ev_dev_on(fCtx, &bars, 0x1042) != 0)
+	if (ev_dev_on(fCtx, &bars, 0x1042) != 0) {
+		fCtx->pci->close(this);
+		fCtx->pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
 		return false;
+	}
 	IORecursiveLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	fInst = virtio_blk_alloc_inst();
@@ -1290,13 +1299,22 @@ bool EvNetDriver::start(IOService *provider)
 		return false;
 	}
 	fCtx->pci->retain();
+	if (!fCtx->pci->open(this)) {
+		fCtx->pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
+		return false;
+	}
 	fInst = -1;
 	fInterface = NULL;
 	fEnabled = false;
 	struct BarMap bars;
 	memset(&bars, 0, sizeof(bars));
-	if (ev_dev_on(fCtx, &bars, 0x1041) != 0)
+	if (ev_dev_on(fCtx, &bars, 0x1041) != 0) {
+		fCtx->pci->close(this);
+		fCtx->pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
 		return false;
+	}
 	IORecursiveLockLock(sCoreLock);
 	sCurPci = fCtx->pci;
 	fInst = virtio_net_alloc_inst();
