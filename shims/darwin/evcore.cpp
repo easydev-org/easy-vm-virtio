@@ -1037,7 +1037,6 @@ OSDefineMetaClassAndStructors(EvBlkDriver, IOService)
 
 bool EvBlkDriver::start(IOService *provider)
 {
-	IOLog("evcore: EvBlkDriver::start\n");
 	if (!super::start(provider))
 		return false;
 	fCtx = (EvHalCtx *)IOMalloc(sizeof(EvHalCtx));
@@ -1288,7 +1287,6 @@ OSDefineMetaClassAndStructors(EvNetDriver, IOEthernetController)
 
 bool EvNetDriver::start(IOService *provider)
 {
-	IOLog("evcore: EvNetDriver::start\n");
 	if (!super::start(provider))
 		return false;
 	fCtx = (EvHalCtx *)IOMalloc(sizeof(EvHalCtx));
