@@ -18,6 +18,8 @@ SRCS=	evcore.c
 SRCS+=	bus_if.h device_if.h pci_if.h
 SRCS+=	opt_global.h
 
+CFLAGS+=	-I${.CURDIR}/../common
+
 BLOB_OBJS?=	virtio_core_kmod.o
 
 .include <bsd.kmod.mk>
