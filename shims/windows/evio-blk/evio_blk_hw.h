@@ -44,6 +44,9 @@ typedef struct _EVIO_BLK_ADAPTER {
     UINT64 uncached_pa;
     ULONG uncached_len;
     ULONG uncached_used;
+    /* Serializes virtqueue access: StorSynchronizeFullDuplex lets StorPort call HwStartIo
+     * concurrently, but the virtio-blk core has a single in-flight request. */
+    KSPIN_LOCK io_lock;
 } EVIO_BLK_ADAPTER, *PEVIO_BLK_ADAPTER;
 
 NTSTATUS evio_blk_hw_start(PEVIO_BLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG slot);
