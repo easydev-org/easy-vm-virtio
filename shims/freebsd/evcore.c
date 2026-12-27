@@ -48,6 +48,7 @@
 #include <dev/random/randomdev.h>
 #include <dev/evdev/evdev.h>
 #include <dev/evdev/input.h>
+#include <dev/sound/pcm/sound.h>
 #include <geom/geom_disk.h>
 #include <net/if.h>
 #include <net/if_types.h>
@@ -76,6 +77,8 @@
 
 #define EVCORE_BARS 6
 
+struct evcore_snd_softc;
+
 struct evcore_softc {
 	device_t dev;
 	struct resource *bars[EVCORE_BARS];
@@ -90,6 +93,7 @@ struct evcore_softc {
 	int input_mode;
 	int gpu_mode;
 	int snd_mode;
+	struct evcore_snd_softc *snd_sc;
 	int evio_mode;
 	int evio_evrp;
 	struct proc *evio_kproc;
@@ -117,6 +121,296 @@ struct evcore_softc {
 	struct proc *balloon_kproc;
 	volatile int balloon_stop;
 };
+
+/* ---- native virtio-snd -> FreeBSD sound(4) PCM ---- */
+
+struct evcore_snd_softc;
+
+struct evsnd_chan {
+	struct evcore_snd_softc *ssc;
+	struct pcm_channel *chan;
+	struct snd_dbuf *buf;
+	struct pcmchan_caps *caps;
+	uint32_t ptr;
+	int dir;
+	int run;
+};
+
+struct evcore_snd_softc {
+	struct snddev_info info;
+	struct evcore_softc *parent;
+	struct evsnd_chan chan;
+	uint32_t cap_fmts[2];
+	struct pcmchan_caps caps;
+	struct callout callout;
+	struct mtx lock;
+	uint8_t *tmp;
+	int stream_id;
+	int stopped;
+};
+
+static struct evcore_snd_softc *evsnd_sc;
+
+static int
+evsnd_rate_code(uint32_t rate)
+{
+	switch (rate) {
+	case 8000: return (1);
+	case 11025: return (2);
+	case 16000: return (3);
+	case 22050: return (4);
+	case 32000: return (5);
+	case 44100: return (6);
+	case 48000: return (7);
+	case 96000: return (10);
+	default: return (7);
+	}
+}
+
+static int
+evsnd_chan_free(kobj_t obj, void *data)
+{
+	struct evsnd_chan *ch = data;
+	uint8_t *buf;
+
+	(void)obj;
+	buf = ch->buf->buf;
+	free(buf, M_DEVBUF);
+	return (0);
+}
+
+static void *
+evsnd_chan_init(kobj_t obj, void *devinfo, struct snd_dbuf *b,
+    struct pcm_channel *c, int dir)
+{
+	struct evcore_snd_softc *ssc = devinfo;
+	struct evsnd_chan *ch = &ssc->chan;
+	uint8_t *buf;
+	size_t bufsz;
+
+	(void)obj;
+	mtx_lock(&ssc->lock);
+	ch->ssc = ssc;
+	ch->dir = dir;
+	ch->chan = c;
+	ch->buf = b;
+	ch->caps = &ssc->caps;
+	mtx_unlock(&ssc->lock);
+
+	bufsz = pcm_getbuffersize(ssc->parent->dev, 2048, 4096, 65536);
+	buf = malloc(bufsz, M_DEVBUF, M_WAITOK | M_ZERO);
+	if (sndbuf_setup(b, buf, bufsz) != 0) {
+		free(buf, M_DEVBUF);
+		return (NULL);
+	}
+	return (ch);
+}
+
+static int
+evsnd_chan_setformat(kobj_t obj, void *data, uint32_t format)
+{
+	struct evsnd_chan *ch = data;
+	int i;
+
+	(void)obj;
+	for (i = 0; ch->caps->fmtlist[i]; i++)
+		if (format == ch->caps->fmtlist[i])
+			return (0);
+	return (EINVAL);
+}
+
+static uint32_t
+evsnd_chan_setspeed(kobj_t obj, void *data, uint32_t speed)
+{
+	struct evsnd_chan *ch = data;
+
+	(void)obj;
+	RANGE(speed, ch->caps->minspeed, ch->caps->maxspeed);
+	return (speed);
+}
+
+static uint32_t
+evsnd_chan_setblocksize(kobj_t obj, void *data, uint32_t blocksize)
+{
+	struct evsnd_chan *ch = data;
+
+	(void)obj; (void)blocksize;
+	return (ch->buf->blksz);
+}
+
+static void
+evsnd_chan_io(void *arg)
+{
+	struct evcore_snd_softc *ssc = arg;
+	struct evsnd_chan *ch = &ssc->chan;
+
+	if (ssc->stopped || !ch->run)
+		return;
+	if (ch->buf != NULL && sndbuf_getready(ch->buf) >= 4) {
+		uint32_t ready = sndbuf_getready(ch->buf);
+		uint32_t n = min(ready, ch->buf->blksz);
+		uint32_t align = ch->buf->align ? ch->buf->align : 4;
+		n -= n % align;
+		if (n > 0 && n <= 32768) {
+			memcpy(ssc->tmp, sndbuf_getbufofs(ch->buf,
+			    sndbuf_getreadyptr(ch->buf)), n);
+			mtx_unlock(&ssc->lock);
+			(void)virtio_snd_pcm_write(ssc->stream_id, ssc->tmp, n);
+			mtx_lock(&ssc->lock);
+			ch->ptr = (ch->ptr + n) % ch->buf->bufsize;
+		}
+	}
+	mtx_unlock(&ssc->lock);
+	chn_intr(ch->chan);
+	mtx_lock(&ssc->lock);
+	if (!ssc->stopped)
+		callout_reset(&ssc->callout, 1, evsnd_chan_io, ssc);
+}
+
+static int
+evsnd_chan_trigger(kobj_t obj, void *data, int go)
+{
+	struct evsnd_chan *ch = data;
+	struct evcore_snd_softc *ssc = ch->ssc;
+	int rc = 0;
+
+	(void)obj;
+	mtx_lock(&ssc->lock);
+	if (ssc->stopped) {
+		mtx_unlock(&ssc->lock);
+		return (0);
+	}
+	switch (go) {
+	case PCMTRIG_START: {
+		uint32_t rate = ch->buf->spd ? ch->buf->spd : 48000;
+		ch->ptr = 0;
+		ch->run = 1;
+		mtx_unlock(&ssc->lock);
+		rc = virtio_snd_pcm_setup(ssc->stream_id, ch->buf->bufsize,
+		    ch->buf->blksz, 2, 5 /* S16 */, evsnd_rate_code(rate));
+		if (rc == 0)
+			rc = virtio_snd_pcm_start(ssc->stream_id, 1);
+		mtx_lock(&ssc->lock);
+		callout_reset(&ssc->callout, 1, evsnd_chan_io, ssc);
+		break;
+	}
+	case PCMTRIG_STOP:
+	case PCMTRIG_ABORT:
+		ch->run = 0;
+		callout_stop(&ssc->callout);
+		mtx_unlock(&ssc->lock);
+		(void)virtio_snd_pcm_start(ssc->stream_id, 0);
+		return (0);
+	default:
+		break;
+	}
+	mtx_unlock(&ssc->lock);
+	return (rc);
+}
+
+static uint32_t
+evsnd_chan_getptr(kobj_t obj, void *data)
+{
+	struct evsnd_chan *ch = data;
+
+	(void)obj;
+	return (ch->run ? ch->ptr : 0);
+}
+
+static struct pcmchan_caps *
+evsnd_chan_getcaps(kobj_t obj, void *data)
+{
+	struct evsnd_chan *ch = data;
+
+	(void)obj;
+	return (ch->caps);
+}
+
+static kobj_method_t evsnd_chan_methods[] = {
+	KOBJMETHOD(channel_init, evsnd_chan_init),
+	KOBJMETHOD(channel_free, evsnd_chan_free),
+	KOBJMETHOD(channel_setformat, evsnd_chan_setformat),
+	KOBJMETHOD(channel_setspeed, evsnd_chan_setspeed),
+	KOBJMETHOD(channel_setblocksize, evsnd_chan_setblocksize),
+	KOBJMETHOD(channel_trigger, evsnd_chan_trigger),
+	KOBJMETHOD(channel_getptr, evsnd_chan_getptr),
+	KOBJMETHOD(channel_getcaps, evsnd_chan_getcaps),
+	KOBJMETHOD_END
+};
+CHANNEL_DECLARE(evsnd_chan);
+
+static int
+evsnd_probe(device_t dev)
+{
+	device_set_desc(dev, "Easy Hypervisor virtio-snd PCM");
+	return (0);
+}
+
+static int
+evsnd_attach(device_t dev)
+{
+	struct evcore_snd_softc *ssc = device_get_softc(dev);
+	struct evcore_softc *esc = evsnd_sc ? evsnd_sc->parent : NULL;
+	char status[SND_STATUSLEN];
+
+	if (esc == NULL)
+		return (ENXIO);
+	ssc->parent = esc;
+	ssc->stream_id = evsnd_sc->stream_id;
+	ssc->stopped = 0;
+	mtx_init(&ssc->lock, device_get_nameunit(dev), "evsnd", MTX_DEF);
+	callout_init_mtx(&ssc->callout, &ssc->lock, 0);
+	ssc->tmp = malloc(32768, M_DEVBUF, M_WAITOK | M_ZERO);
+	ssc->cap_fmts[0] = SND_FORMAT(AFMT_S16_LE, 2, 0);
+	ssc->cap_fmts[1] = 0;
+	ssc->caps = (struct pcmchan_caps){
+		8000, 48000, ssc->cap_fmts, 0,
+	};
+	pcm_setflags(dev, pcm_getflags(dev) | SD_F_MPSAFE);
+	pcm_init(dev, ssc);
+	if (pcm_addchan(dev, PCMDIR_PLAY, &evsnd_chan_class, ssc) != 0)
+		return (ENXIO);
+	snprintf(status, SND_STATUSLEN, "on %s",
+	    device_get_nameunit(device_get_parent(dev)));
+	if (pcm_register(dev, status) != 0)
+		return (ENXIO);
+	evsnd_sc = ssc;
+	device_printf(dev, "virtio-snd registered as sound(4) PCM\n");
+	return (0);
+}
+
+static int
+evsnd_detach(device_t dev)
+{
+	struct evcore_snd_softc *ssc = device_get_softc(dev);
+	int err;
+
+	mtx_lock(&ssc->lock);
+	ssc->stopped = 1;
+	mtx_unlock(&ssc->lock);
+	callout_drain(&ssc->callout);
+	err = pcm_unregister(dev);
+	if (ssc->tmp)
+		free(ssc->tmp, M_DEVBUF);
+	mtx_destroy(&ssc->lock);
+	return (err);
+}
+
+static device_method_t evsnd_methods[] = {
+	DEVMETHOD(device_probe, evsnd_probe),
+	DEVMETHOD(device_attach, evsnd_attach),
+	DEVMETHOD(device_detach, evsnd_detach),
+	DEVMETHOD_END
+};
+
+static driver_t evsnd_driver = {
+	"evcore_snd",
+	evsnd_methods,
+	sizeof(struct evcore_snd_softc),
+};
+
+DRIVER_MODULE(evcore_snd, evcore, evsnd_driver, 0, 0);
+MODULE_DEPEND(evcore_snd, sound, SOUND_MINVER, SOUND_PREFVER, SOUND_MAXVER);
 
 static struct evcore_softc *evcore_sc;
 
@@ -1680,6 +1974,8 @@ evcore_attach(device_t dev)
 	}
 	if (pci_get_device(dev) == 0x1059) {
 		struct EvSndTest t;
+		struct evcore_snd_softc *ssc;
+		device_t snddev;
 
 		ev_snd_selftest(&sc->hal, &bars, &t);
 		if (t.init_rc != 0) {
@@ -1690,8 +1986,23 @@ evcore_attach(device_t dev)
 		device_printf(dev, "snd streams=%u dir=%u setup=%d play=%d\n",
 		    t.streams, t.direction, t.setup_rc, t.play_rc);
 		device_printf(dev, t.pass ? "SND_TEST PASS\n" : "SND_TEST FAIL\n");
-		evcore_unmap_bars(sc);
 		sc->snd_mode = 1;
+		if (virtio_snd_init_pci(&sc->hal, &bars) != 0) {
+			device_printf(dev, "virtio_snd_init_pci (native) failed\n");
+			evcore_unmap_bars(sc);
+			return (ENXIO);
+		}
+		ssc = malloc(sizeof(*ssc), M_DEVBUF, M_WAITOK | M_ZERO);
+		ssc->parent = sc;
+		ssc->stream_id = 0;
+		ssc->stopped = 1;
+		evsnd_sc = ssc;
+		sc->snd_sc = ssc;
+		snddev = device_add_child(dev, "evcore_snd", -1);
+		if (snddev == NULL)
+			device_printf(dev, "device_add_child(evcore_snd) failed\n");
+		else
+			device_probe_and_attach(snddev);
 		return (0);
 	}
 	if (pci_get_device(dev) == 0x106b) {
@@ -1813,6 +2124,12 @@ evcore_detach(device_t dev)
 		evcore_unmap_bars(sc);
 		return (0);
 	}
+	if (sc->snd_mode && sc->snd_sc != NULL) {
+		evsnd_sc = NULL;
+		sc->snd_sc = NULL;
+		virtio_snd_shutdown();
+		sc->snd_mode = 0;
+	}
 	if (sc->rng_mode || sc->balloon_mode ||
 	    sc->input_mode || sc->gpu_mode || sc->snd_mode || sc->evio_mode) {
 		sc->rng_mode = 0;
@@ -1896,3 +2213,4 @@ DRIVER_MODULE(evcore, pci, evcore_driver, evcore_modevent, NULL);
 MODULE_VERSION(evcore, 1);
 MODULE_DEPEND(evcore, pci, 1, 1, 1);
 MODULE_DEPEND(evcore, evdev, 1, 1, 1);
+MODULE_DEPEND(evcore, sound, SOUND_MINVER, SOUND_PREFVER, SOUND_MAXVER);
