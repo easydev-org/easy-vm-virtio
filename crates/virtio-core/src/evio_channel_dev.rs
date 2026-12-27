@@ -7,7 +7,7 @@
 //! `evio_channel_state`, `evio_channel_shutdown_stream`.
 
 use crate::evio_channel::{self, Header, DEVICE_TYPE, HDR_LEN, MAX_FRAME, OP_CONNECT, OP_CONNECT_ACK, OP_CREDIT_UPDATE, OP_DATA, OP_PING, OP_PONG, OP_RESET, OP_SHUTDOWN};
-use crate::evio_ctrl::{self, CtrlState, GetDisplayFn, SetDisplayFn, CH_CTRL};
+use crate::evio_ctrl::{self, CtrlState, GetDisplayFn, PortFn, SetDisplayFn, VolumeFn, CH_CTRL};
 use crate::features::*;
 use crate::hal::{DmaBuf, Hal};
 use crate::pci::{BarMap, VirtioPci};
@@ -62,6 +62,8 @@ struct EvioState {
     ctrl_seq: u32,
     set_display: Option<SetDisplayFn>,
     get_display: Option<GetDisplayFn>,
+    volume_fn: Option<VolumeFn>,
+    port_fn: Option<PortFn>,
 }
 
 static mut EVIO: Option<EvioState> = None;
@@ -261,11 +263,13 @@ impl EvioState {
                     let n = payload_len.min(frame.len());
                     frame[..n].copy_from_slice(&self.rx_data[..n]);
                     let mut out = [0u8; evio_ctrl::CTRL_MAX_FRAME];
-                    let rn = evio_ctrl::handle_host_ctrl(
+                    let rn = evio_ctrl::handle_host_ctrl_ext(
                         &frame[..n],
                         &mut self.ctrl,
                         self.set_display,
                         self.get_display,
+                        self.volume_fn,
+                        self.port_fn,
                         &mut out,
                     );
                     if rn > 0 {
@@ -329,6 +333,8 @@ unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: EvioTransportCfg) -> 
         ctrl_seq: 0,
         set_display: None,
         get_display: None,
+        volume_fn: None,
+        port_fn: None,
     };
     if !st.init() {
         IN_USE.store(false, Ordering::SeqCst);
@@ -516,6 +522,15 @@ pub unsafe extern "C" fn evio_ctrl_init(
         with_dev(|d| d.hal.delay_us(1000));
     }
     if negotiated { 0 } else { -5 }
+}
+
+/// C ABI: register hotplug callbacks for VOLUME_ADD/REMOVE and PORT_ADD/REMOVE control frames.
+#[no_mangle]
+pub unsafe extern "C" fn evio_ctrl_set_hotplug(volume: Option<VolumeFn>, port: Option<PortFn>) {
+    with_dev(|d| {
+        d.volume_fn = volume;
+        d.port_fn = port;
+    });
 }
 
 /// C ABI: 1 once the host replied CAPS to our HELLO, else 0.

@@ -323,6 +323,10 @@ pub const ENOSYS: i32 = -38;
 pub type SetDisplayFn = unsafe extern "C" fn(u32, u32) -> i32;
 /// C ABI callback: report the current display size (0 = unknown, caller falls back to requested).
 pub type GetDisplayFn = unsafe extern "C" fn(*mut u32, *mut u32);
+/// C ABI callback: hot-plug/remove a virtio-blk volume; returns 0 or negative errno.
+pub type VolumeFn = unsafe extern "C" fn(volume: u32, sectors: u64, read_only: u8, add: u8) -> i32;
+/// C ABI callback: hot-plug/remove a network port; returns 0 or negative errno.
+pub type PortFn = unsafe extern "C" fn(port: u32, mac: *const u8, add: u8) -> i32;
 
 /// Guest-side control-plane state (channel `CH_CTRL`).
 #[derive(Clone, Copy)]
@@ -385,6 +389,20 @@ pub fn handle_host_ctrl(
     get_display: Option<GetDisplayFn>,
     out: &mut [u8],
 ) -> usize {
+    handle_host_ctrl_ext(payload, st, set_display, get_display, None, None, out)
+}
+
+/// Extended handler: adds the Phase G/H hotplug callbacks (`volume`, `port`). Passing `None`
+/// preserves the earlier behaviour (VOLUME_*/PORT_* reply -ENOSYS).
+pub fn handle_host_ctrl_ext(
+    payload: &[u8],
+    st: &mut CtrlState,
+    set_display: Option<SetDisplayFn>,
+    get_display: Option<GetDisplayFn>,
+    volume_cb: Option<VolumeFn>,
+    port_cb: Option<PortFn>,
+    out: &mut [u8],
+) -> usize {
     // A bad magic is not a control frame at all; a valid magic with a bad version must be answered
     // with ERROR(-38) so the host learns the guest does not speak that version.
     if payload.len() >= CTRL_HDR_LEN {
@@ -441,11 +459,37 @@ pub fn handle_host_ctrl(
         ),
         SnapshotPrepare => encode_reply(out, &SnapshotAck { status: 0 }, st),
         SnapshotResume => encode_reply(out, &ResumeAck { status: 0 }, st),
-        VolumeAdd { volume, .. } | VolumeRemove { volume } => {
-            encode_reply(out, &VolumeAck { volume, status: ENOSYS }, st)
+        VolumeAdd { volume, sectors, read_only } => {
+            st.requests = st.requests.wrapping_add(1);
+            let status = match volume_cb {
+                Some(f) => unsafe { f(volume, sectors, read_only as u8, 1) },
+                None => ENOSYS,
+            };
+            encode_reply(out, &VolumeAck { volume, status }, st)
         }
-        PortAdd { port, .. } | PortRemove { port } => {
-            encode_reply(out, &PortAck { port, status: ENOSYS }, st)
+        VolumeRemove { volume } => {
+            st.requests = st.requests.wrapping_add(1);
+            let status = match volume_cb {
+                Some(f) => unsafe { f(volume, 0, 0, 0) },
+                None => ENOSYS,
+            };
+            encode_reply(out, &VolumeAck { volume, status }, st)
+        }
+        PortAdd { port, mac } => {
+            st.requests = st.requests.wrapping_add(1);
+            let status = match port_cb {
+                Some(f) => unsafe { f(port, mac.as_ptr(), 1) },
+                None => ENOSYS,
+            };
+            encode_reply(out, &PortAck { port, status }, st)
+        }
+        PortRemove { port } => {
+            st.requests = st.requests.wrapping_add(1);
+            let status = match port_cb {
+                Some(f) => unsafe { f(port, core::ptr::null(), 0) },
+                None => ENOSYS,
+            };
+            encode_reply(out, &PortAck { port, status }, st)
         }
         // Host-only notifications that need no reply.
         LinkState { .. } => 0,
@@ -641,5 +685,49 @@ mod tests {
         // LINK_STATE -> no reply
         let (lb, ln) = encode_frame(CH_NET, &CtrlMsg::LinkState { port: 1, up: true });
         assert_eq!(handle_host_ctrl(&lb[..ln], &mut st, None, None, &mut out), 0);
+    }
+
+    static LAST_VOL: AtomicU32 = AtomicU32::new(0);
+    static LAST_SECTORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static LAST_ADD: AtomicU32 = AtomicU32::new(0);
+    static LAST_PORT: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn test_volume(volume: u32, sectors: u64, _ro: u8, add: u8) -> i32 {
+        LAST_VOL.store(volume, Ordering::SeqCst);
+        LAST_SECTORS.store(sectors, Ordering::SeqCst);
+        LAST_ADD.store(add as u32, Ordering::SeqCst);
+        if volume == 99 { -22 } else { 0 }
+    }
+    unsafe extern "C" fn test_port(port: u32, _mac: *const u8, add: u8) -> i32 {
+        LAST_PORT.store(port | ((add as u32) << 16), Ordering::SeqCst);
+        0
+    }
+
+    #[test]
+    fn guest_ctrl_volume_port_callbacks() {
+        use core::sync::atomic::AtomicU64;
+        let mut st = CtrlState::new();
+        let mut out = [0u8; CTRL_MAX_FRAME];
+        let (vb, vn) = encode_frame(CH_CTRL, &CtrlMsg::VolumeAdd { volume: 3, sectors: 4096, read_only: true });
+        let r = handle_host_ctrl_ext(&vb[..vn], &mut st, None, None, Some(test_volume), Some(test_port), &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::VolumeAck { volume: 3, status: 0 });
+        assert_eq!(LAST_VOL.load(Ordering::SeqCst), 3);
+        assert_eq!(LAST_SECTORS.load(Ordering::SeqCst), 4096);
+        assert_eq!(LAST_ADD.load(Ordering::SeqCst), 1);
+
+        let (rb, rn) = encode_frame(CH_CTRL, &CtrlMsg::VolumeRemove { volume: 99 });
+        let r = handle_host_ctrl_ext(&rb[..rn], &mut st, None, None, Some(test_volume), Some(test_port), &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::VolumeAck { volume: 99, status: -22 });
+        assert_eq!(LAST_ADD.load(Ordering::SeqCst), 0);
+
+        let mut mac = [0x52u8, 0x54, 0x00, 0x11, 0x22, 0x33];
+        let (pb, pn) = encode_frame(CH_CTRL, &CtrlMsg::PortAdd { port: 5, mac });
+        let r = handle_host_ctrl_ext(&pb[..pn], &mut st, None, None, Some(test_volume), Some(test_port), &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::PortAck { port: 5, status: 0 });
+        assert_eq!(LAST_PORT.load(Ordering::SeqCst), 5 | (1 << 16));
+        mac[0] = 0;
+        let (qb, qn) = encode_frame(CH_CTRL, &CtrlMsg::PortRemove { port: 5 });
+        let r = handle_host_ctrl_ext(&qb[..qn], &mut st, None, None, Some(test_volume), Some(test_port), &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::PortAck { port: 5, status: 0 });
+        assert_eq!(LAST_PORT.load(Ordering::SeqCst), 5);
     }
 }

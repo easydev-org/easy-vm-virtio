@@ -177,6 +177,9 @@ extern int32_t evio_ctrl_init(evio_set_display_fn set_display, evio_get_display_
 extern int32_t evio_ctrl_negotiated(void);
 extern uint32_t evio_ctrl_caps(void);
 extern uint32_t evio_ctrl_last_op(void);
+typedef int32_t (*evio_volume_fn)(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add);
+typedef int32_t (*evio_port_fn)(uint32_t port, const uint8_t *mac, uint8_t add);
+extern void evio_ctrl_set_hotplug(evio_volume_fn volume, evio_port_fn port);
 
 extern int32_t evio_shmem_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern int32_t evio_shmem_init(const struct HalTable *hal, size_t base);
