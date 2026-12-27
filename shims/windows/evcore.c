@@ -422,6 +422,83 @@ static struct BarMap sEvBars;
 static struct HalTable sEvHal;
 static int sEvKeepBars;
 
+/* ---- native virtio-balloon ---- */
+#define EVBALLOON_MAX_PAGES 8192
+static PVOID sBalloonMdls[EVBALLOON_MAX_PAGES];
+static int sBalloonNPages;
+static struct HalCtx sBalloonCtx;
+static struct BarMap sBalloonBars;
+static struct HalTable sBalloonHal;
+static volatile int sBalloonTarget = 0xffffffffu;
+
+static VOID NTAPI
+ev_balloon_thread(PVOID ctx)
+{
+	(void)ctx;
+	for (;;) {
+		u32 target;
+		LARGE_INTEGER due;
+
+		(void)virtio_balloon_config_actual();
+		target = virtio_balloon_num_pages();
+		if (target != (u32)sBalloonTarget) {
+			sBalloonTarget = (int)target;
+			ev_report("balloon target=%u actual=%u npages=%d\n",
+				(unsigned)target, (unsigned)virtio_balloon_actual(),
+				sBalloonNPages);
+		}
+		while (virtio_balloon_actual() < target &&
+		    sBalloonNPages < EVBALLOON_MAX_PAGES) {
+			PHYSICAL_ADDRESS lo, hi, zero;
+			PMDL mdl;
+			PPFN_NUMBER pfns;
+			u32 pfn;
+			int rc;
+
+			lo.QuadPart = 0;
+			hi.QuadPart = 0xFFFFFFFFULL;
+			zero.QuadPart = 0;
+			mdl = MmAllocatePagesForMdl(lo, hi, zero, PAGE_SIZE);
+			if (mdl == NULL)
+				break;
+			if (MmGetMdlByteCount(mdl) < PAGE_SIZE) {
+				MmFreePagesFromMdl(mdl);
+				IoFreeMdl(mdl);
+				break;
+			}
+			pfns = MmGetMdlPfnArray(mdl);
+			pfn = (u32)pfns[0];
+			rc = virtio_balloon_inflate(&pfn, 1);
+			if (rc != 1) {
+				ev_report("balloon inflate pfn=%u rc=%d\n",
+					(unsigned)pfn, rc);
+				MmFreePagesFromMdl(mdl);
+				IoFreeMdl(mdl);
+				break;
+			}
+			sBalloonMdls[sBalloonNPages++] = mdl;
+		}
+		while (virtio_balloon_actual() > target && sBalloonNPages > 0) {
+			PMDL mdl = sBalloonMdls[sBalloonNPages - 1];
+			PPFN_NUMBER pfns = MmGetMdlPfnArray(mdl);
+			u32 pfn = (u32)pfns[0];
+			int rc;
+
+			rc = virtio_balloon_deflate(&pfn, 1);
+			if (rc != 1) {
+				ev_report("balloon deflate pfn=%u rc=%d\n",
+					(unsigned)pfn, rc);
+				break;
+			}
+			sBalloonNPages--;
+			MmFreePagesFromMdl(mdl);
+			IoFreeMdl(mdl);
+		}
+		due.QuadPart = -1000000LL; /* 100 ms */
+		KeDelayExecutionThread(KernelMode, FALSE, &due);
+	}
+}
+
 static void map_bars(struct HalCtx *c, struct BarMap *bars)
 {
 	memset(bars, 0, sizeof(*bars));
@@ -1606,6 +1683,25 @@ static void run_device(struct HalCtx *c, u16 did)
 			(unsigned)did, (unsigned long long)r.feats, (unsigned)r.num_pages,
 			(int)r.inf_rc, (unsigned)r.actual_after_inf, (int)r.def_rc,
 			(unsigned)r.actual_after_def, r.pass ? "PASS" : "FAIL");
+		/* Register as a native balloon device: keep the device up and follow the
+		 * config num_pages target from a system thread. */
+		sBalloonCtx = *c;
+		sBalloonBars = bars;
+		sBalloonHal = sHal;
+		sBalloonHal.ctx = &sBalloonCtx;
+		if (virtio_balloon_init_pci(&sBalloonHal, &sBalloonBars) == 0) {
+			HANDLE bth = NULL;
+			sBalloonNPages = 0;
+			sBalloonTarget = -1;
+			if (NT_SUCCESS(PsCreateSystemThread(&bth, THREAD_ALL_ACCESS, NULL,
+				NULL, NULL, ev_balloon_thread, NULL))) {
+				ZwClose(bth);
+				sEvKeepBars = 1;
+				ev_report("virtio-balloon registered as native balloon device\n");
+			} else {
+				virtio_balloon_shutdown();
+			}
+		}
 	} else if (type == 18) {
 		struct EvInputTest r;
 		ev_input_selftest(&sHal, &bars, &r);
@@ -1817,6 +1913,10 @@ static void run_all(void)
 						break; /* no multi-function device */
 					continue;
 				}
+				/* The evio-channel/evio-shmem functions are already owned by the
+				 * EVRP server thread (ev_try_evio_rpc); do not re-probe them. */
+				if (sEvrpStarted && (did == 0x106a || did == 0x106b))
+					continue;
 				found++;
 				ev_report("device bus=%u dev=%u fn=%u id=%04x:%04x\n",
 					(unsigned)bus, (unsigned)dev, (unsigned)fn,
@@ -1914,7 +2014,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 		sHal.page_size = h_page_size;
 		sHal.log = ev_log;
 		if (ev_try_evio_rpc()) {
-			ev_diag("DriverEntry done (evrp only)\n");
+			/* EVRP is up on evio-channel; also drive the remaining virtio
+			 * functions so native drivers (rng, balloon, input, ...) register. */
+			ev_diag("DriverEntry evrp started; running native devices\n");
+			run_all();
+			(void)ev_write_report();
+			ev_com1_write("EVCORE_REPORT_END\r\n", 19);
 			return STATUS_SUCCESS;
 		}
 	}
