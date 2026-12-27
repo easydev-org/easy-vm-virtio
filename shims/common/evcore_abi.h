@@ -186,6 +186,13 @@ extern uint64_t evio_shmem_size(void);
 extern int32_t evio_shmem_notify(uint64_t offset, uint64_t len);
 extern int32_t evio_shmem_sync(void);
 extern void evio_shmem_shutdown(void);
+extern int32_t evio_shmem_win_init(uint8_t *buf, size_t len, uint32_t ring_entries,
+    uint32_t max_chunk, int file_backed);
+extern int32_t evio_shmem_win_produce_g2h(uint8_t *buf, size_t len, uint64_t off,
+    uint32_t plen, uint32_t kind, uint32_t flags);
+extern int32_t evio_shmem_win_consume_h2g(uint8_t *buf, size_t len, uint64_t *off,
+    uint32_t *plen, uint32_t *kind, uint32_t *seq, int32_t *status);
+extern int32_t evio_shmem_win_add_credit(uint8_t *buf, size_t len, int g2h, uint32_t delta);
 
 extern int32_t virtio_rpc_poll_evio(void);
 

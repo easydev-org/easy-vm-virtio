@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -900,6 +901,22 @@ int main(void) {
                         if (win == MAP_FAILED) {
                             console_write("SHIM: shmem_e2e mmap window failed\n");
                         } else {
+                            /* frozen v1 window protocol: attach/init header, publish one g2h
+                             * descriptor carrying the guest payload at data_off + 0x400. */
+                            int wrc = evio_shmem_win_init(win, (size_t)ssize, 256, 0, 0);
+                            if (wrc == 0) {
+                                const char *wp = "GUEST-SHMEM-E2E-WIN-0123456789";
+                                uint64_t woff = 0x400;
+                                memcpy(win + 128 + 256 * 64 * 2 + woff, wp, strlen(wp) + 1);
+                                int pseq = evio_shmem_win_produce_g2h(win, (size_t)ssize, woff,
+                                    (uint32_t)strlen(wp) + 1, 1 /*FILE*/, 0);
+                                if (pseq >= 0)
+                                    console_write("SHIM: shmem_win produce ok\n");
+                                else
+                                    console_write("SHIM: shmem_win produce FAIL\n");
+                            } else {
+                                console_write("SHIM: shmem_win init FAIL\n");
+                            }
                             /* guest -> host: write a pattern at offset 0x1000 and ring the doorbell */
                             const char *gw = "GUEST-SHMEM-E2E-PAYLOAD-0123456789";
                             memcpy(win + 0x1000, gw, strlen(gw) + 1);
@@ -923,9 +940,24 @@ int main(void) {
                                 usleep(1000);
                             }
                             if (seen) {
+                                /* host->guest ring: host posts a descriptor at data_off + 0x800. */
+                                int hseen = 0;
+                                for (int i = 0; i < 20000; i++) {
+                                    uint64_t hoff = 0; uint32_t hlen = 0, hkind = 0, hseq = 0; int32_t hst = 0;
+                                    int cn = evio_shmem_win_consume_h2g(win, (size_t)ssize,
+                                        &hoff, &hlen, &hkind, &hseq, &hst);
+                                    if (cn == 1 && hst == 0 && hoff == 0x800 &&
+                                        memcmp(win + 128 + 256 * 64 * 2 + hoff,
+                                            "HOST-SHMEM-WIN-REPLY", 20) == 0) {
+                                        hseen = 1; break;
+                                    }
+                                    usleep(1000);
+                                }
+                                console_write(hseen ? "SHIM: shmem_win consume h2g ok\n"
+                                                     : "SHIM: shmem_win consume h2g FAIL\n");
                                 int arc = evio_shmem_notify(0x2000, 0x40);
                                 console_write("SHIM: shmem_e2e host reply seen (guest->host and host->guest both ok)\n");
-                                console_write(arc == 0 ? "SHIM: SHMEM_E2E PASS\n" : "SHIM: SHMEM_E2E FAIL (ack notify)\n");
+                                console_write(arc == 0 && hseen ? "SHIM: SHMEM_E2E PASS\n" : "SHIM: SHMEM_E2E FAIL (ack notify)\n");
                             } else {
                                 console_write("SHIM: SHMEM_E2E FAIL (no host reply in window)\n");
                             }

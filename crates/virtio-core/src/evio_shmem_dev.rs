@@ -213,3 +213,91 @@ pub unsafe extern "C" fn evio_shmem_shutdown() {
     }
     IN_USE.store(false, Ordering::SeqCst);
 }
+
+/// C ABI: initialise/attach the frozen v1 window header in a guest-mapped window buffer.
+/// Returns 0 on success, negative errno otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_win_init(
+    buf: *mut u8,
+    len: usize,
+    ring_entries: u32,
+    max_chunk: u32,
+    file_backed: i32,
+) -> i32 {
+    if buf.is_null() || len < crate::evio_shmem::HDR_LEN {
+        return crate::evio_shmem::E_INVAL;
+    }
+    let slice = core::slice::from_raw_parts_mut(buf, len);
+    match crate::evio_shmem::window_init(slice, ring_entries, max_chunk, file_backed != 0) {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+/// C ABI: produce one guest->host descriptor (payload already written at data_off + off).
+/// Returns the sequence number (>=0) or negative errno.
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_win_produce_g2h(
+    buf: *mut u8,
+    len: usize,
+    off: u64,
+    plen: u32,
+    kind: u32,
+    flags: u32,
+) -> i32 {
+    if buf.is_null() {
+        return crate::evio_shmem::E_INVAL;
+    }
+    let slice = core::slice::from_raw_parts_mut(buf, len);
+    match crate::evio_shmem::window_produce_g2h(slice, off, plen, kind, flags) {
+        Ok(seq) => seq as i32,
+        Err(e) => e,
+    }
+}
+
+/// C ABI: consume one host->guest descriptor. Returns 1 if a descriptor was consumed (fields
+/// filled in), 0 if the ring is empty, or a negative errno.
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_win_consume_h2g(
+    buf: *mut u8,
+    len: usize,
+    off: *mut u64,
+    plen: *mut u32,
+    kind: *mut u32,
+    seq: *mut u32,
+    status: *mut i32,
+) -> i32 {
+    if buf.is_null() {
+        return crate::evio_shmem::E_INVAL;
+    }
+    let slice = core::slice::from_raw_parts_mut(buf, len);
+    let mut out = [crate::evio_shmem::WindowDesc::default(); 1];
+    let n = crate::evio_shmem::window_consume_h2g(slice, 1, &mut out);
+    if n == 0 {
+        return 0;
+    }
+    if !off.is_null() { *off = out[0].off; }
+    if !plen.is_null() { *plen = out[0].len; }
+    if !kind.is_null() { *kind = out[0].kind; }
+    if !seq.is_null() { *seq = out[0].seq; }
+    if !status.is_null() { *status = out[0].status; }
+    1
+}
+
+/// C ABI: update one direction credit (g2h != 0 for guest->host).
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_win_add_credit(
+    buf: *mut u8,
+    len: usize,
+    g2h: i32,
+    delta: u32,
+) -> i32 {
+    if buf.is_null() {
+        return crate::evio_shmem::E_INVAL;
+    }
+    let slice = core::slice::from_raw_parts_mut(buf, len);
+    match crate::evio_shmem::window_add_credit(slice, g2h != 0, delta) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}

@@ -247,7 +247,7 @@ impl WindowHeader {
 }
 
 /// Fixed-size descriptor entry in either ring.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct WindowDesc {
     /// Offset relative to `data_off` of the payload in the data area.
     pub off: u64,
@@ -380,5 +380,171 @@ mod window_proto_tests {
         let mut bad = h;
         bad.h2g_ring_off = bad.g2h_ring_off;
         assert_eq!(bad.validate(64 << 10), Err(E_INVAL));
+    }
+}
+
+// ---- Guest-side window operations over a mapped window slice ------------------------------
+
+fn rd_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+fn wr_u32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Initialise (or attach to) the frozen v1 window header in `buf`. If a valid header with the
+/// same geometry is already present (file-backed window opened by a second VM), it is kept and
+/// only `GUEST_READY` is set. Returns the resulting header.
+pub fn window_init(buf: &mut [u8], ring_entries: u32, max_chunk: u32, file_backed: bool) -> Result<WindowHeader, i32> {
+    if buf.len() < HDR_LEN {
+        return Err(E_INVAL);
+    }
+    if let Some(mut h) = WindowHeader::decode(buf) {
+        if h.validate(buf.len() as u64).is_ok() {
+            h.flags |= WIN_F_GUEST_READY;
+            buf[..HDR_LEN].copy_from_slice(&h.encode());
+            return Ok(h);
+        }
+    }
+    let Some(mut h) = WindowHeader::new_layout(buf.len() as u64, ring_entries, max_chunk, file_backed) else {
+        return Err(E_INVAL);
+    };
+    h.flags |= WIN_F_GUEST_READY;
+    buf[..HDR_LEN].copy_from_slice(&h.encode());
+    Ok(h)
+}
+
+/// Read and validate the window header from `buf`.
+pub fn window_header(buf: &[u8]) -> Option<WindowHeader> {
+    let h = WindowHeader::decode(buf)?;
+    h.validate(buf.len() as u64).ok()?;
+    Some(h)
+}
+
+/// Guest publishes one descriptor into the g2h ring (payload already written at `data_off+off`).
+pub fn window_produce_g2h(buf: &mut [u8], off: u64, len: u32, kind: u32, flags: u32) -> Result<u32, i32> {
+    let mut h = window_header(buf).ok_or(E_INVAL)?;
+    let d = WindowDesc::new(off, len, kind, h.g2h_head, flags | DESC_F_HOST_OWNED);
+    d.validate(&h)?;
+    if WindowHeader::ring_full(h.g2h_head, h.g2h_tail, h.ring_entries) {
+        return Err(E_BUSY);
+    }
+    if len > h.g2h_credit {
+        return Err(E_NOSPC);
+    }
+    let slot = ring_slot(h.g2h_head, h.ring_entries);
+    let roff = (h.g2h_ring_off + slot as u64 * DESC_LEN as u64) as usize;
+    if roff + DESC_LEN > buf.len() {
+        return Err(E_INVAL);
+    }
+    buf[roff..roff + DESC_LEN].copy_from_slice(&d.encode());
+    h.g2h_head = h.g2h_head.wrapping_add(1);
+    h.g2h_credit -= len;
+    buf[..HDR_LEN].copy_from_slice(&h.encode());
+    Ok(d.seq)
+}
+
+/// Guest consumes up to `max` host->guest descriptors. Each entry is returned (and marked DONE
+/// in place); the h2g tail advances and credit is restored.
+pub fn window_consume_h2g(buf: &mut [u8], max: usize, out: &mut [WindowDesc]) -> usize {
+    let Some(mut h) = window_header(buf) else { return 0 };
+    let mut n = 0usize;
+    while h.h2g_tail != h.h2g_head && n < max && n < out.len() {
+        let slot = ring_slot(h.h2g_tail, h.ring_entries);
+        let roff = (h.h2g_ring_off + slot as u64 * DESC_LEN as u64) as usize;
+        if roff + DESC_LEN > buf.len() {
+            break;
+        }
+        let Some(mut d) = WindowDesc::decode(&buf[roff..roff + DESC_LEN]) else { break };
+        if d.validate(&h).is_err() {
+            d.status = E_INVAL;
+        } else {
+            d.status = E_OK;
+            d.flags |= DESC_F_DONE;
+        }
+        buf[roff..roff + DESC_LEN].copy_from_slice(&d.encode());
+        h.h2g_tail = h.h2g_tail.wrapping_add(1);
+        h.h2g_credit = h
+            .h2g_credit
+            .saturating_add(d.len)
+            .min(h.data_len.min(u32::MAX as u64) as u32);
+        out[n] = d;
+        n += 1;
+    }
+    if n > 0 {
+        buf[..HDR_LEN].copy_from_slice(&h.encode());
+    }
+    n
+}
+
+/// Update one direction's credit (clamped to data_len). `g2h = true` for the guest->host ring.
+pub fn window_add_credit(buf: &mut [u8], g2h: bool, delta: u32) -> Result<(), i32> {
+    let mut h = window_header(buf).ok_or(E_INVAL)?;
+    let max = h.data_len.min(u32::MAX as u64) as u32;
+    if g2h {
+        h.g2h_credit = h.g2h_credit.saturating_add(delta).min(max);
+    } else {
+        h.h2g_credit = h.h2g_credit.saturating_add(delta).min(max);
+    }
+    buf[..HDR_LEN].copy_from_slice(&h.encode());
+    Ok(())
+}
+
+#[cfg(test)]
+mod window_ops_tests {
+    use super::*;
+
+    #[test]
+    fn guest_init_and_produce_g2h() {
+        let mut buf = vec![0u8; 64 << 10];
+        let h = window_init(&mut buf, 64, 4096, false).unwrap();
+        assert_eq!(h.magic, WIN_MAGIC);
+        assert_eq!(h.flags & WIN_F_GUEST_READY, WIN_F_GUEST_READY);
+        // Idempotent re-init preserves head and sets GUEST_READY.
+        let h2 = window_init(&mut buf, 64, 4096, false).unwrap();
+        assert_eq!(h2.g2h_head, 0);
+        let seq = window_produce_g2h(&mut buf, 0x100, 0x200, KIND_FILE, 0).unwrap();
+        assert_eq!(seq, 0);
+        let h3 = window_header(&buf).unwrap();
+        assert_eq!(h3.g2h_head, 1);
+        assert_eq!(h3.g2h_credit, h2.g2h_credit - 0x200);
+        // Invalid produce calls.
+        assert_eq!(window_produce_g2h(&mut buf, 0, 0, KIND_FILE, 0), Err(E_INVAL));
+        assert_eq!(window_produce_g2h(&mut buf, h3.data_len, 8, KIND_FILE, 0), Err(E_NOSPC));
+        assert_eq!(window_produce_g2h(&mut buf, 0, 8192, KIND_FILE, 0), Err(E_INVAL));
+        // Credit update clamps to data_len.
+        window_add_credit(&mut buf, true, 0x200).unwrap();
+        let h4 = window_header(&buf).unwrap();
+        assert_eq!(h4.g2h_credit, h2.g2h_credit);
+        window_add_credit(&mut buf, true, u32::MAX).unwrap();
+        assert_eq!(window_header(&buf).unwrap().g2h_credit as u64, h2.data_len);
+    }
+
+    #[test]
+    fn guest_consume_h2g() {
+        let mut buf = vec![0u8; 64 << 10];
+        let mut h = window_init(&mut buf, 64, 4096, false).unwrap();
+        // Simulate the host posting two descriptors.
+        for (i, off) in [0x100u64, 0x400].into_iter().enumerate() {
+            let d = WindowDesc::new(off, 0x100, KIND_EVRP, i as u32, 0);
+            let roff = (h.h2g_ring_off + i as u64 * DESC_LEN as u64) as usize;
+            buf[roff..roff + DESC_LEN].copy_from_slice(&d.encode());
+        }
+        h.h2g_head = 2;
+        h.h2g_credit -= 0x200;
+        buf[..HDR_LEN].copy_from_slice(&h.encode());
+        let mut out = [WindowDesc::default(); 4];
+        let n = window_consume_h2g(&mut buf, 4, &mut out);
+        assert_eq!(n, 2);
+        assert_eq!(out[0].off, 0x100);
+        assert_eq!(out[1].kind, KIND_EVRP);
+        assert!(out[1].flags & DESC_F_DONE != 0);
+        let h2 = window_header(&buf).unwrap();
+        assert_eq!(h2.h2g_tail, 2);
+        assert_eq!(h2.h2g_credit as u64, h2.data_len);
+        // Ring empty now.
+        assert_eq!(window_consume_h2g(&mut buf, 4, &mut out), 0);
+        // Bad header (wrong size) is rejected by window_header.
+        assert!(window_header(&buf[..64]).is_none());
     }
 }
