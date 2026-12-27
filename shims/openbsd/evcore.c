@@ -56,6 +56,7 @@
 #include <netinet/in_systm.h>
 #include <netinet/ip.h>
 #include <sys/syscallargs.h>
+#include <sys/audioio.h>
 #include <uvm/uvm_extern.h>
 #include <machine/vmparam.h>
 
@@ -65,6 +66,7 @@
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcidevs.h>
+#include <dev/audio_if.h>
 #include <dev/wscons/wsconsio.h>
 #include <dev/wscons/wsksymdef.h>
 #include <dev/wscons/wsksymvar.h>
@@ -142,6 +144,27 @@ struct evcore_softc {
 	volatile int balloon_stop;
 	volatile int balloon_done;
 	struct proc *balloon_proc;
+	/* Native virtio-snd -> audio(4) */
+	u_int snd_stream_id;
+	int snd_have_stream;
+	volatile int snd_running;
+	volatile int snd_stop;
+	volatile int snd_done;
+	volatile int snd_audio_attached;
+	struct proc *snd_proc;
+	void *snd_start;
+	void *snd_end;
+	int snd_blksize;
+	void (*snd_intr)(void *);
+	void *snd_intr_arg;
+	u_int snd_rate;
+	u_int snd_channels;
+	u_int snd_bps;
+	u_int snd_format;
+	u_int snd_rate_code;
+	u_int snd_fmt_code;
+	void *snd_alloc_ptr[4];
+	size_t snd_alloc_size[4];
 };
 
 /* ---- HAL implementation ---- */
@@ -1726,8 +1749,21 @@ static const struct wskbd_accessops ev_wskbd_accessops = {
 };
 
 static void evcore_input_thread(void *arg);
+extern struct cfdriver wskbd_cd;
 
-/* Called during autoconf (from evcore_attach) so config_found() attaches the
+/* Only accept the wskbd driver here: a generic config_found() would also match
+ * `audio* at evcore?` against wskbddev_attach_args (whose first int is 0 =
+ * AUDIODEV_TYPE_AUDIO) and crash in audio_attach(). */
+static int
+evcore_wskbd_submatch(struct device *parent, void *match, void *aux)
+{
+	struct cfdata *cf = match;
+
+	(void)parent; (void)aux;
+	return (cf->cf_driver == &wskbd_cd);
+}
+
+/* Called during autoconf (from evcore_attach) so config_found_sm() attaches the
  * wscons keyboard child at the normal autoconf time, like pckbd/ukbd do. */
 static void
 evcore_input_attach(struct evcore_softc *sc)
@@ -1740,7 +1776,7 @@ evcore_input_attach(struct evcore_softc *sc)
 	a.keymap = &pckbd_keymapdata;
 	a.accessops = &ev_wskbd_accessops;
 	a.accesscookie = sc;
-	kbd = config_found(&sc->sc_dev, &a, wskbddevprint);
+	kbd = config_found_sm(&sc->sc_dev, &a, wskbddevprint, evcore_wskbd_submatch);
 	if (kbd == NULL) {
 		printf("evcore: config_found(wskbd) failed\n");
 		virtio_input_shutdown();
@@ -1796,6 +1832,324 @@ evcore_input_thread(void *arg)
 	}
 	sc->input_done = 1;
 	kthread_exit(0);
+}
+
+/* ---- native virtio-snd -> audio(4) ---- */
+
+extern void audio_pintr(void *);
+
+static u_int
+evsnd_virtio_fmt(int enc, int precision)
+{
+	if (enc != AUDIO_ENCODING_SLINEAR_LE && enc != AUDIO_ENCODING_SLINEAR_BE)
+		return (0xff);
+	if (precision == 8)
+		return (3);	/* S8 */
+	if (precision == 16)
+		return (5);	/* S16 */
+	if (precision == 32)
+		return (17);	/* S32 */
+	return (0xff);
+}
+
+static u_int
+evsnd_virtio_rate(u_int rate)
+{
+	switch (rate) {
+	case 8000: return (1);
+	case 11025: return (2);
+	case 16000: return (3);
+	case 22050: return (4);
+	case 32000: return (5);
+	case 44100: return (6);
+	case 48000: return (7);
+	case 96000: return (10);
+	default: return (0xff);
+	}
+}
+
+static int
+evsnd_open(void *v, int flags)
+{
+	(void)v; (void)flags;
+	return (0);
+}
+
+static void
+evsnd_close(void *v)
+{
+	(void)v;
+}
+
+static int
+evsnd_set_params(void *v, int setmode, int usemode,
+    struct audio_params *play, struct audio_params *rec)
+{
+	struct evcore_softc *sc = v;
+	u_int fmt, rate;
+
+	(void)setmode; (void)usemode;
+	fmt = evsnd_virtio_fmt(play->encoding, play->precision);
+	rate = evsnd_virtio_rate(play->sample_rate);
+	if (fmt == 0xff)
+		fmt = evsnd_virtio_fmt(AUDIO_ENCODING_SLINEAR_LE, 16);
+	if (rate == 0xff)
+		rate = evsnd_virtio_rate(48000);
+	if (fmt == 0xff || rate == 0xff)
+		return (EINVAL);
+	play->encoding = AUDIO_ENCODING_SLINEAR_LE;
+	play->precision = (fmt == 5) ? 16 : (fmt == 3 ? 8 : 32);
+	play->bps = play->precision / 8;
+	play->msb = 1;
+	play->channels = (play->channels < 1 || play->channels > 2) ? 2 : play->channels;
+	play->sample_rate = (rate == 6) ? 44100 : (rate == 7 ? 48000 : play->sample_rate);
+	*rec = *play;
+	sc->snd_fmt_code = fmt;
+	sc->snd_rate_code = rate;
+	sc->snd_rate = play->sample_rate;
+	sc->snd_channels = play->channels;
+	sc->snd_bps = play->bps;
+	return (0);
+}
+
+static int
+evsnd_round_blocksize(void *v, int blk)
+{
+	(void)v;
+	return ((blk + 63) & ~63);
+}
+
+static int
+evsnd_round_blocksize_dummy(void *v, int blk)
+{
+	return (evsnd_round_blocksize(v, blk));
+}
+
+static int
+evsnd_halt_output(void *v)
+{
+	struct evcore_softc *sc = v;
+
+	sc->snd_running = 0;
+	wakeup(&sc->snd_running);
+	(void)virtio_snd_pcm_start(sc->snd_stream_id, 0);
+	return (0);
+}
+
+static int
+evsnd_halt_input(void *v)
+{
+	(void)v;
+	return (0);
+}
+
+static int
+evsnd_set_port(void *v, mixer_ctrl_t *cp)
+{
+	(void)v; (void)cp;
+	return (EINVAL);
+}
+
+static int
+evsnd_get_port(void *v, mixer_ctrl_t *cp)
+{
+	(void)v; (void)cp;
+	return (EINVAL);
+}
+
+static int
+evsnd_query_devinfo(void *v, mixer_devinfo_t *dp)
+{
+	(void)v; (void)dp;
+	return (ENXIO);
+}
+
+static void *
+evsnd_allocm(void *v, int direction, size_t size, int pool, int flags)
+{
+	struct evcore_softc *sc = v;
+	void *ptr;
+	int i;
+
+	(void)direction;
+	ptr = malloc(size, pool, flags | M_ZERO);
+	if (!ptr)
+		return (NULL);
+	for (i = 0; i < 4; i++) {
+		if (sc->snd_alloc_ptr[i] == NULL) {
+			sc->snd_alloc_ptr[i] = ptr;
+			sc->snd_alloc_size[i] = size;
+			break;
+		}
+	}
+	return (ptr);
+}
+
+static void
+evsnd_freem(void *v, void *ptr, int pool)
+{
+	struct evcore_softc *sc = v;
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		if (sc->snd_alloc_ptr[i] == ptr) {
+			free(ptr, pool, sc->snd_alloc_size[i]);
+			sc->snd_alloc_ptr[i] = NULL;
+			sc->snd_alloc_size[i] = 0;
+			return;
+		}
+	}
+}
+
+static size_t
+evsnd_round_buffersize(void *v, int direction, size_t size)
+{
+	(void)v; (void)direction;
+	return (size);
+}
+
+static void
+evsnd_thread(void *arg)
+{
+	struct evcore_softc *sc = arg;
+	u_int frame_bytes;
+	u_int pos = 0;
+	uint8_t *tmp = malloc(32768, M_DEVBUF, M_WAITOK);
+	size_t ring_bytes;
+
+	while (!sc->snd_stop) {
+		if (!sc->snd_running || sc->snd_start == NULL ||
+		    sc->snd_blksize <= 0) {
+			tsleep_nsec(&sc->snd_running, PWAIT, "evsnd",
+			    10000000);
+			continue;
+		}
+		ring_bytes = (uint8_t *)sc->snd_end - (uint8_t *)sc->snd_start;
+		if (sc->snd_blksize > 32768 || ring_bytes == 0) {
+			tsleep_nsec(&sc->snd_running, PWAIT, "evsnd",
+			    10000000);
+			continue;
+		}
+		if (pos + sc->snd_blksize > ring_bytes)
+			pos = 0;
+		memcpy(tmp, (uint8_t *)sc->snd_start + pos,
+		    sc->snd_blksize);
+		(void)virtio_snd_pcm_write(sc->snd_stream_id, tmp,
+		    sc->snd_blksize);
+		mtx_enter(&audio_lock);
+		if (sc->snd_intr != NULL)
+			sc->snd_intr(sc->snd_intr_arg);
+		mtx_leave(&audio_lock);
+		pos += sc->snd_blksize;
+		if (pos >= ring_bytes)
+			pos = 0;
+		frame_bytes = sc->snd_channels * sc->snd_bps;
+		if (frame_bytes == 0 || sc->snd_rate == 0)
+			frame_bytes = 4;
+		if (sc->snd_rate == 0)
+			sc->snd_rate = 48000;
+		tsleep_nsec(&sc->snd_running, PWAIT, "evsnd",
+		    (uint64_t)sc->snd_blksize * 1000000000ULL /
+		    (frame_bytes * sc->snd_rate));
+	}
+	free(tmp, M_DEVBUF, 32768);
+	sc->snd_done = 1;
+	kthread_exit(0);
+}
+
+static int
+evsnd_trigger_output(void *v, void *start, void *end, int blksize,
+    void (*intr)(void *), void *arg, struct audio_params *param)
+{
+	struct evcore_softc *sc = v;
+	u_int buffer_bytes;
+
+	(void)param;
+	sc->snd_start = start;
+	sc->snd_end = end;
+	sc->snd_blksize = blksize;
+	sc->snd_intr = intr;
+	sc->snd_intr_arg = arg;
+	buffer_bytes = (u_int)((uint8_t *)end - (uint8_t *)start);
+	if (sc->snd_proc == NULL) {
+		if (kthread_create(evsnd_thread, sc, &sc->snd_proc, "evsnd") != 0)
+			return (ENOMEM);
+		printf("evcore: virtio-snd registered as audio(4) device\n");
+	}
+	(void)virtio_snd_pcm_setup(sc->snd_stream_id, buffer_bytes,
+	    (u_int)blksize, (u_int)sc->snd_channels, (u_int)sc->snd_fmt_code,
+	    (u_int)sc->snd_rate_code);
+	(void)virtio_snd_pcm_start(sc->snd_stream_id, 1);
+	sc->snd_running = 1;
+	wakeup(&sc->snd_running);
+	return (0);
+}
+
+static int
+evsnd_trigger_input(void *v, void *start, void *end, int blksize,
+    void (*intr)(void *), void *arg, struct audio_params *param)
+{
+	(void)v; (void)start; (void)end; (void)blksize; (void)intr; (void)arg;
+	(void)param;
+	return (EINVAL);
+}
+
+static void evsnd_thread(void *arg);
+
+static const struct audio_hw_if evsnd_hw_if = {
+	.open = evsnd_open,
+	.close = evsnd_close,
+	.set_params = evsnd_set_params,
+	.round_blocksize = evsnd_round_blocksize_dummy,
+	.halt_output = evsnd_halt_output,
+	.halt_input = evsnd_halt_input,
+	.set_port = evsnd_set_port,
+	.get_port = evsnd_get_port,
+	.query_devinfo = evsnd_query_devinfo,
+	.allocm = evsnd_allocm,
+	.freem = evsnd_freem,
+	.round_buffersize = evsnd_round_buffersize,
+	.trigger_output = evsnd_trigger_output,
+	.trigger_input = evsnd_trigger_input,
+};
+
+static int
+evsnd_attach(struct evcore_softc *sc, struct BarMap *bars)
+{
+	uint32_t streams = 0;
+	uint8_t dir = 0;
+	uint32_t feats = 0, chmin = 0, chmax = 0;
+	uint64_t formats = 0, rates = 0;
+	u_int i;
+
+	if (virtio_snd_init_pci(&sc->hal, bars) != 0)
+		return (-1);
+	virtio_snd_counts(NULL, &streams, NULL, NULL);
+	sc->snd_stream_id = 0;
+	sc->snd_have_stream = 0;
+	for (i = 0; i < streams && i < 8; i++) {
+		dir = 0;
+		if (virtio_snd_pcm_info(i, &dir, &feats, &formats, &rates,
+		    (uint8_t *)&chmin, (uint8_t *)&chmax) == 0 && dir == 0) {
+			sc->snd_stream_id = i;
+			sc->snd_have_stream = 1;
+			break;
+		}
+	}
+	if (!sc->snd_have_stream) {
+		virtio_snd_shutdown();
+		return (-1);
+	}
+	sc->snd_format = 5;
+	sc->snd_rate = 48000;
+	sc->snd_channels = 2;
+	sc->snd_bps = 2;
+	sc->snd_fmt_code = 5;
+	sc->snd_rate_code = 7;
+	sc->snd_stop = 0;
+	sc->snd_done = 0;
+	sc->snd_running = 0;
+	return (0);
 }
 
 /* ---- polling kthread ---- */
@@ -2180,6 +2534,10 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		    t.streams, t.direction, t.setup_rc, t.play_rc);
 		printf(t.pass ? "evcore: SND_TEST PASS\n" : "evcore: SND_TEST FAIL\n");
 		sc->snd_mode = 1;
+		if (evsnd_attach(sc, &bars) == 0) {
+			audio_attach_mi(&evsnd_hw_if, sc, NULL, &sc->sc_dev);
+			sc->snd_audio_attached = 1;
+		}
 		return;
 	}
 	if (PCI_PRODUCT(pa->pa_id) == 0x106b) {
