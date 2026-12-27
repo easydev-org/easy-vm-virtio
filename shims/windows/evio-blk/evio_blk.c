@@ -453,15 +453,11 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
      * HwInitialize) even when HwFindAdapter returned SP_RETURN_FOUND. */
     ConfigInfo->Master = TRUE;
     ConfigInfo->ScatterGather = TRUE;
-    ConfigInfo->BusInterruptLevel = 0x0B;
-    ConfigInfo->BusInterruptVector = 0x0B;
-    ConfigInfo->InterruptMode = LevelSensitive;
     ConfigInfo->CachesData = TRUE;
     ConfigInfo->WmiDataProvider = FALSE;
     ConfigInfo->MaximumTransferLength = 0x100000; /* 1 MiB per SRB; core chunks in StartIo */
     ConfigInfo->NumberOfPhysicalBreaks = 0x20;
     ConfigInfo->AlignmentMask = 0;
-    ConfigInfo->NumberOfAccessRanges = 0;
     ConfigInfo->MapBuffers = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
     ConfigInfo->NeedPhysicalAddresses = FALSE;
     ConfigInfo->TaggedQueuing = FALSE;
@@ -541,7 +537,7 @@ NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     init.DeviceExtensionSize = sizeof(EVIO_BLK_ADAPTER);
     init.SpecificLuExtensionSize = 0;
     init.SrbExtensionSize = 0;
-    init.NumberOfAccessRanges = 0;
+    init.NumberOfAccessRanges = PCI_TYPE0_ADDRESSES;
     init.MapBuffers = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
     init.NeedPhysicalAddresses = FALSE;
     init.TaggedQueuing = FALSE;
