@@ -11,7 +11,7 @@ use crate::pci::{BarMap, VirtioPci};
 use crate::queue::{SplitQueue, DESC_F_WRITE};
 use crate::serial_dev::HalPtr;
 use crate::transport::DevTransport;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Where the virtio-input device lives.
 #[derive(Clone, Copy)]
@@ -34,8 +34,13 @@ struct InputState {
     descs: [u16; EV_POOL],
 }
 
-static mut INPUT: Option<InputState> = None;
-static IN_USE: AtomicBool = AtomicBool::new(false);
+/// Maximum number of simultaneously initialised virtio-input instances.
+pub const MAX_INPUT_INSTANCES: usize = 4;
+
+static mut INPUTS: [Option<InputState>; MAX_INPUT_INSTANCES] = [None, None, None, None];
+static INPUT_USED: AtomicU32 = AtomicU32::new(0);
+/// The instance the legacy single-instance C ABI (virtio_input_init_pci/read/wait/...) uses.
+static mut DEFAULT_INST: i32 = -1;
 
 fn transport<'a>(hal: &'a HalPtr, cfg: &InputTransportCfg) -> Option<DevTransport<'a>> {
     match *cfg {
@@ -184,15 +189,39 @@ impl InputState {
     }
 }
 
-fn with_dev<R>(f: impl FnOnce(&mut InputState) -> R) -> Option<R> {
+fn with_inst<R>(inst: i32, f: impl FnOnce(&mut InputState) -> R) -> Option<R> {
+    if inst < 0 || inst as usize >= MAX_INPUT_INSTANCES {
+        return None;
+    }
     unsafe {
-        let ptr = core::ptr::addr_of_mut!(INPUT);
-        (*ptr).as_mut().map(f)
+        let arr = &mut *core::ptr::addr_of_mut!(INPUTS);
+        arr[inst as usize].as_mut().map(f)
     }
 }
 
-unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: InputTransportCfg) -> i32 {
-    if hal.is_null() || IN_USE.swap(true, Ordering::SeqCst) {
+fn with_dev<R>(f: impl FnOnce(&mut InputState) -> R) -> Option<R> {
+    let inst = unsafe { DEFAULT_INST };
+    with_inst(inst, f)
+}
+
+fn alloc_inst() -> i32 {
+    for i in 0..MAX_INPUT_INSTANCES {
+        let bit = 1u32 << i;
+        if INPUT_USED.fetch_or(bit, Ordering::SeqCst) & bit == 0 {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+fn free_inst(inst: i32) {
+    if inst >= 0 && (inst as usize) < MAX_INPUT_INSTANCES {
+        INPUT_USED.fetch_and(!(1u32 << (inst as usize)), Ordering::SeqCst);
+    }
+}
+
+unsafe fn init_inst_with(inst: i32, hal: *const crate::hal::HalTable, cfg: InputTransportCfg) -> i32 {
+    if hal.is_null() || inst < 0 || inst as usize >= MAX_INPUT_INSTANCES {
         return -1;
     }
     let mut st = InputState {
@@ -205,11 +234,191 @@ unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: InputTransportCfg) ->
         descs: [u16::MAX; EV_POOL],
     };
     if !st.init() {
-        IN_USE.store(false, Ordering::SeqCst);
         return -2;
     }
-    INPUT = Some(st);
+    let arr = &mut *core::ptr::addr_of_mut!(INPUTS);
+    arr[inst as usize] = Some(st);
     0
+}
+
+unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: InputTransportCfg) -> i32 {
+    let inst = alloc_inst();
+    if inst < 0 {
+        return -1;
+    }
+    let rc = init_inst_with(inst, hal, cfg);
+    if rc != 0 {
+        free_inst(inst);
+        return rc;
+    }
+    DEFAULT_INST = inst;
+    0
+}
+
+/// C ABI: allocate a virtio-input instance handle (0..MAX_INPUT_INSTANCES-1) or negative.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_alloc_inst() -> i32 {
+    alloc_inst()
+}
+
+/// C ABI: release an instance handle without touching the device.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_free_inst(inst: i32) {
+    let arr = &mut *core::ptr::addr_of_mut!(INPUTS);
+    if inst >= 0 && (inst as usize) < MAX_INPUT_INSTANCES {
+        arr[inst as usize] = None;
+    }
+    free_inst(inst);
+}
+
+/// C ABI: initialise a virtio-input PCI modern device on instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_init_pci_inst(
+    inst: i32,
+    hal: *const crate::hal::HalTable,
+    bars: *const BarMap,
+) -> i32 {
+    if bars.is_null() {
+        return -1;
+    }
+    init_inst_with(inst, hal, InputTransportCfg::Pci { bars: *bars })
+}
+
+/// C ABI: initialise a virtio-input MMIO device on instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_init_mmio_inst(
+    inst: i32,
+    hal: *const crate::hal::HalTable,
+    base: usize,
+) -> i32 {
+    init_inst_with(inst, hal, InputTransportCfg::Mmio { base })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_features_inst(inst: i32) -> u64 {
+    with_inst(inst, |d| d.negotiated).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_name_inst(inst: i32, out: *mut u8, cap: usize) -> i32 {
+    if out.is_null() || cap == 0 {
+        return -1;
+    }
+    let Some(cfg_data) = with_inst(inst, |d| d.read_config(select::ID_NAME, 0)) else {
+        return -1;
+    };
+    let Some(cfg_data) = cfg_data else { return -2 };
+    let mut n = 0usize;
+    while n < cfg::DATA_LEN && cfg_data[n] != 0 && n + 1 < cap {
+        *out.add(n) = cfg_data[n];
+        n += 1;
+    }
+    *out.add(n) = 0;
+    n as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_devids_inst(inst: i32, out: *mut DevIds) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    let Some(cfg_data) = with_inst(inst, |d| d.read_config(select::ID_DEVIDS, 0)) else {
+        return -1;
+    };
+    let Some(cfg_data) = cfg_data else { return -2 };
+    match DevIds::decode(&cfg_data) {
+        Some(ids) => {
+            *out = ids;
+            0
+        }
+        None => -2,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_evbits_inst(inst: i32, ty: u8, out: *mut u8) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    let Some(cfg_data) = with_inst(inst, |d| d.read_config(select::EV_BITS, ty)) else {
+        return -1;
+    };
+    let Some(cfg_data) = cfg_data else { return -2 };
+    core::ptr::copy_nonoverlapping(cfg_data.as_ptr(), out, cfg::DATA_LEN);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_absinfo_inst(inst: i32, axis: u8, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    let Some(cfg_data) = with_inst(inst, |d| d.read_config(select::ABS_INFO, axis)) else {
+        return -1;
+    };
+    let Some(cfg_data) = cfg_data else { return -2 };
+    for i in 0..5 {
+        let o = i * 4;
+        let v = u32::from_le_bytes([cfg_data[o], cfg_data[o + 1], cfg_data[o + 2], cfg_data[o + 3]]);
+        *out.add(i) = v;
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_read_inst(inst: i32, out: *mut u8) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    let mut ev = Event::default();
+    let rc = with_inst(inst, |d| d.pop_event(&mut ev)).unwrap_or(-1);
+    if rc == 1 {
+        let b = ev.encode();
+        core::ptr::copy_nonoverlapping(b.as_ptr(), out, EVENT_LEN);
+    }
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_wait_inst(inst: i32, out: *mut u8, timeout_us: u32) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    let start = with_inst(inst, |d| d.hal.now_us()).unwrap_or(0);
+    loop {
+        let rc = virtio_input_read_inst(inst, out);
+        if rc != 0 {
+            return rc;
+        }
+        let now = with_inst(inst, |d| d.hal.now_us()).unwrap_or(0);
+        if now.saturating_sub(start) >= timeout_us as u64 {
+            return 0;
+        }
+        with_inst(inst, |d| d.hal.delay_us(200));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_shutdown_inst(inst: i32) {
+    if inst < 0 || inst as usize >= MAX_INPUT_INSTANCES {
+        return;
+    }
+    let arr = &mut *core::ptr::addr_of_mut!(INPUTS);
+    if let Some(d) = arr[inst as usize].take() {
+        if let Some(t) = transport(&d.hal, &d.cfg) {
+            t.reset();
+        }
+        if let Some(q) = d.queue {
+            d.hal.dma_free(*q.buffer());
+        }
+        for b in d.bufs.into_iter().flatten() {
+            d.hal.dma_free(b);
+        }
+    }
+    if DEFAULT_INST == inst {
+        DEFAULT_INST = -1;
+    }
+    free_inst(inst);
 }
 
 /// C ABI: initialise a virtio-input PCI modern device. Returns 0 on success.
@@ -344,19 +553,11 @@ pub unsafe extern "C" fn virtio_input_wait(out: *mut u8, timeout_us: u32) -> i32
     }
 }
 
-/// C ABI: tear down the device.
+/// C ABI: tear down the default device.
 #[no_mangle]
 pub unsafe extern "C" fn virtio_input_shutdown() {
-    if let Some(d) = INPUT.take() {
-        if let Some(t) = transport(&d.hal, &d.cfg) {
-            t.reset();
-        }
-        if let Some(q) = d.queue {
-            d.hal.dma_free(*q.buffer());
-        }
-        for b in d.bufs.into_iter().flatten() {
-            d.hal.dma_free(b);
-        }
+    let inst = DEFAULT_INST;
+    if inst >= 0 {
+        virtio_input_shutdown_inst(inst);
     }
-    IN_USE.store(false, Ordering::SeqCst);
 }
