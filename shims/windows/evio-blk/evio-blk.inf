@@ -9,7 +9,7 @@ Class=SCSIAdapter
 ClassGUID={4d36e97b-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderString%
 CatalogFile=evio-blk.cat
-DriverVer=12/27/2026, 2.0.0.0
+DriverVer=12/27/2026, 2.0.1.0
 PnpLockdown=1
 
 [DestinationDirs]

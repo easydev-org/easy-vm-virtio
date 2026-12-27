@@ -1571,6 +1571,38 @@ static void w_ctrl_get_display(uint32_t *width, uint32_t *height)
 	if (height) *height = h;
 }
 
+/* Phase G: forward VOLUME_ADD/REMOVE to the evio-blk StorPort miniport control device
+ * \??\EvioBlkCtl (IOCTLs 0x00222400 add / 0x00222404 remove; struct {u32 volume; u32 ro; u64
+ * sectors}). Returns 0 when the miniport accepted it, -19 when no evio-blk driver is bound. */
+static int32_t w_ctrl_volume(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add)
+{
+	UNICODE_STRING sym;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	NTSTATUS st;
+	uint64_t req[2];
+
+	RtlInitUnicodeString(&sym, L"\\??\\EvioBlkCtl");
+	InitializeObjectAttributes(&oa, &sym, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	st = ZwOpenFile(&h, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb,
+	    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+	if (!NT_SUCCESS(st))
+		return -19;
+	req[0] = (uint64_t)volume | ((uint64_t)(read_only ? 1 : 0) << 32);
+	req[1] = sectors;
+	memset(&iosb, 0, sizeof(iosb));
+	/* CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x900|(add?0:1), METHOD_BUFFERED=0, FILE_ANY_ACCESS=0) */
+	st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
+	    (0x22 << 16) | ((add ? 0x900 : 0x901) << 2), req, sizeof(req), req, sizeof(req));
+	ZwClose(h);
+	if (!NT_SUCCESS(st))
+		return -19;
+	ev_report("evio-blk: VOLUME_%s id=%u sectors=%llu\n", add ? "ADD" : "REMOVE",
+	    (unsigned)volume, (unsigned long long)sectors);
+	return 0;
+}
+
 static struct FileOpsTable sEvrpOps = {
 	NULL,
 	w_read_file, w_write_file, w_stat_file, w_list_dir, w_delete_file,
@@ -1720,6 +1752,7 @@ static void run_device(struct HalCtx *c, u16 did)
 					sEvioRpc = 0;
 				}
 				int32_t crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
+				evio_ctrl_set_hotplug(w_ctrl_volume, NULL);
 				ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
 				    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 			}
@@ -1826,6 +1859,7 @@ static int ev_try_evio_rpc(void)
 						ev_diag("EVRP_OVER_EVIO started\n");
 						ev_report("rpc server running on evio-channel\n");
 						int32_t crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
+				evio_ctrl_set_hotplug(w_ctrl_volume, NULL);
 						ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
 						    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 						return 1;

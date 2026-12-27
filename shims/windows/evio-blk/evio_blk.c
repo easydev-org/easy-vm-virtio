@@ -13,6 +13,9 @@
 #define EVIO_BLK_DEVICE_ID  0x1042
 #define EVIO_BLK_VENDOR_ID  0x1AF4
 
+static BOOLEAN evio_blk_ctl_created;
+
+
 /* ---- SCSI command handling ---- */
 
 static void put_be32(UCHAR *p, uint32_t v)
@@ -70,11 +73,24 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
     if (srb->CdbLength == 0)
         srb->CdbLength = 10;
     cdb = srb->Cdb;
-    op = (UCHAR)(cdb[0] & 0x1f);
+    /* Full opcode: READ/WRITE(10) are 0x28/0x2A, READ16/WRITE16 0x88/0x8A, REPORT LUNS 0xA0.
+     * Masking with 0x1f (group-code bits) mis-dispatched them to the wrong handlers. */
+    op = (UCHAR)cdb[0];
 
     if (!a->ready) {
         evio_blk_complete(a, srb, SRB_STATUS_NO_DEVICE, SCSISTAT_GOOD, 0);
         return TRUE;
+    }
+    {
+        UINT32 lun = (UINT32)srb->Lun;
+        UINT64 lun_sectors = 0;
+        UINT8 lun_ro = 0;
+        if (lun >= EVIO_BLK_MAX_LUNS || !evio_blk_hw_lun_present(a, lun, &lun_sectors, &lun_ro)) {
+            if (op != SCSIOP_REPORT_LUNS) {
+                evio_blk_complete(a, srb, SRB_STATUS_INVALID_LUN, SCSISTAT_GOOD, 0);
+                return TRUE;
+            }
+        }
     }
 
     switch (op) {
@@ -105,10 +121,37 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         return TRUE;
     }
 
+    case SCSIOP_REPORT_LUNS: {
+        UCHAR *buf = (UCHAR *)srb->DataBuffer;
+        ULONG need = srb->DataTransferLength;
+        UINT32 i, n = 0;
+        UCHAR out[8 + EVIO_BLK_MAX_LUNS * 8];
+        memset(out, 0, sizeof(out));
+        for (i = 0; i < EVIO_BLK_MAX_LUNS; i++) {
+            if (evio_blk_hw_lun_present(a, i, NULL, NULL)) {
+                /* single-level LUN: byte 0 = 0, byte 1 = LUN number */
+                out[8 + n * 8 + 1] = (UCHAR)i;
+                n++;
+            }
+        }
+        put_be32(out, n * 8);
+        if (buf == NULL || need == 0) {
+            evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
+            return TRUE;
+        }
+        if (need > 8 + n * 8) need = 8 + n * 8;
+        RtlCopyMemory(buf, out, need);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, need);
+        return TRUE;
+    }
+
     case SCSIOP_READ_CAPACITY: {
         UCHAR cap[8];
         UCHAR *buf = (UCHAR *)srb->DataBuffer;
-        uint64_t last = a->capacity_sectors ? a->capacity_sectors - 1 : 0;
+        UINT64 lun_sectors = a->capacity_sectors;
+        uint64_t last;
+        (void)evio_blk_hw_lun_present(a, (UINT32)srb->Lun, &lun_sectors, NULL);
+        last = lun_sectors ? lun_sectors - 1 : 0;
         if (buf == NULL || srb->DataTransferLength < 8) {
             evio_blk_complete(a, srb, SRB_STATUS_DATA_OVERRUN, SCSISTAT_GOOD, 0);
             return TRUE;
@@ -132,7 +175,11 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
             return TRUE;
         }
         memset(buf, 0, 32);
-        put_be64(buf, a->capacity_sectors ? a->capacity_sectors - 1 : 0);
+        {
+            UINT64 lun_sectors = a->capacity_sectors;
+            (void)evio_blk_hw_lun_present(a, (UINT32)srb->Lun, &lun_sectors, NULL);
+            put_be64(buf, lun_sectors ? lun_sectors - 1 : 0);
+        }
         put_be32(buf + 8, a->sector_size);
         evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 32);
         return TRUE;
@@ -192,7 +239,7 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         uint32_t n = ((uint32_t)cdb[7] << 8) | cdb[8];
         ULONG bytes = n * a->sector_size;
         if (bytes > srb->DataTransferLength) bytes = srb->DataTransferLength;
-        if (!evio_blk_hw_read(a, lba, srb->DataBuffer, bytes)) {
+        if (!evio_blk_hw_read_lun(a, (UINT32)srb->Lun, lba, srb->DataBuffer, bytes)) {
             evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
             return TRUE;
         }
@@ -205,7 +252,7 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         uint32_t n = get_be32(cdb + 10);
         ULONG bytes = n * a->sector_size;
         if (bytes > srb->DataTransferLength) bytes = srb->DataTransferLength;
-        if (!evio_blk_hw_read(a, lba, srb->DataBuffer, bytes)) {
+        if (!evio_blk_hw_read_lun(a, (UINT32)srb->Lun, lba, srb->DataBuffer, bytes)) {
             evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
             return TRUE;
         }
@@ -218,7 +265,7 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         uint32_t n = ((uint32_t)cdb[7] << 8) | cdb[8];
         ULONG bytes = n * a->sector_size;
         if (bytes > srb->DataTransferLength) bytes = srb->DataTransferLength;
-        if (!evio_blk_hw_write(a, lba, srb->DataBuffer, bytes)) {
+        if (!evio_blk_hw_write_lun(a, (UINT32)srb->Lun, lba, srb->DataBuffer, bytes)) {
             evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
             return TRUE;
         }
@@ -231,7 +278,7 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         uint32_t n = get_be32(cdb + 10);
         ULONG bytes = n * a->sector_size;
         if (bytes > srb->DataTransferLength) bytes = srb->DataTransferLength;
-        if (!evio_blk_hw_write(a, lba, srb->DataBuffer, bytes)) {
+        if (!evio_blk_hw_write_lun(a, (UINT32)srb->Lun, lba, srb->DataBuffer, bytes)) {
             evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
             return TRUE;
         }
@@ -241,7 +288,7 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 
     case SCSIOP_SYNCHRONIZE_CACHE:
     case SCSIOP_SYNCHRONIZE_CACHE16:
-        if (!evio_blk_hw_flush(a)) {
+        if (!evio_blk_hw_flush_lun(a, (UINT32)srb->Lun)) {
             evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
             return TRUE;
         }
@@ -267,6 +314,8 @@ static BOOLEAN evio_blk_hw_initialize(PVOID DeviceExtension)
     PEVIO_BLK_ADAPTER a = (PEVIO_BLK_ADAPTER)DeviceExtension;
     if (!NT_SUCCESS(evio_blk_hw_start(a, DeviceExtension, sBus, sSlot)))
         return FALSE;
+    /* NOTE: the control device is created from DriverEntry once the port driver is up; creating
+     * it inside HwInitialize can deadlock boot. */
     return TRUE;
 }
 
@@ -400,5 +449,9 @@ NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     init.HwFreeAdapterResources = evio_blk_hw_free_resources;
 
     len = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
+    /* Create the control device (\\Device\\EvioBlkCtl) after StorPortInitialize so the port
+     * driver is already initialised; it lives on its own driver object via IoCreateDriver. */
+    if (NT_SUCCESS((NTSTATUS)len))
+        evio_blk_ctl_create(DriverObject);
     return (NTSTATUS)len;
 }
