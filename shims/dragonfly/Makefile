@@ -11,5 +11,6 @@
 KMOD= evcore
 SRCS= evcore.c
 SRCS+= bus_if.h device_if.h pci_if.h
+SRCS+= channel_if.h mixer_if.h
 SRCS+= virtio_core_kmod.o
 .include <bsd.kmod.mk>
