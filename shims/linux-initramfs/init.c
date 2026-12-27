@@ -554,6 +554,19 @@ static int32_t vol_cb(uint32_t volume, uint64_t sectors, uint8_t read_only, uint
     if (add) g_vol_added = (int)volume; else g_vol_removed = (int)volume;
     return 0;
 }
+static volatile int g_port_added = -1;
+static volatile int g_port_removed = -1;
+static volatile unsigned g_port_mac0 = 0;
+static int32_t port_cb(uint32_t port, const uint8_t *mac, uint8_t add)
+{
+    if (add) {
+        g_port_added = (int)port;
+        if (mac) g_port_mac0 = ((unsigned)mac[0] << 16) | ((unsigned)mac[1] << 8) | (unsigned)mac[2];
+    } else {
+        g_port_removed = (int)port;
+    }
+    return 0;
+}
 
 int main(void) {
     mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
@@ -1019,6 +1032,63 @@ int main(void) {
         int vfd = open("/proc/cmdline", O_RDONLY);
         if (vfd >= 0) {
             char cb[512]; ssize_t cn = read(vfd, cb, sizeof(cb) - 1); close(vfd);
+            if (cn > 0 && cmdline_has(cb, "port_e2e=1")) {
+                if (pci_open(0x106a) < 0) { console_write("SHIM: port_e2e no evio-channel\n"); goto done; }
+                {
+                    const char *b = strrchr(pci_dir, '/');
+                    if (b) pci_unbind(b + 1);
+                }
+                {
+                    uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                    h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                }
+                struct BarMap bev;
+                for (int i = 0; i < 6; i++) bev.bases[i] = pci_bar_base[i];
+                if (evio_channel_init_pci(&HAL, &bev) != 0) { console_write("SHIM: port_e2e evio init fail\n"); goto done; }
+                evio_channel_connect(1);
+                for (int i = 0; i < 2000; i++) {
+                    evio_channel_poll();
+                    if (evio_channel_state() == 2) break;
+                    usleep(1000);
+                }
+                if (evio_channel_state() != 2) { console_write("SHIM: port_e2e evio connect fail\n"); goto done; }
+                evio_ctrl_set_hotplug(vol_cb, port_cb);
+                {
+                    int32_t crc = evio_ctrl_init(NULL, NULL);
+                    char l[128]; char *q = l;
+                    q = app(q, "SHIM: port_e2e ctrl init="); q = fmt_u64(q, (unsigned long long)(crc < 0 ? 0 : crc));
+                    q = app(q, " neg="); q = fmt_u64(q, (unsigned long long)evio_ctrl_negotiated());
+                    q = app(q, "\n"); *q = 0; console_write(l);
+                }
+                console_write("SHIM: port_e2e READY\n");
+                {
+                    int add_done = 0;
+                    for (int i = 0; i < 30000; i++) {
+                        evio_channel_poll();
+                        if (!add_done && g_port_added > 0) {
+                            char l[160]; char *q = l;
+                            q = app(q, "SHIM: port_e2e added="); q = fmt_u64(q, (unsigned long long)g_port_added);
+                            q = app(q, " mac0="); q = fmt_hex(q, (unsigned long long)g_port_mac0);
+                            q = app(q, "\n"); *q = 0; console_write(l);
+                            if (g_port_added == 1 && g_port_mac0 == 0x525400)
+                                console_write("SHIM: PORT_E2E PASS\n");
+                            else
+                                console_write("SHIM: PORT_E2E FAIL (mac/port)\n");
+                            add_done = 1;
+                        }
+                        if (add_done && g_port_removed == g_port_added) {
+                            char l[128]; char *q = l;
+                            q = app(q, "SHIM: port_e2e removed="); q = fmt_u64(q, (unsigned long long)g_port_removed);
+                            q = app(q, "\n"); *q = 0; console_write(l);
+                            console_write("SHIM: PORT_REMOVE_E2E PASS\n");
+                            break;
+                        }
+                        usleep(1000);
+                    }
+                }
+                evio_channel_shutdown();
+                goto done;
+            }
             if (cn > 0 && cmdline_has(cb, "vol_e2e=1")) {
                 struct BarMap bblk;
                 int binst;

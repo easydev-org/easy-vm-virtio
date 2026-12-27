@@ -1218,6 +1218,22 @@ static void evio_blk_remove(struct pci_dev *pdev)
 
 /* ---- real virtio-net net_device ---- */
 
+#define EVIO_NET_MAX_PORTS 8
+
+struct evio_net_dev;
+
+/* One evio-net port (Phase H): port 0 is the default NIC of the stable controller; ports
+ * 1..N are hot-added through the evio-channel control plane (PORT_ADD/PORT_REMOVE). All ports
+ * share the controller's single virtio-net instance; TX uses the shared transmit queue and the
+ * RX poll thread demultiplexes frames to the port whose MAC matches the destination. */
+struct evio_net_port {
+	struct evio_net_dev *dev;
+	struct net_device *ndev;
+	u32 id;
+	u8 mac[6];
+	int opened;
+};
+
 struct evio_net_dev {
 	struct pci_dev *pdev;
 	void __iomem *bar_va[EVCORE_BARS];
@@ -1225,6 +1241,7 @@ struct evio_net_dev {
 	struct HalTable hal;
 	struct evcore_hal_ctx hctx;
 	struct net_device *ndev;
+	struct evio_net_port *ports[EVIO_NET_MAX_PORTS];
 	int inst;
 	int inited;
 	int opened;
@@ -1233,14 +1250,15 @@ struct evio_net_dev {
 	spinlock_t lock;
 };
 
+static struct evio_net_dev *evio_net_active;
+
 static int evio_net_open(struct net_device *ndev)
 {
-	struct evio_net_dev *d = netdev_priv(ndev);
-	u8 mac[6];
+	struct evio_net_port *p = netdev_priv(ndev);
 
-	(void)d;
-	(void)mac;
-	d->opened = 1;
+	p->opened = 1;
+	if (p->dev)
+		p->dev->opened = 1;
 	netif_carrier_on(ndev);
 	netif_start_queue(ndev);
 	return 0;
@@ -1248,16 +1266,17 @@ static int evio_net_open(struct net_device *ndev)
 
 static int evio_net_stop(struct net_device *ndev)
 {
-	struct evio_net_dev *d = netdev_priv(ndev);
+	struct evio_net_port *p = netdev_priv(ndev);
 
-	d->opened = 0;
+	p->opened = 0;
 	netif_stop_queue(ndev);
 	return 0;
 }
 
 static netdev_tx_t evio_net_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
-	struct evio_net_dev *d = netdev_priv(ndev);
+	struct evio_net_port *p = netdev_priv(ndev);
+	struct evio_net_dev *d = p ? p->dev : NULL;
 	int len, rc;
 
 	if (!d || !d->inited) {
@@ -1294,10 +1313,24 @@ static const struct net_device_ops evio_net_ops = {
 	.ndo_set_rx_mode = evio_net_set_rx_mode,
 };
 
+static struct evio_net_port *evio_net_lookup_rx(struct evio_net_dev *d, const u8 *frame, int n)
+{
+	struct evio_net_port *fallback = d->ports[0];
+	int i;
+
+	if (n < 6)
+		return fallback;
+	for (i = 1; i < EVIO_NET_MAX_PORTS; i++) {
+		struct evio_net_port *p = d->ports[i];
+		if (p && memcmp(p->mac, frame, 6) == 0)
+			return p;
+	}
+	return fallback;
+}
+
 static int evio_net_thread(void *arg)
 {
 	struct evio_net_dev *d = arg;
-	struct net_device *ndev = d->ndev;
 	u8 *buf;
 	int n;
 
@@ -1305,25 +1338,30 @@ static int evio_net_thread(void *arg)
 	if (!buf)
 		return 0;
 	while (!kthread_should_stop() && !d->stop) {
-		if (d->opened) {
-			for (;;) {
-				struct sk_buff *skb;
-				n = virtio_net_rx_inst(d->inst, buf, 2048);
-				if (n <= 0)
-					break;
-				skb = dev_alloc_skb(n + 2);
-				if (!skb) {
-					ndev->stats.rx_dropped++;
-					continue;
-				}
-				skb_reserve(skb, 2);
-				skb_put_data(skb, buf, n);
-				skb->protocol = eth_type_trans(skb, ndev);
-				skb->dev = ndev;
-				ndev->stats.rx_packets++;
-				ndev->stats.rx_bytes += n;
-				netif_rx(skb);
+		for (;;) {
+			struct evio_net_port *p;
+			struct net_device *ndev;
+			struct sk_buff *skb;
+
+			n = virtio_net_rx_inst(d->inst, buf, 2048);
+			if (n <= 0)
+				break;
+			p = evio_net_lookup_rx(d, buf, n);
+			if (!p || !p->opened || !p->ndev)
+				continue;
+			ndev = p->ndev;
+			skb = dev_alloc_skb(n + 2);
+			if (!skb) {
+				ndev->stats.rx_dropped++;
+				continue;
 			}
+			skb_reserve(skb, 2);
+			skb_put_data(skb, buf, n);
+			skb->protocol = eth_type_trans(skb, ndev);
+			skb->dev = ndev;
+			ndev->stats.rx_packets++;
+			ndev->stats.rx_bytes += n;
+			netif_rx(skb);
 		}
 		schedule_timeout_interruptible(msecs_to_jiffies(2));
 	}
@@ -1331,24 +1369,89 @@ static int evio_net_thread(void *arg)
 	return 0;
 }
 
+/* Phase H: evio-channel control-plane callback for PORT_ADD / PORT_REMOVE. Creates or removes
+ * a net_device on the stable virtio-net controller (port 0 = default NIC). */
+static int32_t evio_net_ctrl_port(uint32_t port, const uint8_t *mac, uint8_t add)
+{
+	struct evio_net_dev *d = evio_net_active;
+	struct net_device *ndev;
+	struct evio_net_port *p;
+	int rc;
+
+	if (!d || !d->inited)
+		return -19;
+	if (port == 0 || port >= EVIO_NET_MAX_PORTS)
+		return -22;
+	if (add) {
+		if (!mac)
+			return -22;
+		if (d->ports[port])
+			return -17;
+		ndev = alloc_etherdev(sizeof(struct evio_net_port));
+		if (!ndev)
+			return -12;
+		p = netdev_priv(ndev);
+		memset(p, 0, sizeof(*p));
+		p->dev = d;
+		p->ndev = ndev;
+		p->id = port;
+		memcpy(p->mac, mac, 6);
+		eth_hw_addr_set(ndev, mac);
+		ndev->netdev_ops = &evio_net_ops;
+		ndev->min_mtu = 68;
+		ndev->max_mtu = 1500;
+		snprintf(ndev->name, IFNAMSIZ, "evio-net%d", (int)port);
+		SET_NETDEV_DEV(ndev, &d->pdev->dev);
+		rc = register_netdev(ndev);
+		if (rc) {
+			free_netdev(ndev);
+			return rc;
+		}
+		d->ports[port] = p;
+		dev_info(&d->pdev->dev, "evio-net: PORT_ADD id=%u mac=%pM -> %s\n",
+			 (unsigned)port, mac, ndev->name);
+		return 0;
+	}
+	p = d->ports[port];
+	if (!p)
+		return -2;
+	d->ports[port] = NULL;
+	dev_info(&d->pdev->dev, "evio-net: PORT_REMOVE id=%u\n", (unsigned)port);
+	if (p->ndev) {
+		unregister_netdev(p->ndev);
+		free_netdev(p->ndev);
+	}
+	return 0;
+}
+
 static int evio_net_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct evio_net_dev *d;
+	struct evio_net_port *p;
 	struct net_device *ndev;
 	struct BarMap bars;
 	u8 mac[6];
 	int rc, inst, i;
 
 	(void)id;
-	ndev = alloc_etherdev(sizeof(struct evio_net_dev));
-	if (!ndev)
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
 		return -ENOMEM;
-	d = netdev_priv(ndev);
-	memset(d, 0, sizeof(*d));
 	d->pdev = pdev;
 	d->hctx.pdev = pdev;
 	d->inst = -1;
+	ndev = alloc_etherdev(sizeof(struct evio_net_port));
+	if (!ndev) {
+		kfree(d);
+		return -ENOMEM;
+	}
+	p = netdev_priv(ndev);
+	memset(p, 0, sizeof(*p));
+	p->dev = d;
+	p->ndev = ndev;
+	p->id = 0;
 	d->ndev = ndev;
+	d->ports[0] = p;
 	rc = pci_enable_device(pdev);
 	if (rc)
 		goto err_ndev;
@@ -1412,8 +1515,11 @@ static int evio_net_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	if (virtio_net_mac_inst(inst, mac) == 0 && is_valid_ether_addr(mac))
 		eth_hw_addr_set(ndev, mac);
-	else
+	else {
 		eth_hw_addr_random(ndev);
+		memcpy(mac, ndev->dev_addr, 6);
+	}
+	memcpy(p->mac, mac, 6);
 	ndev->netdev_ops = &evio_net_ops;
 	ndev->min_mtu = 68;
 	ndev->max_mtu = 1500;
@@ -1423,6 +1529,7 @@ static int evio_net_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (rc)
 		goto err_net;
 	d->inited = 1;
+	evio_net_active = d;
 	dev_set_drvdata(&pdev->dev, d);
 	d->stop = 0;
 	d->poll_thread = kthread_create_on_node(evio_net_thread, d, NUMA_NO_NODE, "evio-net");
@@ -1452,6 +1559,7 @@ err_unmap:
 	pci_disable_device(pdev);
 err_ndev:
 	free_netdev(ndev);
+	kfree(d);
 	return rc;
 }
 
@@ -1462,15 +1570,24 @@ static void evio_net_remove(struct pci_dev *pdev)
 
 	if (!d)
 		return;
+	if (evio_net_active == d)
+		evio_net_active = NULL;
 	d->stop = 1;
 	if (d->poll_thread) {
 		kthread_stop(d->poll_thread);
 		d->poll_thread = NULL;
 	}
-	if (d->ndev) {
-		unregister_netdev(d->ndev);
-		/* d lives inside ndev->priv; free_netdev below */
+	for (i = 0; i < EVIO_NET_MAX_PORTS; i++) {
+		struct evio_net_port *p = d->ports[i];
+		if (!p)
+			continue;
+		d->ports[i] = NULL;
+		if (p->ndev) {
+			unregister_netdev(p->ndev);
+			free_netdev(p->ndev);
+		}
 	}
+	d->ndev = NULL;
 	if (d->inst >= 0) {
 		virtio_net_shutdown_inst(d->inst);
 		d->inst = -1;
@@ -1486,8 +1603,7 @@ static void evio_net_remove(struct pci_dev *pdev)
 		pci_release_selected_regions(pdev, d->bars_requested);
 	pci_clear_master(pdev);
 	pci_disable_device(pdev);
-	if (d->ndev)
-		free_netdev(d->ndev);
+	kfree(d);
 }
 
 
@@ -1645,7 +1761,7 @@ static int evio_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	{
 		int32_t crc = evio_ctrl_init(NULL, NULL);
-		evio_ctrl_set_hotplug(evio_blk_ctrl_volume, NULL);
+		evio_ctrl_set_hotplug(evio_blk_ctrl_volume, evio_net_ctrl_port);
 		dev_info(&pdev->dev, "evio-ctrl: init=%d negotiated=%d caps=%x\n",
 		    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 	}
