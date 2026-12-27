@@ -73,6 +73,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <dev/wscons/wsksymdef.h>
 #include <dev/wscons/wsksymvar.h>
 #include <dev/wscons/wskbdvar.h>
+#include <dev/audio/audio_if.h>
 
 #include <arch/x86/include/cpu.h>
 
@@ -100,6 +101,8 @@ struct evcore_bar {
 	void *va;
 };
 
+struct evcore_snd_state;
+
 struct evcore_softc {
 	device_t dev;
 	struct pci_attach_args pa;
@@ -125,6 +128,8 @@ struct evcore_softc {
 	volatile int input_done;
 	int gpu_mode;
 	int snd_mode;
+	struct evcore_snd_state *snd_ss;
+	device_t snd_pdev;
 	int evio_mode;
 	int rpc_evio;
 	int rng_mode;
@@ -1974,6 +1979,548 @@ evcore_input_attach(struct evcore_softc *sc)
 	return (0);
 }
 
+/* ---- native virtio-snd -> audio(4) ---- */
+
+struct evcore_snd_state {
+	struct evcore_softc *sc;
+	int stream_id;
+	kmutex_t lock;		/* audio thread lock */
+	kmutex_t st_lock;	/* our state lock */
+	kcondvar_t cv;
+	kmutex_t intr_lock;
+	kmutex_t vio_lock;
+	void *start;
+	void *end;
+	int blksize;
+	void (*intr)(void *);
+	void *intrarg;
+	u_int rate;
+	u_int channels;
+	u_int fmt_code;
+	u_int rate_code;
+	u_int pos;
+	u_int swvol;
+	volatile int running;
+	volatile int stop;
+	lwp_t *lwp;
+	int done;
+	uint8_t *tmp;
+};
+
+/* Pseudo parent device providing the "audiobus" interface attribute so that
+ * audio_attach_mi() can match the `audio* at audiobus?' cfdata. */
+static const struct cfiattrdata evcore_audiobus_iattrdata = {
+	"audiobus", 0, {
+		{ NULL, NULL, 0 }
+	}
+};
+static const struct cfiattrdata * const evcore_snd_attrs[] = {
+	&evcore_audiobus_iattrdata, NULL
+};
+CFDRIVER_DECL(evcore_snd, DV_DULL, evcore_snd_attrs);
+
+static int
+evcore_snd_match(device_t parent, cfdata_t cf, void *aux)
+{
+	(void)parent; (void)cf; (void)aux;
+	return (1);
+}
+
+static void
+evcore_snd_attach_pdev(device_t parent, device_t self, void *aux)
+{
+	(void)parent; (void)self; (void)aux;
+}
+
+static int
+evcore_snd_detach_pdev(device_t self, int flags)
+{
+	(void)self; (void)flags;
+	return (0);
+}
+
+CFATTACH_DECL3_NEW(evcore_snd, 0, evcore_snd_match, evcore_snd_attach_pdev,
+    evcore_snd_detach_pdev, NULL, NULL, NULL, 0);
+
+static struct cfdata evcore_snd_cfdata;
+
+static u_int
+evsnd_rate_code(u_int rate)
+{
+	switch (rate) {
+	case 8000: return (1);
+	case 11025: return (2);
+	case 16000: return (3);
+	case 22050: return (4);
+	case 32000: return (5);
+	case 44100: return (6);
+	case 48000: return (7);
+	case 96000: return (10);
+	default: return (7);
+	}
+}
+
+static u_int
+evsnd_fmt_code(u_int enc, u_int precision)
+{
+	if (enc != AUDIO_ENCODING_SLINEAR_LE && enc != AUDIO_ENCODING_SLINEAR_NE)
+		return (5);
+	switch (precision) {
+	case 8: return (3);
+	case 16: return (5);
+	case 32: return (17);
+	default: return (5);
+	}
+}
+
+static const struct audio_format evsnd_formats[] = {
+	{
+		.mode = AUMODE_PLAY,
+		.encoding = AUDIO_ENCODING_SLINEAR_LE,
+		.validbits = 16,
+		.precision = 16,
+		.channels = 2,
+		.channel_mask = AUFMT_STEREO,
+		.frequency_type = 1,
+		.frequency = { 48000 },
+	},
+};
+
+static int
+evsnd_query_format(void *opaque, audio_format_query_t *afp)
+{
+	(void)opaque;
+	return (audio_query_format(evsnd_formats,
+	    __arraycount(evsnd_formats), afp));
+}
+
+static int
+evsnd_set_format(void *opaque, int setmode,
+    const audio_params_t *play, const audio_params_t *rec,
+    audio_filter_reg_t *pfil, audio_filter_reg_t *rfil)
+{
+	struct evcore_snd_state *ss = opaque;
+
+	(void)setmode; (void)rec; (void)rfil;
+	if (play != NULL) {
+		ss->rate = play->sample_rate;
+		ss->channels = play->channels;
+		ss->fmt_code = evsnd_fmt_code(play->encoding, play->precision);
+		ss->rate_code = evsnd_rate_code(play->sample_rate);
+	}
+	if (pfil != NULL) {
+		pfil->codec = NULL;
+		pfil->context = NULL;
+	}
+	return (0);
+}
+
+static int
+evsnd_round_blocksize(void *opaque, int blksize, int mode,
+    const audio_params_t *param)
+{
+	(void)opaque; (void)mode; (void)param;
+	if (blksize > 7680)
+		blksize = 7680;
+	blksize &= ~3;
+	if (blksize < 64)
+		blksize = 64;
+	return (blksize);
+}
+
+static int
+evsnd_commit_settings(void *opaque)
+{
+	(void)opaque;
+	return (0);
+}
+
+static int
+evsnd_halt_output(void *opaque)
+{
+	struct evcore_snd_state *ss = opaque;
+
+	mutex_enter(&ss->st_lock);
+	ss->running = 0;
+	cv_broadcast(&ss->cv);
+	mutex_exit(&ss->st_lock);
+	mutex_enter(&ss->vio_lock);
+	(void)virtio_snd_pcm_start(ss->stream_id, 0);
+	mutex_exit(&ss->vio_lock);
+	return (0);
+}
+
+static int
+evsnd_halt_input(void *opaque)
+{
+	(void)opaque;
+	return (0);
+}
+
+static int
+evsnd_getdev(void *opaque, struct audio_device *ret)
+{
+	(void)opaque;
+	strlcpy(ret->name, "Easy Hypervisor virtio-snd", sizeof(ret->name));
+	strlcpy(ret->version, osrelease, sizeof(ret->version));
+	strlcpy(ret->config, "virtio-snd", sizeof(ret->config));
+	return (0);
+}
+
+static int
+evsnd_set_port(void *opaque, mixer_ctrl_t *mc)
+{
+	struct evcore_snd_state *ss = opaque;
+
+	if (mc->dev == 2) {
+		if (mc->un.value.num_channels != 1)
+			return (EINVAL);
+		ss->swvol = mc->un.value.level[AUDIO_MIXER_LEVEL_MONO];
+		return (0);
+	}
+	return (ENXIO);
+}
+
+static int
+evsnd_get_port(void *opaque, mixer_ctrl_t *mc)
+{
+	struct evcore_snd_state *ss = opaque;
+
+	if (mc->dev == 2) {
+		if (mc->un.value.num_channels != 1)
+			return (EINVAL);
+		mc->un.value.level[AUDIO_MIXER_LEVEL_MONO] = ss->swvol;
+		return (0);
+	}
+	return (ENXIO);
+}
+
+static int
+evsnd_query_devinfo(void *opaque, mixer_devinfo_t *di)
+{
+	struct evcore_snd_state *ss = opaque;
+
+	(void)ss;
+	switch (di->index) {
+	case 0: /* output class */
+		di->mixer_class = 0;
+		strcpy(di->label.name, AudioCoutputs);
+		di->type = AUDIO_MIXER_CLASS;
+		di->next = di->prev = AUDIO_MIXER_LAST;
+		return (0);
+	case 2: /* output master volume */
+		di->mixer_class = 0;
+		strcpy(di->label.name, AudioNmaster);
+		di->type = AUDIO_MIXER_VALUE;
+		di->next = di->prev = AUDIO_MIXER_LAST;
+		di->un.v.num_channels = 1;
+		strcpy(di->un.v.units.name, AudioNvolume);
+		return (0);
+	}
+	return (ENXIO);
+}
+
+static void *
+evsnd_allocm(void *opaque, int direction, size_t size)
+{
+	(void)opaque; (void)direction;
+	return (kmem_alloc(size, KM_SLEEP));
+}
+
+static void
+evsnd_freem(void *opaque, void *addr, size_t size)
+{
+	(void)opaque;
+	if (addr != NULL)
+		kmem_free(addr, size);
+}
+
+static size_t
+evsnd_round_buffersize(void *opaque, int direction, size_t size)
+{
+	(void)opaque; (void)direction;
+	return (size);
+}
+
+static int
+evsnd_get_props(void *opaque)
+{
+	(void)opaque;
+	return (AUDIO_PROP_PLAYBACK);
+}
+
+static void
+evsnd_get_locks(void *opaque, kmutex_t **intr, kmutex_t **thread)
+{
+	struct evcore_snd_state *ss = opaque;
+
+	*intr = &ss->intr_lock;
+	*thread = &ss->lock;
+}
+
+static void
+evsnd_thread(void *arg)
+{
+	struct evcore_snd_state *ss = arg;
+	u_int ring_bytes, frame_bytes;
+	int blksize, ms;
+
+	while (1) {
+		mutex_enter(&ss->st_lock);
+		while (!ss->running && !ss->stop)
+			cv_wait(&ss->cv, &ss->st_lock);
+		if (ss->stop) {
+			mutex_exit(&ss->st_lock);
+			break;
+		}
+		blksize = ss->blksize;
+		ring_bytes = (u_int)((uint8_t *)ss->end -
+		    (uint8_t *)ss->start);
+		if (blksize <= 0 || blksize > 32768 ||
+		    (u_int)blksize > ring_bytes) {
+			mutex_exit(&ss->st_lock);
+			kpause("evsndw", false, mstohz(1), NULL);
+			continue;
+		}
+		if (ss->pos + (u_int)blksize > ring_bytes)
+			ss->pos = 0;
+		memcpy(ss->tmp, (uint8_t *)ss->start + ss->pos,
+		    (size_t)blksize);
+		ss->pos += (u_int)blksize;
+		if (ss->pos >= ring_bytes)
+			ss->pos = 0;
+		mutex_exit(&ss->st_lock);
+
+		mutex_enter(&ss->vio_lock);
+		(void)virtio_snd_pcm_write(ss->stream_id, ss->tmp,
+		    (size_t)blksize);
+		mutex_exit(&ss->vio_lock);
+
+		mutex_enter(&ss->intr_lock);
+		if (ss->intr != NULL)
+			ss->intr(ss->intrarg);
+		mutex_exit(&ss->intr_lock);
+
+		frame_bytes = ss->channels * 2;
+		if (frame_bytes == 0)
+			frame_bytes = 4;
+		if (ss->rate == 0)
+			ss->rate = 48000;
+		ms = (int)((uint64_t)blksize * 1000ULL /
+		    ((uint64_t)frame_bytes * ss->rate));
+		kpause("evsnd", false, MAX(1, mstohz(ms)), NULL);
+	}
+	ss->done = 1;
+	ss->lwp = NULL;
+	kthread_exit(0);
+}
+
+static int
+evsnd_trigger_output(void *opaque, void *start, void *end, int blksize,
+    void (*intr)(void *), void *intrarg, const audio_params_t *param)
+{
+	struct evcore_snd_state *ss = opaque;
+	u_int buffer_bytes;
+	int rc;
+
+	ss->start = start;
+	ss->end = end;
+	ss->blksize = blksize;
+	ss->intr = intr;
+	ss->intrarg = intrarg;
+	if (param != NULL) {
+		ss->rate = param->sample_rate;
+		ss->channels = param->channels;
+		ss->fmt_code = evsnd_fmt_code(param->encoding,
+		    param->precision);
+		ss->rate_code = evsnd_rate_code(param->sample_rate);
+	}
+	buffer_bytes = (u_int)((uint8_t *)end - (uint8_t *)start);
+	if (ss->lwp == NULL) {
+		ss->done = 0;
+		rc = kthread_create(PRI_NONE, 0, NULL, evsnd_thread, ss,
+		    &ss->lwp, "evsnd");
+		if (rc != 0) {
+			printf("evcore: kthread_create(evsnd) failed %d\n", rc);
+			return (ENOMEM);
+		}
+	}
+	mutex_enter(&ss->vio_lock);
+	rc = virtio_snd_pcm_setup(ss->stream_id, buffer_bytes,
+	    (u_int)blksize, (u_char)ss->channels, (u_char)ss->fmt_code,
+	    (u_char)ss->rate_code);
+	if (rc == 0)
+		rc = virtio_snd_pcm_start(ss->stream_id, 1);
+	mutex_exit(&ss->vio_lock);
+	if (rc != 0)
+		return (EIO);
+	mutex_enter(&ss->st_lock);
+	ss->pos = 0;
+	ss->running = 1;
+	cv_broadcast(&ss->cv);
+	mutex_exit(&ss->st_lock);
+	return (0);
+}
+
+static int
+evsnd_trigger_input(void *opaque, void *start, void *end, int blksize,
+    void (*intr)(void *), void *intrarg, const audio_params_t *param)
+{
+	(void)opaque; (void)start; (void)end; (void)blksize;
+	(void)intr; (void)intrarg; (void)param;
+	return (EINVAL);
+}
+
+static const struct audio_hw_if evsnd_hw_if = {
+	.query_format = evsnd_query_format,
+	.set_format = evsnd_set_format,
+	.round_blocksize = evsnd_round_blocksize,
+	.commit_settings = evsnd_commit_settings,
+	.halt_output = evsnd_halt_output,
+	.halt_input = evsnd_halt_input,
+	.getdev = evsnd_getdev,
+	.set_port = evsnd_set_port,
+	.get_port = evsnd_get_port,
+	.query_devinfo = evsnd_query_devinfo,
+	.allocm = evsnd_allocm,
+	.freem = evsnd_freem,
+	.round_buffersize = evsnd_round_buffersize,
+	.get_props = evsnd_get_props,
+	.trigger_output = evsnd_trigger_output,
+	.trigger_input = evsnd_trigger_input,
+	.get_locks = evsnd_get_locks,
+};
+
+static int
+evcore_snd_init_pseudo(void)
+{
+	int error;
+
+	error = config_cfdriver_attach(&evcore_snd_cd);
+	if (error != 0)
+		return (error);
+	error = config_cfattach_attach(evcore_snd_cd.cd_name,
+	    &evcore_snd_ca);
+	if (error != 0) {
+		config_cfdriver_detach(&evcore_snd_cd);
+		return (error);
+	}
+	return (0);
+}
+
+static void
+evcore_snd_fini_pseudo(void)
+{
+	(void)config_cfattach_detach(evcore_snd_cd.cd_name, &evcore_snd_ca);
+	(void)config_cfdriver_detach(&evcore_snd_cd);
+}
+
+static int
+evcore_snd_attach(struct evcore_softc *sc, struct BarMap *bars)
+{
+	struct evcore_snd_state *ss;
+	uint32_t streams = 0, feats = 0, chmin = 0, chmax = 0;
+	uint64_t formats = 0, rates = 0;
+	uint8_t dir = 0;
+	device_t adev;
+	u_int i;
+	int found = 0;
+
+	if (virtio_snd_init_pci(&sc->hal, bars) != 0)
+		return (-1);
+	virtio_snd_counts(NULL, &streams, NULL, NULL);
+	for (i = 0; i < streams && i < 8; i++) {
+		dir = 0;
+		if (virtio_snd_pcm_info(i, &dir, &feats, &formats, &rates,
+		    (uint8_t *)&chmin, (uint8_t *)&chmax) == 0 && dir == 0) {
+			found = 1;
+			break;
+		}
+	}
+	if (!found) {
+		virtio_snd_shutdown();
+		return (-1);
+	}
+	ss = kmem_zalloc(sizeof(*ss), KM_SLEEP);
+	ss->sc = sc;
+	ss->stream_id = (int)i;
+	ss->rate = 48000;
+	ss->channels = 2;
+	ss->fmt_code = 5;
+	ss->rate_code = 7;
+	ss->swvol = 255;
+	mutex_init(&ss->lock, MUTEX_DEFAULT, IPL_NONE);
+	mutex_init(&ss->st_lock, MUTEX_DEFAULT, IPL_NONE);
+	mutex_init(&ss->intr_lock, MUTEX_DEFAULT, IPL_SOFTCLOCK);
+	mutex_init(&ss->vio_lock, MUTEX_DEFAULT, IPL_NONE);
+	cv_init(&ss->cv, "evsnd");
+	ss->tmp = kmem_alloc(32768, KM_SLEEP);
+	sc->snd_ss = ss;
+
+	memset(&evcore_snd_cfdata, 0, sizeof(evcore_snd_cfdata));
+	evcore_snd_cfdata.cf_name = evcore_snd_cd.cd_name;
+	evcore_snd_cfdata.cf_atname = evcore_snd_cd.cd_name;
+	evcore_snd_cfdata.cf_unit = 0;
+	evcore_snd_cfdata.cf_fstate = FSTATE_STAR;
+	sc->snd_pdev = config_attach_pseudo_acquire(&evcore_snd_cfdata,
+	    sc);
+	if (sc->snd_pdev == NULL) {
+		printf("evcore: cannot attach evcore_snd pseudo device\n");
+		goto bad;
+	}
+	KERNEL_LOCK(1, NULL);
+	adev = audio_attach_mi(&evsnd_hw_if, ss, sc->snd_pdev);
+	KERNEL_UNLOCK_ONE(NULL);
+	if (adev == NULL) {
+		printf("evcore: audio_attach_mi failed\n");
+		goto bad;
+	}
+	printf("evcore: virtio-snd registered as audio(4) device (%s)\n",
+	    device_xname(adev));
+	return (0);
+
+bad:
+	sc->snd_ss = NULL;
+	if (ss->tmp != NULL)
+		kmem_free(ss->tmp, 32768);
+	cv_destroy(&ss->cv);
+	mutex_destroy(&ss->vio_lock);
+	mutex_destroy(&ss->intr_lock);
+	mutex_destroy(&ss->st_lock);
+	mutex_destroy(&ss->lock);
+	kmem_free(ss, sizeof(*ss));
+	virtio_snd_shutdown();
+	return (-1);
+}
+
+static void
+evcore_snd_detach(struct evcore_softc *sc)
+{
+	struct evcore_snd_state *ss = sc->snd_ss;
+
+	if (!sc->snd_mode || ss == NULL)
+		return;
+	mutex_enter(&ss->st_lock);
+	ss->running = 0;
+	ss->stop = 1;
+	cv_broadcast(&ss->cv);
+	mutex_exit(&ss->st_lock);
+	while (!ss->done && ss->lwp != NULL)
+		kpause("evsndw", false, mstohz(1), NULL);
+	(void)virtio_snd_pcm_start(ss->stream_id, 0);
+	(void)virtio_snd_pcm_release(ss->stream_id);
+	virtio_snd_shutdown();
+	if (ss->tmp != NULL)
+		kmem_free(ss->tmp, 32768);
+	cv_destroy(&ss->cv);
+	mutex_destroy(&ss->vio_lock);
+	mutex_destroy(&ss->intr_lock);
+	mutex_destroy(&ss->lock);
+	kmem_free(ss, sizeof(*ss));
+	sc->snd_ss = NULL;
+	sc->snd_mode = 0;
+}
+
 static void
 evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 {
@@ -2238,6 +2785,11 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		printf("evcore: snd streams=%u dir=%u setup=%d play=%d\n",
 		    t.streams, t.direction, t.setup_rc, t.play_rc);
 		printf(t.pass ? "evcore: SND_TEST PASS\n" : "evcore: SND_TEST FAIL\n");
+		if (evcore_snd_attach(sc, &bars) == 0) {
+			sc->attached = 1;
+			sc->snd_mode = 1;
+			return;
+		}
 		ev_unmap_bars(sc);
 		if (sc->dmamap != NULL)
 			bus_dmamap_destroy(sc->dmat, sc->dmamap);
@@ -2428,6 +2980,11 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			evio_blk_devsw_fini();
 			return (EIO);
 		}
+		if (evcore_snd_init_pseudo() != 0) {
+			evio_net_if_fini();
+			evio_blk_devsw_fini();
+			return (EIO);
+		}
 		found = 1;
 		mutex_init(&evcore_dma_lock, MUTEX_DEFAULT, IPL_NONE);
 		evcore_release_native();
@@ -2498,6 +3055,8 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 	case MODULE_CMD_FINI:
 		if (!found)
 			return (ENOENT);
+		if (evcore_sc.snd_mode)
+			evcore_snd_detach(&evcore_sc);
 		if (evio_blk_have) {
 			evio_blk_detach(&evio_blk_sc);
 			evio_blk_have = 0;
@@ -2558,6 +3117,7 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 		mutex_destroy(&evcore_dma_lock);
 		evio_blk_devsw_fini();
 		evio_net_if_fini();
+		evcore_snd_fini_pseudo();
 		found = 0;
 		return (0);
 	default:
