@@ -1458,6 +1458,27 @@ evcore_balloon_loop(void *arg)
 	thread_exit();
 }
 
+/*
+ * newproc(defaultcid) calls contract_ctor(), which dereferences ttolwp(curthread);
+ * the ddi_attach() thread has no LWP.  Create the balloon process from a syscid
+ * kernel process first (that path creates an LWP), which then spawns the
+ * user-class process and keeps its process contract alive.
+ */
+static void
+evcore_balloon_bootstrap(void *arg)
+{
+	int error;
+
+	error = newproc((void (*)())evcore_balloon_loop, (caddr_t)arg,
+	    defaultcid, minclsyspri, NULL, 0);
+	if (error != 0) {
+		cmn_err(CE_WARN, "evcore: newproc(balloon) failed %d", error);
+		exit(CLD_EXITED, 1);
+	}
+	for (;;)
+		delay(drv_usectohz(1000000));
+}
+
 /* ---- polling taskq ---- */
 
 /*
@@ -1882,7 +1903,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 
 			st->balloon_stop = 0;
 			st->balloon_npages = 0;
-			perr = newproc((void (*)())evcore_balloon_loop, (caddr_t)st,
+			perr = newproc((void (*)())evcore_balloon_bootstrap, (caddr_t)st,
 			    syscid, minclsyspri, NULL, 0);
 			if (perr == 0) {
 				dev_err(dip, CE_NOTE, "virtio-balloon registered as native balloon device");
