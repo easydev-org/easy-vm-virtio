@@ -17,7 +17,7 @@ FLAGS=(--target=x86_64-pc-windows-msvc -I. -I.. -I"$WDK_INC" -I../../common
 	-D_WIN32_WINNT=0x0a00 -DNTDDI_VERSION=0x0A000000 -D_WIN64 -DAMD64 -D_AMD64_
 	-D_KERNEL_MODE -DDBG=0 -fno-exceptions -fno-rtti -fno-stack-protector
 	-mno-red-zone -fms-extensions -fms-compatibility -fdelayed-template-parsing
-	-Wno-everything -std=c17 -DEVIO_BLK_TRACE)
+	-Wno-everything -std=c17)
 
 clang-cl "${FLAGS[@]}" -c evio_blk.c -Fo evio_blk.obj
 clang-cl "${FLAGS[@]}" -c evio_blk_hw.c -Fo evio_blk_hw.obj

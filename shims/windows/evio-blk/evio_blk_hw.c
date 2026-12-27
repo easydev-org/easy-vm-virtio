@@ -1,10 +1,14 @@
 /* evio_blk_hw.c - HalTable + BAR/DMA glue for evio_blk.sys (StorPort miniport). */
 #include <ntddk.h>
+unsigned char __inbyte(unsigned short);
+void __outbyte(unsigned short, unsigned char);
 #include <storport.h>
 
 #include <stdint.h>
 #include <stddef.h>
 #include "evio_blk_hw.h"
+
+extern void evio_blk_hw_trace_dbg(const char *s);
 
 static PEVIO_BLK_ADAPTER g_evio_blk_adapter;
 
@@ -173,8 +177,12 @@ static void h_mmio_write32(void *ctx, size_t a, uint32_t v) { (void)ctx; *(volat
 /* StorPortGetBusData has no offset argument: refresh the 256-byte config snapshot. */
 static void evio_blk_cfg_refresh(EVIO_BLK_ADAPTER *a)
 {
-    StorPortGetBusData(a->StorExt, PCIConfiguration, a->Bus, a->Slot, a->cfg, 256);
+    ULONG got;
+    memset(a->cfg, 0, sizeof(a->cfg));
+    got = StorPortGetBusData(a->StorExt, PCIConfiguration, a->Bus, a->Slot, a->cfg, 256);
+    (void)got;
 }
+
 
 static uint32_t h_pci_read_config(void *ctx, uint16_t off, uint8_t len)
 {
@@ -202,6 +210,17 @@ static int h_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
     (void)ctx; (void)align;
     if (len == 0) return 0;
     size = (len + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+    {
+        EVIO_BLK_ADAPTER *a = (EVIO_BLK_ADAPTER *)ctx;
+        if (a && a->uncached_va && a->uncached_used + size <= a->uncached_len) {
+            out->virt = (uint8_t *)a->uncached_va + a->uncached_used;
+            out->dma = a->uncached_pa + a->uncached_used;
+            out->len = size;
+            a->uncached_used += (ULONG)((size + 15) & ~(size_t)15);
+            memset(out->virt, 0, size);
+            return 1;
+        }
+    }
     hi.QuadPart = 0xFFFFFFFFULL;
     virt = MmAllocateContiguousMemory(size, hi);
     if (virt == NULL) return 0;
@@ -216,8 +235,13 @@ static int h_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
 
 static void h_dma_free(void *ctx, const struct DmaBuf *b)
 {
-    (void)ctx;
-    if (b && b->virt) MmFreeContiguousMemory(b->virt);
+    EVIO_BLK_ADAPTER *a = (EVIO_BLK_ADAPTER *)ctx;
+    if (!b || !b->virt) return;
+    if (a && a->uncached_va &&
+        (uint8_t *)b->virt >= (uint8_t *)a->uncached_va &&
+        (uint8_t *)b->virt < (uint8_t *)a->uncached_va + a->uncached_len)
+        return; /* pool memory, not individually freed */
+    MmFreeContiguousMemory(b->virt);
 }
 
 static void h_dma_sync(void *ctx, const struct DmaBuf *b) { (void)ctx; (void)b; }
@@ -241,55 +265,20 @@ static void map_bars(EVIO_BLK_ADAPTER *a)
 {
     int i;
     memset(&a->barmap, 0, sizeof(a->barmap));
-    for (i = 0; i < 6; i++) {
-        uint32_t lo = 0, hi = 0, mask_lo = 0, cmd = 0;
-        uint64_t base, size, mask;
-        UCHAR type;
-        int is64;
-        STOR_PHYSICAL_ADDRESS pa;
+    for (i = 0; i < a->n_ranges && i < 6; i++) {
+        uint64_t base = a->range_start[i];
+        uint64_t size = a->range_len[i];
+        PHYSICAL_ADDRESS pa;
         PVOID va;
-
-        evio_blk_cfg_refresh(a);
-        memcpy(&lo, &a->cfg[0x10 + i * 4], 4);
-        if (lo == 0 || lo == 0xffffffffu) continue;
-        if (lo & 1) continue;
-        type = (UCHAR)((lo >> 1) & 3);
-        if (type == 1) continue;
-        is64 = (type == 2);
-        memcpy(&hi, &a->cfg[0x14 + i * 4], 4);
-        base = (uint64_t)(lo & ~0xfu) | ((uint64_t)hi << 32);
-
-        memcpy(&cmd, &a->cfg[4], 2);
-        {
-            uint32_t w = 0xffffffffu;
-            StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &w, 4, 2);
-            StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &w, (ULONG)(0x10 + i * 4), 4);
-            if (is64)
-                StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &w, (ULONG)(0x14 + i * 4), 4);
-            evio_blk_cfg_refresh(a);
-            memcpy(&mask_lo, &a->cfg[0x10 + i * 4], 4);
-            StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &lo, (ULONG)(0x10 + i * 4), 4);
-            if (is64)
-                StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &hi, (ULONG)(0x14 + i * 4), 4);
-            StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &cmd, 4, 2);
-        }
-        mask = (uint64_t)(mask_lo & ~0xfu);
-        if (mask == 0 || (mask & 0xf) != 0) continue;
-        size = (~mask) + 1;
-        if (size < PAGE_SIZE || size > 0x10000000ULL) continue;
-
+        if (base == 0 || size == 0)
+            continue;
         pa.QuadPart = (LONGLONG)base;
         va = MmMapIoSpace(pa, (SIZE_T)size, MmNonCached);
-        if (!va) continue;
+        if (!va)
+            continue;
         a->bars[i] = va;
         a->bar_sizes[i] = (ULONG)size;
         a->barmap.bases[i] = (size_t)va;
-        if (is64 && i < 5) {
-            a->bars[i + 1] = va;
-            a->bar_sizes[i + 1] = (ULONG)size;
-            a->barmap.bases[i + 1] = (size_t)va;
-            i++;
-        }
     }
 }
 
@@ -297,6 +286,7 @@ NTSTATUS evio_blk_hw_start(PEVIO_BLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG
 {
     uint16_t cmd = 0;
     int32_t rc;
+    evio_blk_hw_trace_dbg("hw_start enter\r\n");
 
     a->StorExt = stor_ext;
     a->Bus = bus;
@@ -304,6 +294,7 @@ NTSTATUS evio_blk_hw_start(PEVIO_BLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG
     a->virtio_inst = -1;
 
     map_bars(a);
+    evio_blk_hw_trace_dbg("hw_start mapped bars\r\n");
     evio_blk_cfg_refresh(a);
     memcpy(&cmd, &a->cfg[4], 2);
     cmd |= 0x6;
@@ -328,14 +319,18 @@ NTSTATUS evio_blk_hw_start(PEVIO_BLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG
     a->hal.page_size = h_page_size;
     a->hal.log = h_log;
 
+    evio_blk_hw_trace_dbg("hw_start map_bars done\r\n");
     a->virtio_inst = virtio_blk_alloc_inst();
-    if (a->virtio_inst < 0) return STATUS_UNSUCCESSFUL;
+    if (a->virtio_inst < 0) { evio_blk_hw_trace_dbg("hw_start alloc fail\r\n"); return STATUS_UNSUCCESSFUL; }
+    evio_blk_hw_trace_dbg("hw_start init_pci...\r\n");
     rc = virtio_blk_init_pci_inst(a->virtio_inst, &a->hal, &a->barmap);
     if (rc != 0) {
+        evio_blk_hw_trace_dbg("hw_start init_pci FAIL\r\n");
         virtio_blk_free_inst(a->virtio_inst);
         a->virtio_inst = -1;
         return STATUS_UNSUCCESSFUL;
     }
+    evio_blk_hw_trace_dbg("hw_start init_pci ok\r\n");
     a->capacity_sectors = virtio_blk_capacity_inst(a->virtio_inst);
     a->sector_size = virtio_blk_block_size_inst(a->virtio_inst);
     if (a->sector_size == 0) a->sector_size = 512;
@@ -347,6 +342,7 @@ NTSTATUS evio_blk_hw_start(PEVIO_BLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG
         a->vols[0].present = 1;
     }
     g_evio_blk_adapter = a;
+    evio_blk_hw_trace_dbg(a->ready ? "hw_start ready\r\n" : "hw_start NOT ready\r\n");
     return a->ready ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 

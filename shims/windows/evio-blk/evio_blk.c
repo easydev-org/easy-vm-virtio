@@ -21,10 +21,12 @@ static BOOLEAN evio_blk_ctl_created;
 static void ev_blk_trace(const char *s)
 {
     while (*s) {
+        int guard = 200000;
+        while ((__inbyte(0x3FD) & 0x20) == 0 && --guard > 0) { }
         __outbyte(0x3F8, (unsigned char)*s++);
     }
 }
-static void ev_blk_trace_hex(unsigned v, int digits)
+static void ev_blk_trace_hex(unsigned long long v, int digits)
 {
     static const char hx[] = "0123456789abcdef";
     char b[16];
@@ -35,7 +37,7 @@ static void ev_blk_trace_hex(unsigned v, int digits)
 }
 #else
 static void ev_blk_trace(const char *s) { (void)s; }
-static void ev_blk_trace_hex(unsigned v, int digits) { (void)v; (void)digits; }
+static void ev_blk_trace_hex(unsigned long long v, int digits) { (void)v; (void)digits; }
 #endif
 
 /* ---- SCSI command handling ---- */
@@ -300,6 +302,7 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
     case SCSIOP_READ: {
         uint64_t lba = get_be32(cdb + 2);
         uint32_t n = ((uint32_t)cdb[7] << 8) | cdb[8];
+
         ULONG bytes = n * a->sector_size;
         if (bytes > srb->DataTransferLength) bytes = srb->DataTransferLength;
         if (!evio_blk_hw_read_lun(a, (UINT32)srb->Lun, lba, srb->DataBuffer, bytes)) {
@@ -423,6 +426,14 @@ static BOOLEAN evio_blk_hw_ms_interrupt(PVOID DeviceExtension, ULONG MessageId)
     return TRUE;
 }
 
+/* HwBuildIo is required with StorSynchronizeFullDuplex; all SRB processing is done in
+ * HwStartIo at DISPATCH_LEVEL, so BuildIo just accepts the SRB. */
+static BOOLEAN evio_blk_hw_buildio(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
+{
+    (void)DeviceExtension; (void)Srb;
+    return TRUE;
+}
+
 static BOOLEAN evio_blk_hw_adapter_state(PVOID DeviceExtension, PVOID Context, BOOLEAN SaveState)
 {
     (void)DeviceExtension; (void)Context; (void)SaveState;
@@ -433,6 +444,7 @@ static BOOLEAN evio_blk_hw_adapter_state(PVOID DeviceExtension, PVOID Context, B
 static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInformation,
     PCHAR ArgumentString, PPORT_CONFIGURATION_INFORMATION ConfigInfo, PBOOLEAN Reserved3)
 {
+    PEVIO_BLK_ADAPTER a = (PEVIO_BLK_ADAPTER)DeviceExtension;
     ULONG vid = 0;
     ULONG bus, slot;
     (void)HwContext; (void)BusInformation; (void)ArgumentString; (void)Reserved3;
@@ -461,19 +473,17 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
     ConfigInfo->ScatterGather = TRUE;
     ConfigInfo->CachesData = TRUE;
     ConfigInfo->WmiDataProvider = FALSE;
-    ConfigInfo->NumberOfPhysicalBreaks = 0x20;
-    /* MaximumTransferLength must not exceed NumberOfPhysicalBreaks * PAGE_SIZE; StorPort
-     * validates this after HwFindAdapter and tears the adapter down when it is inconsistent. */
-    ConfigInfo->MaximumTransferLength = 0x20 * PAGE_SIZE;
+    ConfigInfo->NumberOfPhysicalBreaks = 0x22;
+    ConfigInfo->MaximumTransferLength = 0x22 * PAGE_SIZE;
     ConfigInfo->MaxIOsPerLun = 1;
     ConfigInfo->InitialLunQueueDepth = 1;
     ConfigInfo->MaxNumberOfIO = 1;
     ConfigInfo->AlignmentMask = 0x3;
     ConfigInfo->MapBuffers = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
-    ConfigInfo->NeedPhysicalAddresses = FALSE;
-    ConfigInfo->TaggedQueuing = FALSE;
+    ConfigInfo->NeedPhysicalAddresses = TRUE;
+    ConfigInfo->TaggedQueuing = TRUE;
     ConfigInfo->AutoRequestSense = TRUE;
-    ConfigInfo->MultipleRequestPerLu = FALSE;
+    ConfigInfo->MultipleRequestPerLu = TRUE;
     ConfigInfo->ReceiveEvent = FALSE;
     ConfigInfo->MaximumNumberOfTargets = 1;
     ConfigInfo->MaximumNumberOfLogicalUnits = 1;
@@ -486,9 +496,45 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
     ConfigInfo->SrbExtensionSize = 0;
     ConfigInfo->Dma64BitAddresses = SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED;
     ConfigInfo->VirtualDevice = FALSE;
+    /* Save the translated PCI BAR access ranges: StorPort owns BAR assignment, so the driver
+     * maps these directly instead of probing BAR sizes through config-space writes. */
+    if (ConfigInfo->AccessRanges) {
+        int ri;
+        a->n_ranges = 0;
+        for (ri = 0; ri < (int)ConfigInfo->NumberOfAccessRanges && ri < 6; ri++) {
+            ACCESS_RANGE *ar = &(*ConfigInfo->AccessRanges)[ri];
+            if (ar->RangeLength == 0)
+                continue;
+            a->range_start[a->n_ranges] = ar->RangeStart.QuadPart;
+            a->range_len[a->n_ranges] = ar->RangeLength;
+            a->n_ranges++;
+        }
+    }
+    /* Reserve 256 KiB of contiguous uncached memory for virtqueue + request buffers. */
+    {
+        const ULONG want = 256 * 1024;
+        PVOID va = StorPortGetUncachedExtension(DeviceExtension, ConfigInfo, want);
+        if (va) {
+            PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(va);
+            a->uncached_va = va;
+            a->uncached_pa = (UINT64)pa.QuadPart;
+            a->uncached_len = want;
+            a->uncached_used = 0;
+        }
+    }
     ConfigInfo->SynchronizationModel = StorSynchronizeFullDuplex;
     ConfigInfo->HwMSInterruptRoutine = evio_blk_hw_ms_interrupt;
     ConfigInfo->InterruptSynchronizationMode = InterruptSynchronizePerMessage;
+    ConfigInfo->WmiDataProvider = FALSE;
+    ev_blk_trace("evio-blk cfg irq lvl=");
+    ev_blk_trace_hex(ConfigInfo->BusInterruptLevel, 8);
+    ev_blk_trace(" vec=");
+    ev_blk_trace_hex(ConfigInfo->BusInterruptVector, 8);
+    ev_blk_trace(" mode=");
+    ev_blk_trace_hex((unsigned)ConfigInfo->InterruptMode, 2);
+    ev_blk_trace(" nar=");
+    ev_blk_trace_hex(ConfigInfo->NumberOfAccessRanges, 8);
+    ev_blk_trace("\\r\\n");
     ev_blk_trace("evio-blk find_adapter FOUND returning\\r\\n");
     return SP_RETURN_FOUND;
 }
@@ -543,6 +589,7 @@ NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     init.HwInitialize = evio_blk_hw_initialize;
     init.HwStartIo = evio_blk_hw_startio;
     init.HwInterrupt = evio_blk_hw_interrupt;
+    init.HwBuildIo = evio_blk_hw_buildio;
     init.HwFindAdapter = evio_blk_hw_find_adapter;
     init.HwResetBus = evio_blk_hw_reset_bus;
     init.HwDmaStarted = evio_blk_hw_dma_started;
@@ -566,4 +613,9 @@ NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     ev_blk_trace_hex((unsigned)len, 8);
     ev_blk_trace("\r\n");
     return (NTSTATUS)len;
+}
+
+void evio_blk_hw_trace_dbg(const char *s)
+{
+    ev_blk_trace(s);
 }

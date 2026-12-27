@@ -34,6 +34,16 @@ typedef struct _EVIO_BLK_ADAPTER {
     /* Phase G: per-LUN volume table (LUN 0 = default disk; LUN N = evio volume N). */
     EVIO_BLK_VOL vols[EVIO_BLK_MAX_LUNS];
     PVOID driver_obj;   /* our own driver object (for the control device) */
+    /* BAR resources copied from PORT_CONFIGURATION_INFORMATION.AccessRanges (HwFindAdapter). */
+    UINT64 range_start[6];
+    ULONG range_len[6];
+    int n_ranges;
+    /* Uncached extension reserved in HwFindAdapter (StorPortGetUncachedExtension): contiguous,
+     * physically addressable at boot when MmAllocateContiguousMemory fails. */
+    PVOID uncached_va;
+    UINT64 uncached_pa;
+    ULONG uncached_len;
+    ULONG uncached_used;
 } EVIO_BLK_ADAPTER, *PEVIO_BLK_ADAPTER;
 
 NTSTATUS evio_blk_hw_start(PEVIO_BLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG slot);
