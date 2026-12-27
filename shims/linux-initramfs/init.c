@@ -871,6 +871,73 @@ int main(void) {
                     console_write(t.ch_pass ? "SHIM: EVIO_CHANNEL_TEST PASS\n" : "SHIM: EVIO_CHANNEL_TEST FAIL\n");
                     goto done;
                 }
+                if (cmdline_has(cb, "shmem_e2e=1")) {
+                    if (pci_open(0x106b) < 0) { console_write("SHIM: no evio-shmem pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap bshm;
+                    for (int i = 0; i < 6; i++) bshm.bases[i] = pci_bar_base[i];
+                    int src = evio_shmem_init_pci(&HAL, &bshm);
+                    uint64_t sbase = evio_shmem_base();
+                    uint64_t ssize = evio_shmem_size();
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: shmem_e2e init="); p = fmt_u64(p, (unsigned long long)(src < 0 ? 0 : src));
+                        p = app(p, " base="); p = fmt_hex(p, (unsigned long long)sbase);
+                        p = app(p, " size="); p = fmt_u64(p, (unsigned long long)ssize);
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                    }
+                    if (src == 0 && sbase != 0 && ssize >= 0x4000) {
+                        uint8_t *win = (uint8_t *)mmap(NULL, (size_t)ssize, PROT_READ | PROT_WRITE,
+                            MAP_SHARED, mem_fd, (off_t)sbase);
+                        if (win == MAP_FAILED) {
+                            console_write("SHIM: shmem_e2e mmap window failed\n");
+                        } else {
+                            /* guest -> host: write a pattern at offset 0x1000 and ring the doorbell */
+                            const char *gw = "GUEST-SHMEM-E2E-PAYLOAD-0123456789";
+                            memcpy(win + 0x1000, gw, strlen(gw) + 1);
+                            int nrc = evio_shmem_notify(0x1000, (uint64_t)strlen(gw) + 1);
+                            if (memcmp(win + 0x1000, gw, strlen(gw)) != 0)
+                                console_write("SHIM: shmem_e2e WARNING: readback mismatch\n");
+                            else
+                                console_write("SHIM: shmem_e2e readback ok\n");
+                            {
+                                char *p = line;
+                                p = app(p, "SHIM: shmem_e2e wrote offset=0x1000 notify=");
+                                p = fmt_u64(p, (unsigned long long)(nrc < 0 ? (unsigned long long)(-nrc) | 0x80000000ULL : (unsigned long long)nrc));
+                                p = app(p, "\n"); *p = 0;
+                                console_write(line);
+                            }
+                            /* host -> guest: wait for the host marker at offset 0x2000 in the shared page */
+                            const char *want = "HOST-SHMEM-E2E-REPLY-9876543210";
+                            int seen = 0;
+                            for (int i = 0; i < 10000; i++) {
+                                if (memcmp(win + 0x2000, want, strlen(want)) == 0) { seen = 1; break; }
+                                usleep(1000);
+                            }
+                            if (seen) {
+                                int arc = evio_shmem_notify(0x2000, 0x40);
+                                console_write("SHIM: shmem_e2e host reply seen (guest->host and host->guest both ok)\n");
+                                console_write(arc == 0 ? "SHIM: SHMEM_E2E PASS\n" : "SHIM: SHMEM_E2E FAIL (ack notify)\n");
+                            } else {
+                                console_write("SHIM: SHMEM_E2E FAIL (no host reply in window)\n");
+                            }
+                            memset(win + 0x1000, 0, strlen(gw) + 1);
+                            munmap(win, (size_t)ssize);
+                        }
+                    } else {
+                        console_write("SHIM: SHMEM_E2E FAIL (init/mmap)\n");
+                    }
+                    evio_shmem_shutdown();
+                    goto done;
+                }
                 if (cmdline_has(cb, "evioshm=1")) {
                     if (pci_open(0x106b) < 0) { console_write("SHIM: no evio-shmem pci device\n"); goto done; }
                     {
