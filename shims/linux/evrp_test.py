@@ -5,9 +5,9 @@ Boots the FileOS Linux scratch disk (native busybox, root ext4) under QEMU q35 w
 - the boot disk on SATA/AHCI (ide-hd) -> /dev/sda2; the kernel is rebuilt with all in-kernel
   virtio drivers disabled, so only evcore drives the virtio devices,
 - a `virtio-blk-pci-non-transitional` (1af4:1042) data disk -> evcore's blk-mq driver must
-  publish it as /dev/evblkN,
+  publish it as /dev/evio_blkN,
 - a `virtio-net-pci-non-transitional` (1af4:1041) NIC -> evcore's net_device driver must
-  publish it as evnetN and pass traffic,
+  publish it as evio_netN and pass traffic,
 - a `virtio-serial-pci-non-transitional` (1af4:1043) + virtserialport name=fileos -> EVRP.
 
 The module is loaded from /usr/local/bin/evcore.ko inside the root ext4 image; the test
@@ -180,19 +180,19 @@ def main():
             rc, state, code, out, err = dec_job(rp)
             return state, code, out, err
 
-        st, code, out, err = sh("ls /dev/evblk*; cat /sys/block/evblk0/size; ls /sys/class/net; lsmod | grep evcore")
+        st, code, out, err = sh("ls /dev/evio-blk*; cat /sys/block/evio_blk0/size; ls /sys/class/net; lsmod | grep evcore")
         print("BLK/NET sysfs:", out, err, flush=True)
-        assert b"/dev/evblk0" in out and b"evnet0" in out
+        assert b"/dev/evio_blk0" in out and b"evio_net0" in out
 
         st, code, out, err = sh(
             "dd if=/dev/zero bs=4096 count=1 2>/dev/null | tr '\\0' Q > /tmp/q.bin; "
-            "dd if=/tmp/q.bin of=/dev/evblk0 bs=4096 count=1 seek=32 2>/dev/null; "
-            "dd if=/dev/evblk0 bs=4096 count=1 skip=32 2>/dev/null | tr -d '\\0' | head -c 8")
+            "dd if=/tmp/q.bin of=/dev/evio_blk0 bs=4096 count=1 seek=32 2>/dev/null; "
+            "dd if=/dev/evio_blk0 bs=4096 count=1 skip=32 2>/dev/null | tr -d '\\0' | head -c 8")
         print("BLK write/read:", st, code, out, flush=True)
         assert code == 0 and out.startswith(b"QQQQQQQQ")
 
         st, code, out, err = sh(
-            "ip link set evnet0 up; ip addr add 10.0.2.15/24 dev evnet0; "
+            "ip link set evio_net0 up; ip addr add 10.0.2.15/24 dev evio_net0; "
             "ip route add default via 10.0.2.2 2>/dev/null; ping -c 2 -W 2 10.0.2.2")
         print("NET ping:", st, code, out, err, flush=True)
         assert code == 0 and b"2 packets received" in out

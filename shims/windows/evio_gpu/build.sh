@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Windows EvGpu display-only miniport driver (evgpu.sys, x86_64).
+# Build the Windows EvIoGpu display-only miniport driver (evio_gpu.sys, x86_64).
 #
 # The WDDM display-only miniport is derived from Microsoft's KMDOD sample
 # (MS-PL, video/KMDOD in Windows-driver-samples) and drives the virtio-gpu
@@ -55,7 +55,7 @@ FLAGS=(--target=x86_64-pc-windows-msvc -I. -I.. -I"$WDK_INC" -I../../common
 	-mno-red-zone -fms-extensions -fms-compatibility -fdelayed-template-parsing
 	-Wno-everything -std=c++17)
 
-clang-cl "${FLAGS[@]}" -c evgpu_hw.c -Fo evgpu_hw.obj
+clang-cl "${FLAGS[@]}" -c evio_gpu_hw.c -Fo evio_gpu_hw.obj
 for f in bdd bdd_ddi bdd_dmm bdd_util bltfuncs blthw memory; do
 	clang-cl "${FLAGS[@]}" -c "$f.cxx" -Fo "$f.obj"
 done
@@ -81,13 +81,13 @@ done
 ( cd "$DISP_DIR" && llvm-ar rcs displib_stripped.lib *.obj 2>/dev/null || x86_64-w64-mingw32-ar rcs displib_stripped.lib *.obj )
 
 x86_64-w64-mingw32-ld -mi386pep --subsystem native --entry DriverEntry \
-	-o evgpu.ld.sys \
+	-o evio_gpu.ld.sys \
 	bdd.obj bdd_ddi.obj bdd_dmm.obj bdd_util.obj bltfuncs.obj blthw.obj memory.obj \
-	evgpu_hw.obj gnu_stubs.obj guard_thunk.o \
+	evio_gpu_hw.obj gnu_stubs.obj guard_thunk.o \
 	"$DISP_DIR/displib_stripped.lib" \
 	"$CORE_A" "$MINGW_LIB/libntoskrnl.a" "$MINGW_LIB/libhal.a" "$BUILTINS"
 
-python3 - evgpu.ld.sys evgpu.sys <<'PYEOF'
+python3 - evio_gpu.ld.sys evio_gpu.sys <<'PYEOF'
 import struct, sys
 
 src, dst = sys.argv[1], sys.argv[2]
@@ -129,15 +129,15 @@ struct.pack_into("<II", out, opt + 112 + 32, 0, 0)
 struct.pack_into("<I", out, opt + 64, 0)
 open(dst, "wb").write(out)
 PYEOF
-rm -f evgpu.ld.sys
+rm -f evio_gpu.ld.sys
 
 if [ -n "${EVSIGN_CERT:-}" ] && [ -n "${EVSIGN_KEY:-}" ] && command -v osslsigncode >/dev/null; then
 	ac=()
 	[ -n "${EVSIGN_CA:-}" ] && ac=(-ac "$EVSIGN_CA")
-	osslsigncode sign -certs "$EVSIGN_CERT" -key "$EVSIGN_KEY" "${ac[@]}" -n evgpu \
-		-h sha256 -in evgpu.sys -out evgpu.signed.sys >/dev/null
-	mv -f evgpu.signed.sys evgpu.sys
-	echo "signed $PWD/evgpu.sys"
+	osslsigncode sign -certs "$EVSIGN_CERT" -key "$EVSIGN_KEY" "${ac[@]}" -n evio_gpu \
+		-h sha256 -in evio_gpu.sys -out evio_gpu.signed.sys >/dev/null
+	mv -f evio_gpu.signed.sys evio_gpu.sys
+	echo "signed $PWD/evio_gpu.sys"
 fi
 rm -f *.obj *.o
-echo "built $PWD/evgpu.sys"
+echo "built $PWD/evio_gpu.sys"

@@ -38,7 +38,7 @@
 #include <net/if_media.h>
 #include <ethernet.h>
 
-#define EVBLK_MAX 4
+#define EVIO_BLK_MAX 4
 
 extern void *malloc(size_t);
 extern void free(void *);
@@ -46,7 +46,7 @@ extern void free(void *);
 #define EVCORE_DEVICE_NAME	"evcore"
 #define EVCORE_CONTROL_RERUN	0x1000
 
-static const char *sDeviceNames[EVBLK_MAX + 3];
+static const char *sDeviceNames[EVIO_BLK_MAX + 3];
 static char sReport[4096];
 static size_t sReportLen;
 
@@ -738,8 +738,8 @@ evballoon_thread(void *arg)
 	return B_OK;
 }
 
-static int evblk_attach(struct BarMap *bars);
-static int evnet_attach(struct BarMap *bars);
+static int evio_blk_attach(struct BarMap *bars);
+static int evio_net_attach(struct BarMap *bars);
 
 static int
 map_bars(struct HalCtx *c, struct BarMap *bars)
@@ -815,9 +815,9 @@ run_device(struct HalCtx *c, const pci_info *info)
 		return;
 	}
 	if (type == 1) {
-		(void)evnet_attach(&bars);
+		(void)evio_net_attach(&bars);
 	} else if (type == 2) {
-		(void)evblk_attach(&bars);
+		(void)evio_blk_attach(&bars);
 	} else if (type == 3) {
 		int32 rc = virtio_serial_init_pci(&sHal, &bars);
 		int32 port = -1;
@@ -906,7 +906,7 @@ run_device(struct HalCtx *c, const pci_info *info)
 			r.name, r.has_key, (unsigned long long)r.feats,
 			r.pass ? "PASS" : "FAIL");
 	} else if (type == 16) {
-		struct EvGpuTest r;
+		struct EvIoGpuTest r;
 		ev_gpu_selftest(&sHal, &bars, &r);
 		report("gpu disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
 			r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
@@ -1029,15 +1029,15 @@ run_all(void)
 
 /* ---- real virtio-blk block device (legacy disk device) ---- */
 
-#define EVBLK_PREFIX "disk/virtual/evblk/"
-static const char *sBlkNames[EVBLK_MAX + 1];
-static int sBlkInst[EVBLK_MAX];
-static uint64 sBlkCap[EVBLK_MAX];
+#define EVIO_BLK_PREFIX "disk/virtual/evio_blk/"
+static const char *sBlkNames[EVIO_BLK_MAX + 1];
+static int sBlkInst[EVIO_BLK_MAX];
+static uint64 sBlkCap[EVIO_BLK_MAX];
 static int sBlkCount;
-static char sBlkNameBuf[EVBLK_MAX][64];
+static char sBlkNameBuf[EVIO_BLK_MAX][64];
 
 static int
-evblk_index(const char *name)
+evio_blk_index(const char *name)
 {
 	for (int i = 0; i < sBlkCount; i++) {
 		if (sBlkNames[i] != NULL && strcmp(sBlkNames[i], name) == 0)
@@ -1047,9 +1047,9 @@ evblk_index(const char *name)
 }
 
 static status_t
-evblk_open(const char *name, uint32 flags, void **cookie)
+evio_blk_open(const char *name, uint32 flags, void **cookie)
 {
-	int idx = evblk_index(name);
+	int idx = evio_blk_index(name);
 	if (idx < 0)
 		return B_ENTRY_NOT_FOUND;
 	*cookie = (void *)(intptr_t)idx;
@@ -1057,21 +1057,21 @@ evblk_open(const char *name, uint32 flags, void **cookie)
 }
 
 static status_t
-evblk_close(void *cookie)
+evio_blk_close(void *cookie)
 {
 	(void)cookie;
 	return B_OK;
 }
 
 static status_t
-evblk_free(void *cookie)
+evio_blk_free(void *cookie)
 {
 	(void)cookie;
 	return B_OK;
 }
 
 static status_t
-evblk_read(void *cookie, off_t pos, void *buf, size_t *len)
+evio_blk_read(void *cookie, off_t pos, void *buf, size_t *len)
 {
 	int idx = (int)(intptr_t)cookie;
 	if (idx < 0 || idx >= sBlkCount)
@@ -1111,7 +1111,7 @@ evblk_read(void *cookie, off_t pos, void *buf, size_t *len)
 }
 
 static status_t
-evblk_write(void *cookie, off_t pos, const void *buf, size_t *len)
+evio_blk_write(void *cookie, off_t pos, const void *buf, size_t *len)
 {
 	int idx = (int)(intptr_t)cookie;
 	if (idx < 0 || idx >= sBlkCount)
@@ -1151,7 +1151,7 @@ evblk_write(void *cookie, off_t pos, const void *buf, size_t *len)
 }
 
 static status_t
-evblk_control(void *cookie, uint32 op, void *buf, size_t len)
+evio_blk_control(void *cookie, uint32 op, void *buf, size_t len)
 {
 	int idx = (int)(intptr_t)cookie;
 	if (idx < 0 || idx >= sBlkCount)
@@ -1202,18 +1202,18 @@ evblk_control(void *cookie, uint32 op, void *buf, size_t len)
 }
 
 static device_hooks sBlkHooks = {
-	.open = evblk_open,
-	.close = evblk_close,
-	.free = evblk_free,
-	.control = evblk_control,
-	.read = evblk_read,
-	.write = evblk_write,
+	.open = evio_blk_open,
+	.close = evio_blk_close,
+	.free = evio_blk_free,
+	.control = evio_blk_control,
+	.read = evio_blk_read,
+	.write = evio_blk_write,
 };
 
 static int
-evblk_attach(struct BarMap *bars)
+evio_blk_attach(struct BarMap *bars)
 {
-	if (sBlkCount >= EVBLK_MAX)
+	if (sBlkCount >= EVIO_BLK_MAX)
 		return -1;
 	int inst = virtio_blk_alloc_inst();
 	if (inst < 0)
@@ -1232,7 +1232,7 @@ evblk_attach(struct BarMap *bars)
 	sBlkInst[idx] = inst;
 	sBlkCap[idx] = cap;
 	snprintf(sBlkNameBuf[idx], sizeof(sBlkNameBuf[idx]),
-		EVBLK_PREFIX "%d/raw", idx);
+		EVIO_BLK_PREFIX "%d/raw", idx);
 	sBlkNames[idx] = sBlkNameBuf[idx];
 	sBlkNames[idx + 1] = NULL;
 	report("virtio-blk %s cap=%llu -> real block device\n",
@@ -1240,48 +1240,48 @@ evblk_attach(struct BarMap *bars)
 	return 0;
 }
 
-/* ---- real virtio-net network device (legacy /dev/net/evnet + generic ethernet module) ---- */
+/* ---- real virtio-net network device (legacy /dev/net/evio_net + generic ethernet module) ---- */
 
 static struct {
 	int inst;
 	sem_id link_sem;
-} sEvNet;
-static int sEvNetInst = -1;
+} sEvIoNet;
+static int sEvIoNetInst = -1;
 
 static status_t
-evnet_open(const char *name, uint32 flags, void **cookie)
+evio_net_open(const char *name, uint32 flags, void **cookie)
 {
 	(void)name; (void)flags;
-	if (sEvNetInst < 0)
+	if (sEvIoNetInst < 0)
 		return B_ENTRY_NOT_FOUND;
-	*cookie = &sEvNet;
+	*cookie = &sEvIoNet;
 	return B_OK;
 }
 
 static status_t
-evnet_close(void *cookie)
+evio_net_close(void *cookie)
 {
 	(void)cookie;
 	return B_OK;
 }
 
 static status_t
-evnet_free(void *cookie)
+evio_net_free(void *cookie)
 {
 	(void)cookie;
 	return B_OK;
 }
 
 static status_t
-evnet_read(void *cookie, off_t pos, void *buf, size_t *len)
+evio_net_read(void *cookie, off_t pos, void *buf, size_t *len)
 {
 	(void)cookie; (void)pos;
-	if (sEvNetInst < 0)
+	if (sEvIoNetInst < 0)
 		return B_BAD_VALUE;
 	uint8 frame[2048];
 	int n;
 	for (;;) {
-		n = virtio_net_rx_inst(sEvNetInst, frame, sizeof(frame));
+		n = virtio_net_rx_inst(sEvIoNetInst, frame, sizeof(frame));
 		if (n > 0)
 			break;
 		snooze(2000);
@@ -1294,10 +1294,10 @@ evnet_read(void *cookie, off_t pos, void *buf, size_t *len)
 }
 
 static status_t
-evnet_write(void *cookie, off_t pos, const void *buf, size_t *len)
+evio_net_write(void *cookie, off_t pos, const void *buf, size_t *len)
 {
 	(void)cookie; (void)pos;
-	if (sEvNetInst < 0)
+	if (sEvIoNetInst < 0)
 		return B_BAD_VALUE;
 	uint8 frame[2048];
 	size_t n = *len;
@@ -1305,14 +1305,14 @@ evnet_write(void *cookie, off_t pos, const void *buf, size_t *len)
 		return B_BAD_VALUE;
 	if (user_memcpy(frame, buf, n) != B_OK)
 		return B_BAD_ADDRESS;
-	int rc = virtio_net_tx_inst(sEvNetInst, frame, n);
+	int rc = virtio_net_tx_inst(sEvIoNetInst, frame, n);
 	if (rc < 0)
 		return B_IO_ERROR;
 	return B_OK;
 }
 
 static status_t
-evnet_control(void *cookie, uint32 op, void *buf, size_t len)
+evio_net_control(void *cookie, uint32 op, void *buf, size_t len)
 {
 	(void)cookie;
 	switch (op) {
@@ -1320,7 +1320,7 @@ evnet_control(void *cookie, uint32 op, void *buf, size_t len)
 		return B_OK;
 	case ETHER_GETADDR: {
 		uint8 mac[6];
-		if (virtio_net_mac_inst(sEvNetInst, mac) != 0 ||
+		if (virtio_net_mac_inst(sEvIoNetInst, mac) != 0 ||
 		    (mac[0] == 0 && mac[1] == 0 && mac[2] == 0 &&
 		     mac[3] == 0 && mac[4] == 0 && mac[5] == 0)) {
 			mac[0] = 0x52; mac[1] = 0x54; mac[2] = 0x00;
@@ -1339,13 +1339,13 @@ evnet_control(void *cookie, uint32 op, void *buf, size_t len)
 		return user_memcpy(buf, &fs, sizeof(fs));
 	}
 	case ETHER_SET_LINK_STATE_SEM:
-		if (user_memcpy(&sEvNet.link_sem, buf, sizeof(sem_id)) != B_OK)
+		if (user_memcpy(&sEvIoNet.link_sem, buf, sizeof(sem_id)) != B_OK)
 			return B_BAD_ADDRESS;
 		return B_OK;
 	case ETHER_GET_LINK_STATE: {
 		ether_link_state_t st;
 		st.media = IFM_ETHER | IFM_1000_T | IFM_FULL_DUPLEX;
-		if (virtio_net_link_up_inst(sEvNetInst))
+		if (virtio_net_link_up_inst(sEvIoNetInst))
 			st.media |= IFM_ACTIVE;
 		st.quality = 1000;
 		st.speed = 1000000000ULL;
@@ -1362,18 +1362,18 @@ evnet_control(void *cookie, uint32 op, void *buf, size_t len)
 }
 
 static device_hooks sNetHooks = {
-	.open = evnet_open,
-	.close = evnet_close,
-	.free = evnet_free,
-	.control = evnet_control,
-	.read = evnet_read,
-	.write = evnet_write,
+	.open = evio_net_open,
+	.close = evio_net_close,
+	.free = evio_net_free,
+	.control = evio_net_control,
+	.read = evio_net_read,
+	.write = evio_net_write,
 };
 
 static int
-evnet_attach(struct BarMap *bars)
+evio_net_attach(struct BarMap *bars)
 {
-	if (sEvNetInst >= 0)
+	if (sEvIoNetInst >= 0)
 		return 0;
 	int inst = virtio_net_alloc_inst();
 	if (inst < 0)
@@ -1383,9 +1383,9 @@ evnet_attach(struct BarMap *bars)
 		virtio_net_free_inst(inst);
 		return -1;
 	}
-	sEvNetInst = inst;
-	sEvNet.inst = inst;
-	sEvNet.link_sem = -1;
+	sEvIoNetInst = inst;
+	sEvIoNet.inst = inst;
+	sEvIoNet.link_sem = -1;
 	uint8 mac[6];
 	if (virtio_net_mac_inst(inst, mac) != 0 ||
 	    (mac[0] == 0 && mac[1] == 0 && mac[2] == 0 &&
@@ -1393,7 +1393,7 @@ evnet_attach(struct BarMap *bars)
 		mac[0] = 0x52; mac[1] = 0x54; mac[2] = 0x00;
 		mac[3] = 0x12; mac[4] = 0x34; mac[5] = 0x40;
 	}
-	report("virtio-net /dev/net/evnet mac=%02x:%02x:%02x:%02x:%02x:%02x -> real network device\n",
+	report("virtio-net /dev/net/evio-net mac=%02x:%02x:%02x:%02x:%02x:%02x -> real network device\n",
 		mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 	return 0;
 }
@@ -1508,8 +1508,8 @@ publish_devices(void)
 {
 	int n = 1;
 	sDeviceNames[0] = EVCORE_DEVICE_NAME;
-	if (sEvNetInst >= 0)
-		sDeviceNames[n++] = "net/evnet";
+	if (sEvIoNetInst >= 0)
+		sDeviceNames[n++] = "net/evio-net";
 	for (int i = 0; i < sBlkCount; i++)
 		sDeviceNames[n++] = sBlkNames[i];
 	sDeviceNames[n] = NULL;
@@ -1521,9 +1521,9 @@ find_device(const char *name)
 {
 	if (strcmp(name, EVCORE_DEVICE_NAME) == 0)
 		return &sHooks;
-	if (sEvNetInst >= 0 && strcmp(name, "net/evnet") == 0)
+	if (sEvIoNetInst >= 0 && strcmp(name, "net/evio-net") == 0)
 		return &sNetHooks;
-	if (evblk_index(name) >= 0)
+	if (evio_blk_index(name) >= 0)
 		return &sBlkHooks;
 	return NULL;
 }

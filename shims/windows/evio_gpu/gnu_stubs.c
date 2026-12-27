@@ -1,5 +1,5 @@
 /*
- * Support routines needed when evgpu.sys is linked with GNU ld against the WDK
+ * Support routines needed when evio_gpu.sys is linked with GNU ld against the WDK
  * displib.lib: the MSVC CRT pieces displib references (security cookie, RtlStringCb*,
  * EH/GS handlers, CFG guard helpers) and the MmMapIoSpaceEx import (not present in
  * the mingw-w64 ntoskrnl import lib).

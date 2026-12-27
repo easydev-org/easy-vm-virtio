@@ -670,7 +670,7 @@ int main(void) {
                     }
                     struct BarMap bnet;
                     for (int i = 0; i < 6; i++) bnet.bases[i] = pci_bar_base[i];
-                    struct EvNetTest t;
+                    struct EvIoNetTest t;
                     ev_net_selftest(&HAL, &bnet, &t);
                     if (t.init_rc != 0) {
                         char *p = line; p = app(p, "SHIM: net init rc="); p = fmt_u64(p, (unsigned long long)(-t.init_rc)); p = app(p, "\n"); *p = 0;
@@ -804,7 +804,7 @@ int main(void) {
                     }
                     struct BarMap bg;
                     for (int i = 0; i < 6; i++) bg.bases[i] = pci_bar_base[i];
-                    struct EvGpuTest t;
+                    struct EvIoGpuTest t;
                     ev_gpu_selftest(&HAL, &bg, &t);
                     {
                         char *p = line;

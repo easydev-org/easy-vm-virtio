@@ -118,14 +118,14 @@ struct evcore_state {
 static struct evcore_state evcore_states[EVCORE_MAX];
 
 /* Real block device entry points. */
-static int evblk_open(dev_t *, int, int, struct cred *);
-static int evblk_close(dev_t, int, int, struct cred *);
-static int evblk_strategy(struct buf *);
-static int evblk_read(dev_t, struct uio *, cred_t *);
-static int evblk_write(dev_t, struct uio *, cred_t *);
-static int evblk_ioctl(dev_t, int, intptr_t, int, struct cred *, int *);
-static int evblk_attach(struct evcore_state *st, struct BarMap *bars);
-static void evblk_detach(struct evcore_state *st);
+static int evio_blk_open(dev_t *, int, int, struct cred *);
+static int evio_blk_close(dev_t, int, int, struct cred *);
+static int evio_blk_strategy(struct buf *);
+static int evio_blk_read(dev_t, struct uio *, cred_t *);
+static int evio_blk_write(dev_t, struct uio *, cred_t *);
+static int evio_blk_ioctl(dev_t, int, intptr_t, int, struct cred *, int *);
+static int evio_blk_attach(struct evcore_state *st, struct BarMap *bars);
+static void evio_blk_detach(struct evcore_state *st);
 static int evcore_ndev;
 /* Serialises attach()/detach(): devfsadm and add_drv can probe/attach concurrently. */
 static kmutex_t evcore_attach_lock;
@@ -1172,25 +1172,25 @@ static struct FileOpsTable evcore_ops = {
 
 /* ---- real virtio-blk block device (cb_ops, major/minor nodes) ---- */
 
-#define EVBLK_MINOR_BASE 0x2000
+#define EVIO_BLK_MINOR_BASE 0x2000
 
-static int evblk_next_unit;
-static struct evcore_state *evblk_by_unit[EVCORE_MAX];
+static int evio_blk_next_unit;
+static struct evcore_state *evio_blk_by_unit[EVCORE_MAX];
 
 static struct evcore_state *
-evblk_sc(dev_t dev)
+evio_blk_sc(dev_t dev)
 {
-	int u = getminor(dev) - EVBLK_MINOR_BASE;
+	int u = getminor(dev) - EVIO_BLK_MINOR_BASE;
 
 	if (u >= 0 && u < EVCORE_MAX)
-		return (evblk_by_unit[u]);
+		return (evio_blk_by_unit[u]);
 	return (NULL);
 }
 
 static int
-evblk_open(dev_t *devp, int flag, int otyp, struct cred *credp)
+evio_blk_open(dev_t *devp, int flag, int otyp, struct cred *credp)
 {
-	struct evcore_state *st = evblk_sc(*devp);
+	struct evcore_state *st = evio_blk_sc(*devp);
 
 	if (st == NULL || st->blk_inst < 0)
 		return (ENXIO);
@@ -1198,23 +1198,23 @@ evblk_open(dev_t *devp, int flag, int otyp, struct cred *credp)
 }
 
 static int
-evblk_close(dev_t dev, int flag, int otyp, struct cred *credp)
+evio_blk_close(dev_t dev, int flag, int otyp, struct cred *credp)
 {
 	(void)dev; (void)flag; (void)otyp; (void)credp;
 	return (0);
 }
 
 static void
-evblk_minphys(struct buf *bp)
+evio_blk_minphys(struct buf *bp)
 {
 	if (bp->b_bcount > maxphys)
 		bp->b_bcount = maxphys;
 }
 
 static int
-evblk_strategy(struct buf *bp)
+evio_blk_strategy(struct buf *bp)
 {
-	struct evcore_state *st = evblk_sc(bp->b_edev);
+	struct evcore_state *st = evio_blk_sc(bp->b_edev);
 	offset_t off;
 	uint64_t cap;
 	size_t nbytes;
@@ -1255,23 +1255,23 @@ done:
 }
 
 static int
-evblk_read(dev_t dev, struct uio *uiop, cred_t *credp)
+evio_blk_read(dev_t dev, struct uio *uiop, cred_t *credp)
 {
 	(void)credp;
-	return (physio(evblk_strategy, NULL, dev, B_READ, evblk_minphys, uiop));
+	return (physio(evio_blk_strategy, NULL, dev, B_READ, evio_blk_minphys, uiop));
 }
 
 static int
-evblk_write(dev_t dev, struct uio *uiop, cred_t *credp)
+evio_blk_write(dev_t dev, struct uio *uiop, cred_t *credp)
 {
 	(void)credp;
-	return (physio(evblk_strategy, NULL, dev, B_WRITE, evblk_minphys, uiop));
+	return (physio(evio_blk_strategy, NULL, dev, B_WRITE, evio_blk_minphys, uiop));
 }
 
 static int
-evblk_ioctl(dev_t dev, int cmd, intptr_t arg, int mode, cred_t *credp, int *rvalp)
+evio_blk_ioctl(dev_t dev, int cmd, intptr_t arg, int mode, cred_t *credp, int *rvalp)
 {
-	struct evcore_state *st = evblk_sc(dev);
+	struct evcore_state *st = evio_blk_sc(dev);
 	uint64_t cap;
 
 	(void)credp; (void)rvalp;
@@ -1329,15 +1329,15 @@ evblk_ioctl(dev_t dev, int cmd, intptr_t arg, int mode, cred_t *credp, int *rval
 	}
 }
 
-static struct cb_ops evblk_cb_ops = {
-	.cb_open = evblk_open,
-	.cb_close = evblk_close,
-	.cb_strategy = evblk_strategy,
+static struct cb_ops evio_blk_cb_ops = {
+	.cb_open = evio_blk_open,
+	.cb_close = evio_blk_close,
+	.cb_strategy = evio_blk_strategy,
 	.cb_print = nodev,
 	.cb_dump = nodev,
-	.cb_read = evblk_read,
-	.cb_write = evblk_write,
-	.cb_ioctl = evblk_ioctl,
+	.cb_read = evio_blk_read,
+	.cb_write = evio_blk_write,
+	.cb_ioctl = evio_blk_ioctl,
 	.cb_devmap = nodev,
 	.cb_mmap = nodev,
 	.cb_segmap = nodev,
@@ -1351,7 +1351,7 @@ static struct cb_ops evblk_cb_ops = {
 };
 
 static int
-evblk_attach(struct evcore_state *st, struct BarMap *bars)
+evio_blk_attach(struct evcore_state *st, struct BarMap *bars)
 {
 	int inst, rc;
 	char name[32];
@@ -1376,26 +1376,26 @@ evblk_attach(struct evcore_state *st, struct BarMap *bars)
 		return (-1);
 	}
 	mutex_init(&st->blk_mtx, NULL, MUTEX_DRIVER, NULL);
-	st->blk_unit = evblk_next_unit++;
+	st->blk_unit = evio_blk_next_unit++;
 	if (st->blk_unit < EVCORE_MAX)
-		evblk_by_unit[st->blk_unit] = st;
-	(void) snprintf(name, sizeof (name), "evblk%d", st->blk_unit);
+		evio_blk_by_unit[st->blk_unit] = st;
+	(void) snprintf(name, sizeof (name), "evio-blk%d", st->blk_unit);
 	if (ddi_create_minor_node(st->dip, name, S_IFBLK,
-	    EVBLK_MINOR_BASE + st->blk_unit, DDI_NT_BLOCK, 0) != DDI_SUCCESS) {
+	    EVIO_BLK_MINOR_BASE + st->blk_unit, DDI_NT_BLOCK, 0) != DDI_SUCCESS) {
 		dev_err(st->dip, CE_WARN, "ddi_create_minor_node(%s) failed", name);
 		return (-1);
 	}
 	dev = makedevice(ddi_driver_major(st->dip),
-	    EVBLK_MINOR_BASE + st->blk_unit);
+	    EVIO_BLK_MINOR_BASE + st->blk_unit);
 	st->blk_dev = dev;
-	dev_err(st->dip, CE_NOTE, "virtio-blk evblk%d cap=%llu bs=%u inst=%d",
+	dev_err(st->dip, CE_NOTE, "virtio-blk evio-blk%d cap=%llu bs=%u inst=%d",
 	    st->blk_unit, (unsigned long long)cap,
 	    virtio_blk_block_size_inst(inst), inst);
 	return (0);
 }
 
 static void
-evblk_detach(struct evcore_state *st)
+evio_blk_detach(struct evcore_state *st)
 {
 	if (st->blk_inst >= 0) {
 		virtio_blk_shutdown_inst(st->blk_inst);
@@ -1863,7 +1863,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		bars.bases[i] = (size_t)st->bars[i].va;
 
 	if (did == 0x1042) {
-		if (evblk_attach(st, &bars) != 0)
+		if (evio_blk_attach(st, &bars) != 0)
 			goto fail;
 		st->blk_mode = 1;
 		st->attached = 1;
@@ -2017,7 +2017,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		return (DDI_SUCCESS);
 	}
 	if (did == 0x1050) {
-		struct EvGpuTest t;
+		struct EvIoGpuTest t;
 
 		ev_gpu_selftest(&st->hal, &bars, &t);
 		if (t.init_rc != 0) {
@@ -2144,7 +2144,7 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 	st = &evcore_states[inst];
 	mutex_enter(&evcore_attach_lock);
 	if (st->blk_mode)
-		evblk_detach(st);
+		evio_blk_detach(st);
 	if (st->balloon_mode) {
 		mutex_enter(&st->lock);
 		st->balloon_stop = 1;
@@ -2208,7 +2208,7 @@ evcore_getinfo(dev_info_t *dip, ddi_info_cmd_t infocmd, void *arg, void **result
 	int inst;
 
 	/* Block device minors: resolve the unit back to its dev_info. */
-	st = evblk_sc((dev_t)(uintptr_t)arg);
+	st = evio_blk_sc((dev_t)(uintptr_t)arg);
 	devinfo = (st != NULL) ? st->dip : dip;
 	if (devinfo == NULL) {
 		*result = NULL;
@@ -2237,7 +2237,7 @@ static struct dev_ops evcore_ops_dev = {
 	.devo_attach = evcore_attach,
 	.devo_detach = evcore_detach,
 	.devo_reset = nodev,
-	.devo_cb_ops = &evblk_cb_ops,
+	.devo_cb_ops = &evio_blk_cb_ops,
 	.devo_bus_ops = NULL,
 	.devo_power = NULL,
 	.devo_quiesce = ddi_quiesce_not_supported,
@@ -2245,7 +2245,7 @@ static struct dev_ops evcore_ops_dev = {
 
 static struct modldrv evcore_modldrv = {
 	.drv_modops = &mod_driverops,
-	.drv_linkinfo = "easy-vm-virtio Rust core virtio-serial/blk",
+	.drv_linkinfo = "Easy Hypervisor Rust core virtio-serial/blk",
 	.drv_dev_ops = &evcore_ops_dev
 };
 

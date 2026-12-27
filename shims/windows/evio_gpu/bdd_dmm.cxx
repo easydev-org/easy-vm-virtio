@@ -106,7 +106,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::RecommendMonitorModes(_In_ CONST DXGKARG_RECOMMEN
 {
     PAGED_CODE();
 
-    // Advertise every EvGpu mode to the monitor mode set so the OS can select them.
+    // Advertise every EvIoGpu mode to the monitor mode set so the OS can select them.
     NTSTATUS st = AddSingleMonitorMode(pRecommendMonitorModes);
     if (!NT_SUCCESS(st))
         return st;
@@ -643,14 +643,14 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
         goto CommitVidPnExit;
     }
 
-    // EVGPU: match the virtio-gpu scanout to the pinned mode before the path is (re)activated.
+    // EVIO_GPU: match the virtio-gpu scanout to the pinned mode before the path is (re)activated.
     {
         UINT mw = pPinnedVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cx;
         UINT mh = pPinnedVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cy;
         if (mw && mh && m_Hw) {
             if (mw != m_Hw->width || mh != m_Hw->height) {
-                int32_t rrc = evgpu_hw_resize(m_Hw, mw, mh);
-                BDD_LOG_ERROR3("evgpu resize %ux%u -> %d", mw, mh, rrc);
+                int32_t rrc = evio_gpu_hw_resize(m_Hw, mw, mh);
+                BDD_LOG_ERROR3("evio-gpu resize %ux%u -> %d", mw, mh, rrc);
             }
             {
                 CURRENT_BDD_MODE* cm = &m_CurrentModes[pCommitVidPn->AffectedVidPnSourceId];
@@ -949,7 +949,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMO
     UINT WidthMax = m_CurrentModes[SourceId].DispInfo.Width;
     UINT HeightMax = m_CurrentModes[SourceId].DispInfo.Height;
 
-    // Add all predefined EvGpu modes (the virtio-gpu scanout can be resized by the host at any
+    // Add all predefined EvIoGpu modes (the virtio-gpu scanout can be resized by the host at any
     // time, so every mode up to 3840x2160 is a valid source mode; the current mode was added
     // above).
     for (UINT ModeIndex = 0; ModeIndex < C_SampleSourceModeMax; ++ModeIndex)

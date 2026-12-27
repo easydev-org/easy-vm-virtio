@@ -49,8 +49,8 @@ extern "C"
 
     #include <dispmprt.h>
 
-    /* EVGPU: portable Rust core C ABI + the Windows OnGpu hardware glue */
-    #include "evgpu_hw.h"
+    /* EVIO_GPU: portable Rust core C ABI + the Windows OnGpu hardware glue */
+    #include "evio_gpu_hw.h"
 };
 
 #define EDID_V1_BLOCK_SIZE 128
@@ -206,8 +206,8 @@ private:
     // Device information
     DXGK_DEVICE_INFO m_DeviceInfo;
 
-    // EVGPU: virtio-gpu 2D hardware (Rust core via evgpu_hw.c)
-    struct EvGpuHw* m_Hw;
+    // EVIO_GPU: virtio-gpu 2D hardware (Rust core via evio_gpu_hw.c)
+    struct EvIoGpuHw* m_Hw;
 
 public:
     BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceObject);
@@ -390,8 +390,8 @@ private:
     // Check that the hardware the driver is running on is hardware it is capable of driving.
     NTSTATUS CheckHardware();
 
-    // EVGPU: virtio-gpu 2D helpers
-    struct EvGpuHw* GetHw() const { return m_Hw; }
+    // EVIO_GPU: virtio-gpu 2D helpers
+    struct EvIoGpuHw* GetHw() const { return m_Hw; }
     NTSTATUS EvgpuStartHardware();
     VOID EvgpuStopHardware();
 

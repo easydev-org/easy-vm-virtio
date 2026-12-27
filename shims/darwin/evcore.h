@@ -23,8 +23,8 @@ public:
 };
 
 /* virtio-blk: IOService bound to 1af4:1042 publishes an IOBlockStorageDevice nub. */
-class EvBlkDriver : public IOService {
-	OSDeclareDefaultStructors(EvBlkDriver)
+class EvIoBlkDriver : public IOService {
+	OSDeclareDefaultStructors(EvIoBlkDriver)
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -41,10 +41,10 @@ private:
 	IOService *fDisk;
 };
 
-class EvBlkDisk : public IOBlockStorageDevice {
-	OSDeclareDefaultStructors(EvBlkDisk)
+class EvIoBlkDisk : public IOBlockStorageDevice {
+	OSDeclareDefaultStructors(EvIoBlkDisk)
 public:
-	bool initWithController(EvBlkDriver *controller);
+	bool initWithController(EvIoBlkDriver *controller);
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free() APPLE_KEXT_OVERRIDE;
@@ -67,12 +67,12 @@ public:
 	virtual IOReturn reportRemovability(bool *isRemovable) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn reportWriteProtection(bool *isWriteProtected) APPLE_KEXT_OVERRIDE;
 private:
-	EvBlkDriver *fController;
+	EvIoBlkDriver *fController;
 };
 
 /* virtio-net: IOKit Ethernet controller bound to 1af4:1041. */
-class EvNetDriver : public IOEthernetController {
-	OSDeclareDefaultStructors(EvNetDriver)
+class EvIoNetDriver : public IOEthernetController {
+	OSDeclareDefaultStructors(EvIoNetDriver)
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -118,11 +118,11 @@ public:
 	bool fRunning;
 };
 
-struct EvGpuMode { uint16_t width, height; };
+struct EvIoGpuMode { uint16_t width, height; };
 
 /* virtio-gpu: 2D linear framebuffer bound to 1af4:1050. */
-class EvGpu : public IOFramebuffer {
-	OSDeclareDefaultStructors(EvGpu)
+class EvIoGpu : public IOFramebuffer {
+	OSDeclareDefaultStructors(EvIoGpu)
 public:
 	virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -162,11 +162,11 @@ public:
 	 * Called from setDisplayMode() and from the host-driven RPC SET_DISPLAY. */
 	int resizeDisplay(uint32_t width, uint32_t height);
 	void applyExternalResize(uint32_t width, uint32_t height);
-	static void publishModes(EvGpu *gpu);
+	static void publishModes(EvIoGpu *gpu);
 private:
 	EvHalCtx *fCtx;
 	uint32_t fWidth, fHeight, fStride;
-	EvGpuMode fModes[16];
+	EvIoGpuMode fModes[16];
 	uint32_t fModeCount, fModeID;
 	IOFBInterruptProc fVblProc;
 	OSObject *fVblTarget;

@@ -11,10 +11,10 @@ grep -q '^device evcore' /usr/src/sys/conf/files || echo 'device evcore: wskbdde
 grep -q 'attach.*evcore at pci' /usr/src/sys/dev/pci/files.pci || \
     printf '\nattach\tevcore at pci\nfile\tdev/pci/evcore.c\t\tevcore\n' >> /usr/src/sys/dev/pci/files.pci
 awk 'BEGIN{n=split("inteldrm intagp radeondrm amdgpu iwm iwx athn rtw rtwn bwfm ath uvideo utvfu virtio vioblk vio viomb viornd vioscsi vmmci viocon viogpu",a," ");for(i=1;i<=n;i++)b[a[i]]=1} {line=$0; if (line ~ /^[ \t]*#/ || NF<3) {print line; next} if ($2=="at") {dd=$1; pp=$3; sub(/[0-9?*]+$/,"",dd); sub(/[0-9?*]+$/,"",pp); if (dd in b || pp in b) {print "#" line; next}} print line} END{print ""; print "option MULTIPROCESSOR"; print "cpu* at mainbus?"; print "evcore* at pci?"; print "wskbd* at evcore? mux 1"}' /usr/src/sys/arch/amd64/conf/GENERIC > /usr/src/sys/arch/amd64/conf/EASYFSMOD_MP
-# Register evblk in bdevsw slot 19 (was the unused RAIDframe placeholder).
+# Register evio_blk in bdevsw slot 19 (was the unused RAIDframe placeholder).
 CONFC=/usr/src/sys/arch/amd64/amd64/conf.c
-if ! grep -q evblk_open "$CONFC"; then
-    awk 'BEGIN{old="\tbdev_notdef(),\t\t\t/* 19 was: RAIDframe disk driver */"; new="\t{ evblk_open, evblk_close, evblk_strategy, evblk_ioctl, evblk_dump, evblk_size, D_DISK }, /* 19: evblk */"; decl="/* evcore real virtio-blk block device */\nextern int evblk_open(dev_t, int, int, struct proc *);\nextern int evblk_close(dev_t, int, int, struct proc *);\nextern void evblk_strategy(struct buf *);\nextern int evblk_ioctl(dev_t, u_long, caddr_t, int, struct proc *);\nextern int evblk_dump(dev_t, daddr_t, caddr_t, size_t);\nextern daddr_t evblk_size(dev_t);"} {line=$0; if (line == "struct bdevsw\tbdevsw[] =") {print decl} if (line == old) print new; else print line}' "$CONFC" > "$CONFC.new" && mv "$CONFC.new" "$CONFC"
+if ! grep -q evio_blk_open "$CONFC"; then
+    awk 'BEGIN{old="\tbdev_notdef(),\t\t\t/* 19 was: RAIDframe disk driver */"; new="\t{ evio_blk_open, evio_blk_close, evio_blk_strategy, evio_blk_ioctl, evio_blk_dump, evio_blk_size, D_DISK }, /* 19: evio-blk */"; decl="/* evcore real virtio-blk block device */\nextern int evio_blk_open(dev_t, int, int, struct proc *);\nextern int evio_blk_close(dev_t, int, int, struct proc *);\nextern void evio_blk_strategy(struct buf *);\nextern int evio_blk_ioctl(dev_t, u_long, caddr_t, int, struct proc *);\nextern int evio_blk_dump(dev_t, daddr_t, caddr_t, size_t);\nextern daddr_t evio_blk_size(dev_t);"} {line=$0; if (line == "struct bdevsw\tbdevsw[] =") {print decl} if (line == old) print new; else print line}' "$CONFC" > "$CONFC.new" && mv "$CONFC.new" "$CONFC"
 fi
 cd /usr/src/sys/arch/amd64/conf && config EASYFSMOD_MP
 O=/usr/obj/sys/arch/amd64/compile/EASYFSMOD_MP

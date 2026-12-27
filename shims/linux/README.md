@@ -8,9 +8,9 @@ Linux primitives (PCI config space via `pci_read_config_*`, BARs via `pci_iomap`
   using kernel VFS calls (filp_open/kernel_read/kernel_write/iterate_dir/kern_path/
   start_removing_dentry);
 - `evcore-blk` (1af4:1042 modern virtio-blk) registers a real `blk-mq` block device
-  `/dev/evblkN` (`blk_mq_alloc_tag_set` + `blk_mq_alloc_disk` + `add_disk`); `queue_rq` maps
+  `/dev/evio-blkN` (`blk_mq_alloc_tag_set` + `blk_mq_alloc_disk` + `add_disk`); `queue_rq` maps
   READ/WRITE/FLUSH requests to `virtio_blk_{read,write,flush}_inst`;
-- `evcore-net` (1af4:1041 modern virtio-net) registers a real `net_device` `evnetN`
+- `evcore-net` (1af4:1041 modern virtio-net) registers a real `net_device` `evio_netN`
   (`alloc_etherdev` + `register_netdev`); `ndo_start_xmit` sends via `virtio_net_tx_inst` and a
   polling kthread drains `virtio_net_rx_inst` into `netif_rx`.
 

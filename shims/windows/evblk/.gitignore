@@ -1,9 +1,0 @@
-/evblk.obj
-/evblk_hw.obj
-/gnu_stubs.obj
-/guard_thunk.o
-/evblk.ld.sys
-/evblk.sys
-/evblk.signed.sys
-/storport.def
-/libstorport.a

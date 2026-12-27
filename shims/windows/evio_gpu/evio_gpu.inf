@@ -1,55 +1,55 @@
-; Windows NT display miniport installation INF for evgpu.sys (easy-vm EvGpu).
+; Windows NT display miniport installation INF for evio_gpu.sys (Easy Hypervisor evio-gpu).
 ;
 ; A WDDM display-only miniport (KMDOD) for the virtio-gpu modern PCI function
-; 1af4:1050 driven by the EvGpu hardware glue (evgpu_hw.c + shared Rust core).
+; 1af4:1050 driven by the EvIoGpu hardware glue (evio_gpu_hw.c + shared Rust core).
 
 [Version]
 Signature="$Windows NT$"
 Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderString%
-CatalogFile=evgpu.cat
+CatalogFile=evio_gpu.cat
 DriverVer=12/25/2026, 1.0.0.0
 PnpLockdown=1
 
 [DestinationDirs]
-EvGpu.Files = 12
+EvIoGpu.Files = 12
 
 [SourceDisksNames]
-0=%EvGpuDisk%
+0=%EvIoGpuDisk%
 
 [SourceDisksFiles]
-evgpu.sys=0
+evio_gpu.sys=0
 
 [Manufacturer]
 %ManufacturerName%=Standard,NTamd64
 
 [Standard.NTamd64]
-%EvGpuDeviceName% = EvGpu_Inst, PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01
-%EvGpuDeviceName% = EvGpu_Inst, PCI\VEN_1AF4&DEV_1050
+%EvIoGpuDeviceName% = EvIoGpu_Inst, PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01
+%EvIoGpuDeviceName% = EvIoGpu_Inst, PCI\VEN_1AF4&DEV_1050
 
-[EvGpu_Inst]
+[EvIoGpu_Inst]
 FeatureScore=F9
-CopyFiles = EvGpu.Files
+CopyFiles = EvIoGpu.Files
 
-[EvGpu_Inst.Services]
-AddService = evgpu,0x00000002,EvGpu_Service_Inst
+[EvIoGpu_Inst.Services]
+AddService = evio_gpu,0x00000002,EvIoGpu_Service_Inst
 
-[EvGpu_Service_Inst]
+[EvIoGpu_Service_Inst]
 ServiceType = %SERVICE_KERNEL_DRIVER%
 StartType = %SERVICE_DEMAND_START%
 ErrorControl = %SERVICE_ERROR_IGNORE%
-ServiceBinary = %12%\evgpu.sys
+ServiceBinary = %12%\evio_gpu.sys
 LoadOrderGroup = Video
 
-[EvGpu.Files]
-evgpu.sys
+[EvIoGpu.Files]
+evio_gpu.sys
 
 [Strings]
 ProviderString="EasyDev"
 ManufacturerName="EasyDev"
-EvGpuDisk="EasyVM EvGpu"
-EvGpuDeviceName="EasyVM EvGpu Display Adapter"
+EvIoGpuDisk="Easy Hypervisor evio-gpu"
+EvIoGpuDeviceName="Easy Hypervisor evio-gpu Display Adapter"
 
 SERVICE_DEMAND_START = 0x00000003
 SERVICE_KERNEL_DRIVER = 0x00000001

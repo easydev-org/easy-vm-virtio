@@ -7,7 +7,7 @@
     <key>CFBundleExecutable</key>
     <string>evcore</string>
     <key>CFBundleGetInfoString</key>
-    <string>1.0.0, easy-vm-virtio Darwin IOKit kext shim.</string>
+    <string>1.0.0, Easy Hypervisor Darwin IOKit kext shim.</string>
     <key>CFBundleIdentifier</key>
     <string>org.easydev.driver.evcore</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -39,12 +39,12 @@
             <key>IOMatchCategory</key>
             <string>evcore</string>
         </dict>
-        <key>evblk</key>
+        <key>evio_blk</key>
         <dict>
             <key>CFBundleIdentifier</key>
             <string>org.easydev.driver.evcore</string>
             <key>IOClass</key>
-            <string>EvBlkDriver</string>
+            <string>EvIoBlkDriver</string>
             <key>IOPCIPrimaryMatch</key>
             <string>0x10421af4</string>
             <key>IOProbeScore</key>
@@ -52,14 +52,14 @@
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
             <key>IOMatchCategory</key>
-            <string>EvBlkDriver</string>
+            <string>EvIoBlkDriver</string>
         </dict>
-        <key>evnet</key>
+        <key>evio_net</key>
         <dict>
             <key>CFBundleIdentifier</key>
             <string>org.easydev.driver.evcore</string>
             <key>IOClass</key>
-            <string>EvNetDriver</string>
+            <string>EvIoNetDriver</string>
             <key>IOPCIPrimaryMatch</key>
             <string>0x10001af4 0x10411af4</string>
             <key>IOProbeScore</key>
@@ -67,14 +67,14 @@
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
             <key>IOMatchCategory</key>
-            <string>EvNetDriver</string>
+            <string>EvIoNetDriver</string>
         </dict>
-        <key>evgpu</key>
+        <key>evio_gpu</key>
         <dict>
             <key>CFBundleIdentifier</key>
             <string>org.easydev.driver.evcore</string>
             <key>IOClass</key>
-            <string>EvGpu</string>
+            <string>EvIoGpu</string>
             <key>IOPCIPrimaryMatch</key>
             <string>0x10501af4</string>
             <key>IOProbeScore</key>
@@ -82,7 +82,7 @@
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
             <key>IOMatchCategory</key>
-            <string>EvGpu</string>
+            <string>EvIoGpu</string>
         </dict>
     </dict>
     <key>OSBundleLibraries</key>

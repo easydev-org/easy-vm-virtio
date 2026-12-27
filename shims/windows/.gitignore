@@ -6,7 +6,7 @@
 __pycache__/
 *.pyc
 
-/shims/windows/evgpu/*.obj
-/shims/windows/evgpu/*.log
-/shims/windows/evgpu/sec.c
-/shims/windows/evgpu/*.signed.sys
+/shims/windows/evio_gpu/*.obj
+/shims/windows/evio_gpu/*.log
+/shims/windows/evio_gpu/sec.c
+/shims/windows/evio_gpu/*.signed.sys

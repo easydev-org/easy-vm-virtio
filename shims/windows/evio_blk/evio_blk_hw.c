@@ -1,10 +1,10 @@
-/* evblk_hw.c - HalTable + BAR/DMA glue for evblk.sys (StorPort miniport). */
+/* evio_blk_hw.c - HalTable + BAR/DMA glue for evio_blk.sys (StorPort miniport). */
 #include <ntddk.h>
 #include <storport.h>
 
 #include <stdint.h>
 #include <stddef.h>
-#include "evblk_hw.h"
+#include "evio_blk_hw.h"
 
 static uint8_t h_mmio_read8(void *ctx, size_t a) { (void)ctx; return *(volatile uint8_t *)a; }
 static void h_mmio_write8(void *ctx, size_t a, uint8_t v) { (void)ctx; *(volatile uint8_t *)a = v; }
@@ -14,25 +14,25 @@ static uint32_t h_mmio_read32(void *ctx, size_t a) { (void)ctx; return *(volatil
 static void h_mmio_write32(void *ctx, size_t a, uint32_t v) { (void)ctx; *(volatile uint32_t *)a = v; }
 
 /* StorPortGetBusData has no offset argument: refresh the 256-byte config snapshot. */
-static void evblk_cfg_refresh(EVBLK_ADAPTER *a)
+static void evio_blk_cfg_refresh(EVIO_BLK_ADAPTER *a)
 {
     StorPortGetBusData(a->StorExt, PCIConfiguration, a->Bus, a->Slot, a->cfg, 256);
 }
 
 static uint32_t h_pci_read_config(void *ctx, uint16_t off, uint8_t len)
 {
-    EVBLK_ADAPTER *a = (EVBLK_ADAPTER *)ctx;
+    EVIO_BLK_ADAPTER *a = (EVIO_BLK_ADAPTER *)ctx;
     uint32_t val = 0;
     if (len > 4) len = 4;
     if (off + len > 256) return 0;
-    evblk_cfg_refresh(a);
+    evio_blk_cfg_refresh(a);
     memcpy(&val, &a->cfg[off], len);
     return val;
 }
 
 static void h_pci_write_config(void *ctx, uint16_t off, uint8_t len, uint32_t val)
 {
-    EVBLK_ADAPTER *a = (EVBLK_ADAPTER *)ctx;
+    EVIO_BLK_ADAPTER *a = (EVIO_BLK_ADAPTER *)ctx;
     if (len > 4) len = 4;
     StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &val, off, len);
 }
@@ -80,7 +80,7 @@ static void h_log(void *ctx, uint8_t level, const uint8_t *msg, size_t len)
     (void)ctx; (void)level; (void)msg; (void)len;
 }
 
-static void map_bars(EVBLK_ADAPTER *a)
+static void map_bars(EVIO_BLK_ADAPTER *a)
 {
     int i;
     memset(&a->barmap, 0, sizeof(a->barmap));
@@ -92,7 +92,7 @@ static void map_bars(EVBLK_ADAPTER *a)
         STOR_PHYSICAL_ADDRESS pa;
         PVOID va;
 
-        evblk_cfg_refresh(a);
+        evio_blk_cfg_refresh(a);
         memcpy(&lo, &a->cfg[0x10 + i * 4], 4);
         if (lo == 0 || lo == 0xffffffffu) continue;
         if (lo & 1) continue;
@@ -109,7 +109,7 @@ static void map_bars(EVBLK_ADAPTER *a)
             StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &w, (ULONG)(0x10 + i * 4), 4);
             if (is64)
                 StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &w, (ULONG)(0x14 + i * 4), 4);
-            evblk_cfg_refresh(a);
+            evio_blk_cfg_refresh(a);
             memcpy(&mask_lo, &a->cfg[0x10 + i * 4], 4);
             StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &lo, (ULONG)(0x10 + i * 4), 4);
             if (is64)
@@ -136,7 +136,7 @@ static void map_bars(EVBLK_ADAPTER *a)
     }
 }
 
-NTSTATUS evblk_hw_start(PEVBLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG slot)
+NTSTATUS evio_blk_hw_start(PEVIO_BLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG slot)
 {
     uint16_t cmd = 0;
     int32_t rc;
@@ -147,7 +147,7 @@ NTSTATUS evblk_hw_start(PEVBLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG slot)
     a->virtio_inst = -1;
 
     map_bars(a);
-    evblk_cfg_refresh(a);
+    evio_blk_cfg_refresh(a);
     memcpy(&cmd, &a->cfg[4], 2);
     cmd |= 0x6;
     StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &cmd, 4, 2);
@@ -186,7 +186,7 @@ NTSTATUS evblk_hw_start(PEVBLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG slot)
     return a->ready ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
-VOID evblk_hw_stop(PEVBLK_ADAPTER a)
+VOID evio_blk_hw_stop(PEVIO_BLK_ADAPTER a)
 {
     int i;
     if (a->virtio_inst >= 0) {
@@ -203,7 +203,7 @@ VOID evblk_hw_stop(PEVBLK_ADAPTER a)
     a->ready = 0;
 }
 
-BOOLEAN evblk_hw_read(PEVBLK_ADAPTER a, UINT64 lba, PVOID buf, ULONG bytes)
+BOOLEAN evio_blk_hw_read(PEVIO_BLK_ADAPTER a, UINT64 lba, PVOID buf, ULONG bytes)
 {
     ULONG done = 0;
     UCHAR *p = (UCHAR *)buf;
@@ -223,7 +223,7 @@ BOOLEAN evblk_hw_read(PEVBLK_ADAPTER a, UINT64 lba, PVOID buf, ULONG bytes)
     return done == bytes;
 }
 
-BOOLEAN evblk_hw_write(PEVBLK_ADAPTER a, UINT64 lba, PVOID buf, ULONG bytes)
+BOOLEAN evio_blk_hw_write(PEVIO_BLK_ADAPTER a, UINT64 lba, PVOID buf, ULONG bytes)
 {
     ULONG done = 0;
     UCHAR *p = (UCHAR *)buf;
@@ -243,7 +243,7 @@ BOOLEAN evblk_hw_write(PEVBLK_ADAPTER a, UINT64 lba, PVOID buf, ULONG bytes)
     return done == bytes;
 }
 
-BOOLEAN evblk_hw_flush(PEVBLK_ADAPTER a)
+BOOLEAN evio_blk_hw_flush(PEVIO_BLK_ADAPTER a)
 {
     if (!a->ready || a->virtio_inst < 0) return FALSE;
     return virtio_blk_flush_inst(a->virtio_inst) >= 0;
