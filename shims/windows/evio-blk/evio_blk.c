@@ -417,6 +417,12 @@ static BOOLEAN evio_blk_hw_interrupt(PVOID DeviceExtension)
     return TRUE;
 }
 
+static BOOLEAN evio_blk_hw_ms_interrupt(PVOID DeviceExtension, ULONG MessageId)
+{
+    (void)DeviceExtension; (void)MessageId;
+    return TRUE;
+}
+
 static BOOLEAN evio_blk_hw_adapter_state(PVOID DeviceExtension, PVOID Context, BOOLEAN SaveState)
 {
     (void)DeviceExtension; (void)Context; (void)SaveState;
@@ -455,9 +461,14 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
     ConfigInfo->ScatterGather = TRUE;
     ConfigInfo->CachesData = TRUE;
     ConfigInfo->WmiDataProvider = FALSE;
-    ConfigInfo->MaximumTransferLength = 0x100000; /* 1 MiB per SRB; core chunks in StartIo */
     ConfigInfo->NumberOfPhysicalBreaks = 0x20;
-    ConfigInfo->AlignmentMask = 0;
+    /* MaximumTransferLength must not exceed NumberOfPhysicalBreaks * PAGE_SIZE; StorPort
+     * validates this after HwFindAdapter and tears the adapter down when it is inconsistent. */
+    ConfigInfo->MaximumTransferLength = 0x20 * PAGE_SIZE;
+    ConfigInfo->MaxIOsPerLun = 1;
+    ConfigInfo->InitialLunQueueDepth = 1;
+    ConfigInfo->MaxNumberOfIO = 1;
+    ConfigInfo->AlignmentMask = 0x3;
     ConfigInfo->MapBuffers = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
     ConfigInfo->NeedPhysicalAddresses = FALSE;
     ConfigInfo->TaggedQueuing = FALSE;
@@ -475,7 +486,9 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
     ConfigInfo->SrbExtensionSize = 0;
     ConfigInfo->Dma64BitAddresses = SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED;
     ConfigInfo->VirtualDevice = FALSE;
-    ConfigInfo->SynchronizationModel = StorSynchronizeHalfDuplex;
+    ConfigInfo->SynchronizationModel = StorSynchronizeFullDuplex;
+    ConfigInfo->HwMSInterruptRoutine = evio_blk_hw_ms_interrupt;
+    ConfigInfo->InterruptSynchronizationMode = InterruptSynchronizePerMessage;
     ev_blk_trace("evio-blk find_adapter FOUND returning\\r\\n");
     return SP_RETURN_FOUND;
 }

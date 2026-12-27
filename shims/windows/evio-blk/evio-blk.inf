@@ -32,6 +32,18 @@ evio-blk.sys=0
 [EvioBlk_Inst]
 CopyFiles = EvioBlk.Files
 
+[EvioBlk_Inst.HW]
+AddReg = EvioBlk_HW_AddReg
+
+[EvioBlk_HW_AddReg]
+HKR, "Interrupt Management",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 257
+HKR, "Interrupt Management\Affinity Policy",, 0x00000010
+HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 5
+HKR, "Interrupt Management\Affinity Policy", GroupPolicy, 0x00010001, 1
+
 [EvioBlk_Inst.Services]
 AddService = evio-blk,0x00000002,EvioBlk_Service_Inst
 
@@ -41,6 +53,11 @@ StartType = %SERVICE_BOOT_START%
 ErrorControl = %SERVICE_ERROR_NORMAL%
 ServiceBinary = %12%\evio-blk.sys
 LoadOrderGroup = SCSI Miniport
+AddReg = EvioBlk_Params_AddReg
+
+[EvioBlk_Params_AddReg]
+HKR, "Parameters\PnpInterface", "5", 0x00010001, 1
+HKR, "Parameters", "BusType", 0x00010001, 1
 
 [EvioBlk.Files]
 evio-blk.sys
