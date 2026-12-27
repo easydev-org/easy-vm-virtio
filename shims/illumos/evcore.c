@@ -98,6 +98,11 @@ struct evcore_state {
 	int rng_mode;
 	int balloon_mode;
 	int port;
+	/* Native virtio-balloon */
+#define EVBALLOON_MAX_PAGES 8192
+	void *balloon_va[EVBALLOON_MAX_PAGES];
+	int balloon_npages;
+	volatile int balloon_stop;
 	ddi_taskq_t *tq;
 	kmutex_t lock;
 	kcondvar_t cv;
@@ -1398,6 +1403,61 @@ evblk_detach(struct evcore_state *st)
 	}
 }
 
+/* ---- native virtio-balloon ---- */
+extern struct as kas;
+extern int newproc(void (*)(), caddr_t, id_t, int, struct contract **, pid_t);
+
+static void
+evcore_balloon_loop(void *arg)
+{
+	struct evcore_state *st = arg;
+
+	for (;;) {
+		uint32_t target;
+
+		mutex_enter(&st->lock);
+		if (st->balloon_stop) {
+			mutex_exit(&st->lock);
+			break;
+		}
+		mutex_exit(&st->lock);
+		(void)virtio_balloon_config_actual();
+		target = virtio_balloon_num_pages();
+		while (virtio_balloon_actual() < target &&
+		    st->balloon_npages < EVBALLOON_MAX_PAGES) {
+			caddr_t va;
+			pfn_t pfn;
+			uint32_t pfnu;
+
+			va = kmem_alloc(PAGESIZE, KM_SLEEP);
+			if (va == NULL)
+				break;
+			pfn = hat_getpfnum(kas.a_hat, va);
+			if (pfn == PFN_INVALID) {
+				kmem_free(va, PAGESIZE);
+				break;
+			}
+			pfnu = (uint32_t)pfn;
+			if (virtio_balloon_inflate(&pfnu, 1) != 1) {
+				kmem_free(va, PAGESIZE);
+				break;
+			}
+			st->balloon_va[st->balloon_npages++] = va;
+		}
+		while (virtio_balloon_actual() > target && st->balloon_npages > 0) {
+			void *va = st->balloon_va[st->balloon_npages - 1];
+			uint32_t pfnu = (uint32_t)hat_getpfnum(kas.a_hat, (caddr_t)va);
+
+			if (virtio_balloon_deflate(&pfnu, 1) != 1)
+				break;
+			st->balloon_npages--;
+			kmem_free(va, PAGESIZE);
+		}
+		delay(drv_usectohz(100000));
+	}
+	thread_exit();
+}
+
 /* ---- polling taskq ---- */
 
 /*
@@ -1817,12 +1877,27 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    (unsigned long long)t.feats, t.num_pages, t.inf_rc, t.actual_after_inf,
 		    t.def_rc, t.actual_after_def);
 		dev_err(dip, CE_NOTE, t.pass ? "BALLOON_TEST PASS" : "BALLOON_TEST FAIL");
+		if (virtio_balloon_init_pci(&st->hal, &bars) == 0) {
+			int perr;
+
+			st->balloon_stop = 0;
+			st->balloon_npages = 0;
+			perr = newproc((void (*)())evcore_balloon_loop, (caddr_t)st,
+			    syscid, minclsyspri, NULL, 0);
+			if (perr == 0) {
+				dev_err(dip, CE_NOTE, "virtio-balloon registered as native balloon device");
+				st->balloon_mode = 1;
+				st->attached = 1;
+				evcore_ndev++;
+				mutex_exit(&evcore_attach_lock);
+				return (DDI_SUCCESS);
+			}
+			dev_err(dip, CE_WARN, "newproc(balloon) failed %d", perr);
+			virtio_balloon_shutdown();
+		}
 		ev_unmap_bars(st);
 		ev_free_dma(st);
 		pci_config_teardown(&st->pci_h);
-		st->balloon_mode = 1;
-		st->attached = 1;
-		evcore_ndev++;
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
 	}
@@ -2028,6 +2103,20 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 	mutex_enter(&evcore_attach_lock);
 	if (st->blk_mode)
 		evblk_detach(st);
+	if (st->balloon_mode) {
+		st->balloon_stop = 1;
+		delay(drv_usectohz(300000));
+		for (int i = st->balloon_npages - 1; i >= 0; i--) {
+			uint32_t pfnu = (uint32_t)hat_getpfnum(kas.a_hat,
+			    (caddr_t)st->balloon_va[i]);
+
+			(void)virtio_balloon_deflate(&pfnu, 1);
+			kmem_free(st->balloon_va[i], PAGESIZE);
+		}
+		st->balloon_npages = 0;
+		virtio_balloon_shutdown();
+		st->balloon_mode = 0;
+	}
 	if (st->blk_mode || st->rng_mode || st->balloon_mode ||
 	    st->input_mode || st->gpu_mode ||
 	    st->snd_mode || st->evio_mode) {
