@@ -300,6 +300,17 @@ kext 链接：core 的 `-bundle` 链接使用新 `libvirtio_core.a`，并附一�
 `shims/darwin/evcore_test_real.py` 的 `EVCORE_EXTRA`）。PureDarwin 盘走 AHCI 启动的
 旧测试脚本 `evcore_test.py` 仍保留。
 
+PureDarwin 全设备回归（`evcore.bundle` 经 `kc-builder` 重新组装进 boot KC，QEMU q35 + OVMF +
+virtio-blk/rng/balloon/keyboard/serial 同时挂载）实测：`evio-blk0: /dev/evio-blk0 cap=8192 block=512`
+（`IOMediaBSDClient: media=Easy Hypervisor evio-blk Media -> disk1`）、`RNG_TEST PASS` +
+`virtio-rng wrote 64 bytes to XNU random (ret=0)`、`INPUT_TEST PASS` + `virtio-input registered as
+native IOHIKeyboard`（QMP `send-key a`/`b` 串口回显 `a\x08ab`）、`BALLOON_TEST PASS` +
+`virtio-balloon registered as native balloon device`（QMP `balloon`/`query-balloon` 实测
+`actual` 2147483648 -> 2142924800 -> 2138075136，逐页 inflate；恢复中）、`SERIAL_TEST PASS`。
+同时修复：`virtio_serial_shutdown()` 不再重置全局 `dma_pool`（其他设备共用同一池，原先会把
+virtio-serial 启动后已分配的 evio-blk/rng/input/balloon DMA chunk 提前释放，导致
+`BlkState::submit` 在首次块 I/O 时 page fault panic）。
+
 ## 构建
 
 ### Rust core（各平台共用）
