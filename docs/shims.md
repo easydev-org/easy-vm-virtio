@@ -384,8 +384,12 @@ EVSIGN_CERT=cert.pem EVSIGN_KEY=key.pem ./build.sh  # Authenticode 签名（test
   五个 modern scratch 设备，期望 `INPUT/P9/SCSI/GPU/SND_TEST PASS`（`EVCORE_OLDONLY=1` 可只跑旧五项）。
 - ReactOS x64：`shims/windows/evcore_reactos_test.py`（ReactOS 0.4.17-dev x64 boot CD Live 镜像，
   `evcore.sys` 作为 boot-start service；FreeLoader 不能带 virtio-blk 盘启动，所以 rng/balloon/
-  net/serial 开机直接挂，blk 在内核 banner 出现后用 QMP 热插拔；从 COM1 读报告）→
-  `REACTOS_EVCORE_TEST PASS`（`RNG/BALLOON/NET/SERIAL/BLK_TEST PASS`）。
+  net/serial 开机直接挂，blk 在 QEMU 启动约 12.5 s 后用 QMP 热插拔（LiveImg 入口不在 COM1 打
+  内核 banner，故按时间点热插拔；`evcore.sys` 的 BAR 分配代码负责给它分配 BAR）；从 COM1 读报告）→
+  `REACTOS_EVCORE_TEST PASS`（`RNG/BALLOON/NET/SERIAL/BLK_TEST PASS`；ReactOS 1586 实测
+  `rng id=1044 ... RNG_TEST PASS`、`balloon ... BALLOON_TEST PASS`、`virtio-balloon registered as native balloon device`、
+  `net id=1041 ... NET_TEST PASS`、`serial id=1043 ... SERIAL_TEST PASS`、
+  `blk id=1042 init=0 cap=8192 blksize=512 feats=0x130000044 read0=512 write=512 flush=0 readback=512 data=BLK-WRITE-TEST-WINDOWS-O -> BLK_TEST PASS`）。
 - Windows 11 x64（真实 tiny11core 发布盘，`10.0.26200.6584`）：
   `shims/windows/evcore_tiny11_test.py`（盘内自带 `easyvm-agent` 作为 boot service 反连
   `172.30.0.1:47590`；第一阶段开 testsigning、把测试 CA 加进 Root/TrustedPublisher、推送

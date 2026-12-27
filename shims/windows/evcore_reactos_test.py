@@ -8,8 +8,10 @@ on COM1 because the live CD has no writable report path).
 
 Notes measured on this image:
   * FreeLoader hangs on a virtio-blk disk present at boot, so rng/balloon/net/
-    serial are attached at boot and blk is hot-plugged over QMP right after the
-    kernel banner appears; the driver's BAR-placement code handles its BARs.
+    serial are attached at boot and blk is hot-plugged over QMP ~12.5 s after
+    QEMU starts (after FreeLoader handed off to the kernel, before evcore's
+    PCI scan); the LiveImg entry produces no COM1 kernel banner, so the
+    hot-plug point is time-based, not log-based.
   * The serial test needs a live port, so a host unix socket serves the
     virtserialport chardev.
   * The debug COM1 kernel repeats its banner in KD packets; the report markers
@@ -83,12 +85,12 @@ try:
 
     qcmd({"execute": "qmp_capabilities"})
     plugged = False
-    deadline = time.time() + 360
+    started = time.time()
+    deadline = started + 360
     text = ''
     while time.time() < deadline:
-        text = ser.read_bytes().decode('latin-1') if ser.exists() else ''
-        if not plugged and 'ReactOS 0.4' in text:
-            qcmd({"execute": "stop"})
+        text = ser.read_bytes().decode('latin-1').replace('\x00', '') if ser.exists() else ''
+        if not plugged and time.time() - started >= 12.5:
             qcmd({"execute": "blockdev-add", "arguments": {
                 "driver": "raw", "node-name": "vb",
                 "file": {"driver": "file", "filename": str(blk)}}})
@@ -96,12 +98,11 @@ try:
                 "driver": "virtio-blk-pci-non-transitional", "id": "vblk",
                 "drive": "vb", "bus": "pci.0"}})
             print("hotplug blk:", r, flush=True)
-            qcmd({"execute": "cont"})
             plugged = True
         if 'EVCORE_REPORT_END' in text and plugged:
             break
-        time.sleep(1)
-    text = ser.read_bytes().decode('latin-1') if ser.exists() else ''
+        time.sleep(0.1)
+    text = ser.read_bytes().decode('latin-1').replace('\x00', '') if ser.exists() else ''
     i = text.find('EVCORE_REPORT_BEGIN')
     j = text.find('EVCORE_REPORT_END', i if i >= 0 else 0)
     report = text[i:j + 25] if i >= 0 and j >= 0 else ''
