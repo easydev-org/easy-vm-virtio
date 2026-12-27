@@ -567,6 +567,11 @@ pub unsafe extern "C" fn virtio_serial_write(buf: *const u8, len: usize) -> i32 
 }
 
 /// C ABI: tear down the device.
+///
+/// The shared DMA pool is NOT reset here: other virtio devices (blk/net/rng/input/
+/// balloon/gpu/snd) may already have live queues allocated from the same global
+/// pool, and releasing every chunk would free their DMA buffers out from under
+/// them.  Use [`virtio_dma_pool_reset`] explicitly at module unload.
 #[no_mangle]
 pub unsafe extern "C" fn virtio_serial_shutdown() {
     if let Some(d) = DEV.take() {
@@ -574,7 +579,6 @@ pub unsafe extern "C" fn virtio_serial_shutdown() {
         drop(d);
     }
     IN_USE.store(false, Ordering::SeqCst);
-    crate::dma_pool::reset();
 }
 
 /// C ABI: create a virtio-serial device on a virtio-pci modern function using `hal` and the
