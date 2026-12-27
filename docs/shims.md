@@ -300,6 +300,28 @@ kext 链接：core 的 `-bundle` 链接使用新 `libvirtio_core.a`，并附一�
 `shims/darwin/evcore_test_real.py` 的 `EVCORE_EXTRA`）。PureDarwin 盘走 AHCI 启动的
 旧测试脚本 `evcore_test.py` 仍保留。
 
+重命名后各 OS shim 构建回归（`evio_blk`/`evio_net`/`evio_gpu` 符号与设备名）：
+- FreeBSD 15.2 kmod 在 Linux 上用 FreeBSD clang 重新编译（`evcore.c` + 新 `virtio_core_kmod.o`），
+  `nm` 确认 `evio_blk_open/strategy/close`、`evio_net_init` 等符号；guest（AHCI 启动）实测
+  `evcore0: virtio-blk /dev/evio-blk0 cap=8192 bs=512 inst=0`、`evio-net0: Ethernet address:
+  52:54:00:12:34:56`、`virtio-rng registered as random(4) source`、`virtio-input registered as
+  evdev`、`virtio-balloon registered as native balloon device`、`EVIO_CHANNEL_TEST PASS`、
+  `EVRP server running on evio-channel`（EVRP `/healthz`、`/info` 返回 `fileos-freebsd-1`）。
+- NetBSD 11.1 `evcore.kmod` 用 NetBSD tooldir 重新编译（同时修复 `evcore_attach` evio 分支
+  `return 0` in void 警告），guest 加载后 `virtio-rng registered as rnd(4) source (64 bytes)`、
+  `virtio-balloon registered as native balloon device`、`virtio-input registered as wskbd
+  (wskbd1)`、`RNG/BALLOON/INPUT_TEST PASS`。
+- DragonFly 6.4 kmod 在 DragonFly 6.4.2 builder 中重新编译（`evcore.o` + `virtio_core_kmod.o`，
+  `ld -r`），`nm` 确认 `evio_blk_*` 符号。
+- OpenBSD 8.0 内建内核在 OpenBSD builder 中重新编译（`build-in-openbsd.sh` 改名后的
+  `evio_blk_*` bdevsw 槽位），产出 `bsd` 含 `evio-blk`/`evio-net` 设备名。
+- illumos 用 gcc-14 重新编译 `evcore` 与 `evio_net` 两个 kmod（`ld -ztype=kmod`），符号/字符串
+  含 `evio_blk`/`evio_net`。
+- Haiku 用 clang `-target x86_64-unknown-haiku` + 新 core 重新编译 add-on，通过 `bfs_shell`
+  写入镜像后实测：`evcore: virtio-blk disk/virtual/evio_blk/0/raw cap=8192 -> real block
+  device`、`RNG_TEST PASS` + `virtio-rng added 64 bytes to Haiku random(4)`、`BALLOON_TEST PASS`
+  + `virtio-balloon registered as native balloon device`、`INPUT_TEST PASS`、`GPU_TEST PASS`。
+
 PureDarwin 全设备回归（`evcore.bundle` 经 `kc-builder` 重新组装进 boot KC，QEMU q35 + OVMF +
 virtio-blk/rng/balloon/keyboard/serial 同时挂载）实测：`evio-blk0: /dev/evio-blk0 cap=8192 block=512`
 （`IOMediaBSDClient: media=Easy Hypervisor evio-blk Media -> disk1`）、`RNG_TEST PASS` +
