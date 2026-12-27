@@ -54,6 +54,11 @@
 #include <linux/mm.h>
 #include <linux/input.h>
 #include <linux/input-event-codes.h>
+#if defined(CONFIG_SND) && IS_ENABLED(CONFIG_SND_PCM)
+#include <sound/core.h>
+#include <sound/pcm.h>
+#include <sound/pcm_params.h>
+#endif
 
 #include "evcore_abi.h"
 
@@ -1843,6 +1848,23 @@ struct evaux_dev {
 	int balloon_npages;
 	struct task_struct *balloon_thread;
 	volatile int balloon_stop;
+#if defined(CONFIG_SND) && IS_ENABLED(CONFIG_SND_PCM)
+	struct snd_card *snd_card;
+	struct snd_pcm *snd_pcm;
+	struct snd_pcm_substream *snd_sub;
+	struct task_struct *snd_thread;
+	volatile int snd_stop;
+	volatile int snd_running;
+	u32 snd_stream_id;
+	u8 snd_fmt;
+	u8 snd_rate;
+	u8 snd_channels;
+	u32 snd_buffer_bytes;
+	u32 snd_period_bytes;
+	u32 snd_frame_bytes;
+	unsigned int snd_hw_ptr;
+	struct BarMap snd_bars;
+#endif
 };
 
 static int evaux_map_bars(struct evaux_dev *d, struct BarMap *bars)
@@ -1987,6 +2009,368 @@ static int evaux_balloon_thread(void *arg)
 	return 0;
 }
 
+#if defined(CONFIG_SND) && IS_ENABLED(CONFIG_SND_PCM)
+static u8 evsnd_virtio_format(snd_pcm_format_t f)
+{
+	switch (f) {
+	case SNDRV_PCM_FORMAT_U8: return 4;
+	case SNDRV_PCM_FORMAT_S16_LE: return 5;
+	case SNDRV_PCM_FORMAT_S24_3LE: return 11;
+	case SNDRV_PCM_FORMAT_S32_LE: return 17;
+	case SNDRV_PCM_FORMAT_FLOAT_LE: return 19;
+	default: return 0xff;
+	}
+}
+
+static u8 evsnd_virtio_rate(unsigned int rate)
+{
+	switch (rate) {
+	case 5512: return 0;
+	case 8000: return 1;
+	case 11025: return 2;
+	case 16000: return 3;
+	case 22050: return 4;
+	case 32000: return 5;
+	case 44100: return 6;
+	case 48000: return 7;
+	case 64000: return 8;
+	case 88200: return 9;
+	case 96000: return 10;
+	case 176400: return 11;
+	case 192000: return 12;
+	default: return 0xff;
+	}
+}
+
+static int evsnd_open(struct snd_pcm_substream *substream)
+{
+	struct evaux_dev *d = snd_pcm_substream_chip(substream);
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	uint8_t dir = 0;
+	uint32_t feats = 0, chmin = 0, chmax = 0;
+	uint64_t formats = 0, rates = 0;
+	u64 fmtbits = 0;
+	unsigned int ratebits = 0;
+	int i;
+
+	(void)d;
+	if (virtio_snd_pcm_info(d->snd_stream_id, &dir, &feats, &formats, &rates,
+				(uint8_t *)&chmin, (uint8_t *)&chmax) != 0)
+		return -ENODEV;
+	if (formats & (1ULL << 4))
+		fmtbits |= SNDRV_PCM_FMTBIT_U8;
+	if (formats & (1ULL << 5))
+		fmtbits |= SNDRV_PCM_FMTBIT_S16_LE;
+	if (formats & (1ULL << 11))
+		fmtbits |= SNDRV_PCM_FMTBIT_S24_3LE;
+	if (formats & (1ULL << 17))
+		fmtbits |= SNDRV_PCM_FMTBIT_S32_LE;
+	if (formats & (1ULL << 19))
+		fmtbits |= SNDRV_PCM_FMTBIT_FLOAT_LE;
+	if (!fmtbits)
+		fmtbits = SNDRV_PCM_FMTBIT_S16_LE;
+	for (i = 0; i <= 12; i++)
+		if (rates & (1ULL << i))
+			ratebits |= 1U << i;
+	if (!ratebits)
+		ratebits = SNDRV_PCM_RATE_48000;
+
+	runtime->hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
+			   SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BATCH |
+			   SNDRV_PCM_INFO_BLOCK_TRANSFER;
+	runtime->hw.formats = fmtbits;
+	runtime->hw.rates = ratebits;
+	runtime->hw.rate_min = 5512;
+	runtime->hw.rate_max = 192000;
+	runtime->hw.channels_min = chmin ? chmin : 1;
+	runtime->hw.channels_max = chmax ? chmax : 2;
+	runtime->hw.buffer_bytes_max = 64 * 1024;
+	runtime->hw.period_bytes_min = 256;
+	runtime->hw.period_bytes_max = 32 * 1024;
+	runtime->hw.periods_min = 2;
+	runtime->hw.periods_max = 16;
+	runtime->hw.fifo_size = 0;
+	snd_pcm_set_sync(substream);
+	return 0;
+}
+
+static int evsnd_close(struct snd_pcm_substream *substream)
+{
+	(void)substream;
+	return 0;
+}
+
+static int evsnd_hw_params(struct snd_pcm_substream *substream,
+			   struct snd_pcm_hw_params *params)
+{
+	struct evaux_dev *d = snd_pcm_substream_chip(substream);
+	snd_pcm_format_t fmt = params_format(params);
+	unsigned int rate = params_rate(params);
+	unsigned int ch = params_channels(params);
+	u32 period_bytes;
+	u8 vfmt = evsnd_virtio_format(fmt);
+	u8 vrate = evsnd_virtio_rate(rate);
+	int rc;
+
+	if (vfmt == 0xff || vrate == 0xff)
+		return -EINVAL;
+	d->snd_fmt = vfmt;
+	d->snd_rate = vrate;
+	d->snd_channels = (u8)ch;
+	d->snd_frame_bytes = (u32)(snd_pcm_format_physical_width(fmt) / 8) * ch;
+	if (!d->snd_frame_bytes)
+		return -EINVAL;
+	d->snd_buffer_bytes = params_buffer_bytes(params);
+	period_bytes = (u32)params_period_size(params) * d->snd_frame_bytes;
+	if (!period_bytes)
+		return -EINVAL;
+	d->snd_period_bytes = period_bytes;
+	rc = virtio_snd_pcm_setup(d->snd_stream_id, d->snd_buffer_bytes,
+				  d->snd_period_bytes, d->snd_channels,
+				  d->snd_fmt, d->snd_rate);
+	if (rc != 0)
+		return -EIO;
+	return 0;
+}
+
+static int evsnd_hw_free(struct snd_pcm_substream *substream)
+{
+	struct evaux_dev *d = snd_pcm_substream_chip(substream);
+
+	(void)virtio_snd_pcm_release(d->snd_stream_id);
+	return 0;
+}
+
+static int evsnd_prepare(struct snd_pcm_substream *substream)
+{
+	struct evaux_dev *d = snd_pcm_substream_chip(substream);
+	int rc;
+
+	d->snd_hw_ptr = 0;
+	rc = virtio_snd_pcm_setup(d->snd_stream_id, d->snd_buffer_bytes,
+				  d->snd_period_bytes, d->snd_channels,
+				  d->snd_fmt, d->snd_rate);
+	if (rc != 0)
+		return -EIO;
+	return 0;
+}
+
+static int evsnd_trigger(struct snd_pcm_substream *substream, int cmd)
+{
+	struct evaux_dev *d = snd_pcm_substream_chip(substream);
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		if (virtio_snd_pcm_start(d->snd_stream_id, 1) != 0)
+			return -EIO;
+		d->snd_running = 1;
+		wake_up_process(d->snd_thread);
+		return 0;
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		d->snd_running = 0;
+		(void)virtio_snd_pcm_start(d->snd_stream_id, 0);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static snd_pcm_uframes_t evsnd_pointer(struct snd_pcm_substream *substream)
+{
+	struct evaux_dev *d = snd_pcm_substream_chip(substream);
+
+	return d->snd_hw_ptr;
+}
+
+static const struct snd_pcm_ops evsnd_pcm_ops = {
+	.open = evsnd_open,
+	.close = evsnd_close,
+	.hw_params = evsnd_hw_params,
+	.hw_free = evsnd_hw_free,
+	.prepare = evsnd_prepare,
+	.trigger = evsnd_trigger,
+	.pointer = evsnd_pointer,
+};
+
+/* Push queued PCM data from the ALSA ring buffer to the virtio-snd txq one
+ * period at a time, advancing hw_ptr and signalling ALSA after each period. */
+static int evsnd_thread(void *arg)
+{
+	struct evaux_dev *d = arg;
+	u8 *tmp = kmalloc(32 * 1024, GFP_KERNEL);
+
+	if (!tmp)
+		return -ENOMEM;
+	while (!kthread_should_stop() && !d->snd_stop) {
+		struct snd_pcm_substream *substream = d->snd_sub;
+		struct snd_pcm_runtime *runtime;
+		unsigned long flags;
+		snd_pcm_uframes_t hw_avail, period_frames, frames, pos;
+		size_t bytes, off;
+		int rc;
+
+		if (!d->snd_running || !substream) {
+			msleep(2);
+			continue;
+		}
+		runtime = substream->runtime;
+		if (!runtime || (runtime->state != SNDRV_PCM_STATE_RUNNING &&
+				 runtime->state != SNDRV_PCM_STATE_DRAINING)) {
+			msleep(2);
+			continue;
+		}
+		snd_pcm_stream_lock_irqsave(substream, flags);
+		if (runtime->state != SNDRV_PCM_STATE_RUNNING &&
+		    runtime->state != SNDRV_PCM_STATE_DRAINING) {
+			snd_pcm_stream_unlock_irqrestore(substream, flags);
+			continue;
+		}
+		hw_avail = snd_pcm_playback_hw_avail(runtime);
+		period_frames = runtime->period_size;
+		if (hw_avail < period_frames || !runtime->dma_area) {
+			if (runtime->state == SNDRV_PCM_STATE_DRAINING &&
+			    snd_pcm_playback_avail(runtime) >= runtime->buffer_size) {
+				/* nothing left to play: let ALSA finish the drain */
+				snd_pcm_period_elapsed_under_stream_lock(substream);
+			}
+			snd_pcm_stream_unlock_irqrestore(substream, flags);
+			msleep(1);
+			continue;
+		}
+		frames = period_frames;
+		bytes = frames * d->snd_frame_bytes;
+		if (bytes > 32 * 1024)
+			bytes = 32 * 1024;
+		pos = runtime->status->hw_ptr % runtime->buffer_size;
+		off = pos * d->snd_frame_bytes;
+		if (off + bytes <= runtime->dma_bytes) {
+			memcpy(tmp, runtime->dma_area + off, bytes);
+		} else {
+			size_t first = runtime->dma_bytes - off;
+			memcpy(tmp, runtime->dma_area + off, first);
+			memcpy(tmp + first, runtime->dma_area, bytes - first);
+		}
+		snd_pcm_stream_unlock_irqrestore(substream, flags);
+
+		rc = virtio_snd_pcm_write(d->snd_stream_id, tmp, bytes);
+		if (rc < 0) {
+			msleep(2);
+			continue;
+		}
+		snd_pcm_stream_lock_irqsave(substream, flags);
+		if (runtime->state == SNDRV_PCM_STATE_RUNNING ||
+		    runtime->state == SNDRV_PCM_STATE_DRAINING) {
+			d->snd_hw_ptr = (d->snd_hw_ptr + frames) % runtime->buffer_size;
+			snd_pcm_period_elapsed_under_stream_lock(substream);
+		}
+		snd_pcm_stream_unlock_irqrestore(substream, flags);
+	}
+	kfree(tmp);
+	return 0;
+}
+
+static void evsnd_free(struct evaux_dev *d)
+{
+	if (d->snd_thread) {
+		d->snd_stop = 1;
+		kthread_stop(d->snd_thread);
+		d->snd_thread = NULL;
+	}
+	if (d->snd_card) {
+		snd_card_free(d->snd_card);
+		d->snd_card = NULL;
+		d->snd_pcm = NULL;
+		d->snd_sub = NULL;
+	}
+	virtio_snd_shutdown();
+}
+
+static int evsnd_register(struct evaux_dev *d, struct pci_dev *pdev)
+{
+	struct snd_card *card = NULL;
+	struct snd_pcm *pcm = NULL;
+	struct snd_pcm_substream *sub;
+	uint8_t dir = 0;
+	uint32_t feats = 0, chmin = 0, chmax = 0;
+	uint64_t formats = 0, rates = 0;
+	uint32_t streams = 0;
+	int rc, i;
+
+	if (virtio_snd_init_pci(&d->hal, &d->snd_bars) != 0)
+		return -ENODEV;
+	/* locate an OUTPUT stream */
+	virtio_snd_counts(NULL, &streams, NULL, NULL);
+	for (i = 0; i < (int)streams && i < 8; i++) {
+		dir = 0;
+		if (virtio_snd_pcm_info(i, &dir, &feats, &formats, &rates,
+					(uint8_t *)&chmin, (uint8_t *)&chmax) == 0 &&
+		    dir == 0) {
+			d->snd_stream_id = (u32)i;
+			break;
+		}
+	}
+	if (i >= (int)streams || i >= 8) {
+		virtio_snd_shutdown();
+		return -ENODEV;
+	}
+	rc = snd_card_new(&pdev->dev, -1, "evcore-snd", THIS_MODULE, 0, &card);
+	if (rc < 0) {
+		virtio_snd_shutdown();
+		return rc;
+	}
+	strscpy(card->driver, "evcore-snd", sizeof(card->driver));
+	strscpy(card->shortname, "Easy Hypervisor virtio-snd", sizeof(card->shortname));
+	snprintf(card->longname, sizeof(card->longname),
+		 "Easy Hypervisor virtio-snd at %s", dev_name(&pdev->dev));
+	rc = snd_pcm_new(card, "evcore-snd", 0, 1, 0, &pcm);
+	if (rc < 0) {
+		snd_card_free(card);
+		virtio_snd_shutdown();
+		return rc;
+	}
+	pcm->nonatomic = true;
+	pcm->private_data = d;
+	strscpy(pcm->name, "Easy Hypervisor virtio-snd PCM", sizeof(pcm->name));
+	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &evsnd_pcm_ops);
+	rc = snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_CONTINUOUS, NULL,
+					    64 * 1024, 64 * 1024);
+	if (rc < 0) {
+		snd_card_free(card);
+		virtio_snd_shutdown();
+		return rc;
+	}
+	sub = pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
+	if (!sub) {
+		snd_card_free(card);
+		virtio_snd_shutdown();
+		return -ENODEV;
+	}
+	d->snd_card = card;
+	d->snd_pcm = pcm;
+	d->snd_sub = sub;
+	d->snd_stop = 0;
+	d->snd_running = 0;
+	rc = snd_card_register(card);
+	if (rc < 0) {
+		d->snd_card = NULL;
+		snd_card_free(card);
+		virtio_snd_shutdown();
+		return rc;
+	}
+	d->snd_thread = kthread_run(evsnd_thread, d, "evcore-snd");
+	if (IS_ERR(d->snd_thread)) {
+		d->snd_thread = NULL;
+		evsnd_free(d);
+		return -ENOMEM;
+	}
+	return 0;
+}
+#endif
+
 static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct evaux_dev *d;
@@ -2129,6 +2513,16 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		ev_snd_selftest(&d->hal, &bars, &t);
 		dev_info(&pdev->dev, "virtio-snd selftest %s streams=%u\n",
 			 t.pass ? "PASS" : "FAIL", t.streams);
+#if defined(CONFIG_SND) && IS_ENABLED(CONFIG_SND_PCM)
+		d->snd_bars = bars;
+		rc = evsnd_register(d, pdev);
+		if (rc) {
+			dev_warn(&pdev->dev, "virtio-snd ALSA registration failed %d\n", rc);
+			rc = 0;
+		} else {
+			dev_info(&pdev->dev, "virtio-snd registered as ALSA card\n");
+		}
+#endif
 		break;
 	}
 	default:
@@ -2169,6 +2563,10 @@ static void evaux_remove(struct pci_dev *pdev)
 	}
 	if (d->did == 0x1052)
 		virtio_input_shutdown();
+#if defined(CONFIG_SND) && IS_ENABLED(CONFIG_SND_PCM)
+	if (d->did == 0x1059 && d->snd_card)
+		evsnd_free(d);
+#endif
 	if (d->balloon_thread) {
 		int i;
 
