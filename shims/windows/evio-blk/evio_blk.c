@@ -21,8 +21,6 @@ static BOOLEAN evio_blk_ctl_created;
 static void ev_blk_trace(const char *s)
 {
     while (*s) {
-        int guard = 20000;
-        while ((__inbyte(0x3FD) & 0x20) == 0 && --guard > 0) { }
         __outbyte(0x3F8, (unsigned char)*s++);
     }
 }
@@ -410,6 +408,15 @@ static BOOLEAN evio_blk_hw_reset_bus(PVOID DeviceExtension, ULONG PathId)
 
 static VOID evio_blk_hw_dma_started(PVOID DeviceExtension) { (void)DeviceExtension; ev_blk_trace("evio-blk dma_started\\r\\n"); }
 
+/* The driver polls the virtqueue (no INTx/MSI-X completion IRQ), but StorPort requires a
+ * non-NULL HwInterrupt for a non-virtual miniport; without one the adapter is torn down
+ * (StorRemoveDevice) right after HwFindAdapter and HwInitialize is never called. */
+static BOOLEAN evio_blk_hw_interrupt(PVOID DeviceExtension)
+{
+    (void)DeviceExtension;
+    return TRUE;
+}
+
 static BOOLEAN evio_blk_hw_adapter_state(PVOID DeviceExtension, PVOID Context, BOOLEAN SaveState)
 {
     (void)DeviceExtension; (void)Context; (void)SaveState;
@@ -446,6 +453,9 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
      * HwInitialize) even when HwFindAdapter returned SP_RETURN_FOUND. */
     ConfigInfo->Master = TRUE;
     ConfigInfo->ScatterGather = TRUE;
+    ConfigInfo->BusInterruptLevel = 0x0B;
+    ConfigInfo->BusInterruptVector = 0x0B;
+    ConfigInfo->InterruptMode = LevelSensitive;
     ConfigInfo->CachesData = TRUE;
     ConfigInfo->WmiDataProvider = FALSE;
     ConfigInfo->MaximumTransferLength = 0x100000; /* 1 MiB per SRB; core chunks in StartIo */
@@ -523,7 +533,7 @@ NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     init.AdapterInterfaceType = PCIBus;
     init.HwInitialize = evio_blk_hw_initialize;
     init.HwStartIo = evio_blk_hw_startio;
-    init.HwInterrupt = NULL;
+    init.HwInterrupt = evio_blk_hw_interrupt;
     init.HwFindAdapter = evio_blk_hw_find_adapter;
     init.HwResetBus = evio_blk_hw_reset_bus;
     init.HwDmaStarted = evio_blk_hw_dma_started;
