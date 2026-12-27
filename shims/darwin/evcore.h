@@ -142,6 +142,8 @@ public:
 	virtual void getBoundingRect(IOGBounds **bounds) APPLE_KEXT_OVERRIDE;
 	void flushTick(void);
 	void vblTick(void);
+	uint32_t displayWidth(void) const { return fWidth; }
+	uint32_t displayHeight(void) const { return fHeight; }
 	/* Re-create the 2D resource at width x height and switch scanout 0 to it.
 	 * Called from setDisplayMode() and from the host-driven RPC SET_DISPLAY. */
 	int resizeDisplay(uint32_t width, uint32_t height);

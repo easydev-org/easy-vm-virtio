@@ -1478,6 +1478,11 @@ evcore_attach(device_t dev)
 			return (0);
 		}
 		sc->evio_evrp = 1;
+		{
+			int32_t crc = evio_ctrl_init(NULL, NULL);
+			device_printf(dev, "evio-ctrl: init=%d negotiated=%d caps=%x\n",
+			    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
+		}
 		sc->evio_mode = 1;
 		sc->attached = 1;
 		evcore_sc = sc;

@@ -951,6 +951,25 @@ static int32_t d_set_display(void *c, uint32_t width, uint32_t height)
 #endif
 }
 
+/* evio control plane (channel 0) callbacks: no ctx parameter. */
+static int32_t d_ctrl_set_display(uint32_t width, uint32_t height)
+{
+	return d_set_display(NULL, width, height);
+}
+
+static void d_ctrl_get_display(uint32_t *width, uint32_t *height)
+{
+#ifndef EVCORE_NO_GPU
+	if (sGpu) {
+		if (width) *width = sGpu->displayWidth();
+		if (height) *height = sGpu->displayHeight();
+		return;
+	}
+#endif
+	if (width) *width = 0;
+	if (height) *height = 0;
+}
+
 struct FileOpsTable sRpcOps = {
 	nullptr,
 	d_read_file, d_write_file, d_stat_file, d_list_dir, d_delete_file,
@@ -1079,6 +1098,9 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 						sEvioRpc = true;
 						ev_report("evrp: evio-channel rpc_init=%d\n", (int)rrc);
 					}
+					int32_t crc = evio_ctrl_init(d_ctrl_set_display, d_ctrl_get_display);
+					ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
+					    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 				}
 			}
 		}

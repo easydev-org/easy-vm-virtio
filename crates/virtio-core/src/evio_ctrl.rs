@@ -316,6 +316,151 @@ pub fn decode_frame(b: &[u8]) -> Option<(u32, CtrlMsg)> {
     Some((h.channel, msg))
 }
 
+/// ENOSYS (unsupported opcode / direction / capability on this shim).
+pub const ENOSYS: i32 = -38;
+
+/// C ABI callback: apply a host-requested display mode; returns 0 on success or negative errno.
+pub type SetDisplayFn = unsafe extern "C" fn(u32, u32) -> i32;
+/// C ABI callback: report the current display size (0 = unknown, caller falls back to requested).
+pub type GetDisplayFn = unsafe extern "C" fn(*mut u32, *mut u32);
+
+/// Guest-side control-plane state (channel `CH_CTRL`).
+#[derive(Clone, Copy)]
+pub struct CtrlState {
+    /// Capability bits agreed with the host (from CAPS).
+    pub caps: u32,
+    /// Host instance id (from CAPS).
+    pub instance: u32,
+    /// True once CAPS has been received for our HELLO.
+    pub negotiated: bool,
+    /// Opcode of the last control frame received from the host.
+    pub last_op: u8,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub requests: u64,
+}
+
+impl CtrlState {
+    pub const fn new() -> Self {
+        CtrlState {
+            caps: 0,
+            instance: 0,
+            negotiated: false,
+            last_op: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            requests: 0,
+        }
+    }
+}
+
+impl Default for CtrlState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Encode the guest's initial HELLO frame (channel 0) announcing `caps`.
+pub fn hello_frame(caps: u32, out: &mut [u8]) -> usize {
+    encode_frame_into(
+        out,
+        CH_CTRL,
+        &CtrlMsg::Hello { version: CTRL_VERSION as u32, caps },
+    )
+}
+
+fn encode_reply(out: &mut [u8], msg: &CtrlMsg, st: &mut CtrlState) -> usize {
+    let n = encode_frame_into(out, CH_CTRL, msg);
+    st.tx_bytes = st.tx_bytes.wrapping_add(n as u64);
+    n
+}
+
+/// Handle one host->guest control frame received on channel 0. Encodes the reply (if any) into
+/// `out` and returns its length (0 = no reply). Unknown opcodes or versions get `ERROR(-38)`;
+/// known requests that this shim cannot service get the protocol-specific negative ACK.
+pub fn handle_host_ctrl(
+    payload: &[u8],
+    st: &mut CtrlState,
+    set_display: Option<SetDisplayFn>,
+    get_display: Option<GetDisplayFn>,
+    out: &mut [u8],
+) -> usize {
+    // A bad magic is not a control frame at all; a valid magic with a bad version must be answered
+    // with ERROR(-38) so the host learns the guest does not speak that version.
+    if payload.len() >= CTRL_HDR_LEN {
+        let magic = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        if magic == CTRL_MAGIC && payload[4] != CTRL_VERSION {
+            st.last_op = payload[5];
+            st.rx_bytes = st.rx_bytes.wrapping_add(payload.len() as u64);
+            return encode_reply(out, &CtrlMsg::Error { code: ENOSYS }, st);
+        }
+    }
+    let Some(hdr) = CtrlHeader::decode(payload) else {
+        return 0;
+    };
+    st.last_op = hdr.op;
+    st.rx_bytes = st.rx_bytes.wrapping_add(payload.len() as u64);
+    let Some(msg) = CtrlMsg::decode(hdr.op, &payload[CTRL_HDR_LEN..]) else {
+        return encode_reply(out, &CtrlMsg::Error { code: ENOSYS }, st);
+    };
+    use CtrlMsg::*;
+    match msg {
+        Caps { caps, instance } => {
+            st.caps = caps;
+            st.instance = instance;
+            st.negotiated = true;
+            0
+        }
+        DisplaySet { width, height } => {
+            st.requests = st.requests.wrapping_add(1);
+            let status = match set_display {
+                Some(f) => unsafe { f(width, height) },
+                None => ENOSYS,
+            };
+            let mut aw = 0u32;
+            let mut ah = 0u32;
+            if status >= 0 {
+                if let Some(g) = get_display {
+                    unsafe { g(&mut aw, &mut ah) };
+                }
+                if aw == 0 || ah == 0 {
+                    aw = width;
+                    ah = height;
+                }
+            }
+            encode_reply(out, &DisplayAck { status, width: aw, height: ah }, st)
+        }
+        StatsReq => encode_reply(
+            out,
+            &StatsReply {
+                rx_bytes: st.rx_bytes,
+                tx_bytes: st.tx_bytes,
+                requests: st.requests,
+            },
+            st,
+        ),
+        SnapshotPrepare => encode_reply(out, &SnapshotAck { status: 0 }, st),
+        SnapshotResume => encode_reply(out, &ResumeAck { status: 0 }, st),
+        VolumeAdd { volume, .. } | VolumeRemove { volume } => {
+            encode_reply(out, &VolumeAck { volume, status: ENOSYS }, st)
+        }
+        PortAdd { port, .. } | PortRemove { port } => {
+            encode_reply(out, &PortAck { port, status: ENOSYS }, st)
+        }
+        // Host-only notifications that need no reply.
+        LinkState { .. } => 0,
+        // A HELLO from the host is a direction error; acknowledgements from the host are ignored.
+        Hello { .. } => encode_reply(out, &Error { code: ENOSYS }, st),
+        DisplayAck { .. }
+        | VolumeAck { .. }
+        | PortAck { .. }
+        | SnapshotAck { .. }
+        | ResumeAck { .. }
+        | StatsReply { .. }
+        | Error { .. } => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +505,141 @@ mod tests {
         // truncate payload -> decode must fail for fixed-length ops
         assert!(decode_frame(&b[..b.len() - 1]).is_none());
         assert!(CtrlMsg::decode(op::VOLUME_ADD, &[0u8; 8]).is_none());
+    }
+
+    #[test]
+    fn guest_ctrl_hello_and_caps() {
+        let mut st = CtrlState::new();
+        let mut out = [0u8; CTRL_MAX_FRAME];
+        let n = hello_frame(cap::ALL, &mut out);
+        let (ch, msg) = decode_frame(&out[..n]).expect("hello decodes");
+        assert_eq!(ch, CH_CTRL);
+        assert_eq!(msg, CtrlMsg::Hello { version: 1, caps: cap::ALL });
+        assert!(!st.negotiated);
+
+        let (cb, cn) = encode_frame(CH_CTRL, &CtrlMsg::Caps { caps: cap::DISPLAY | cap::STATS, instance: 9 });
+        let r = handle_host_ctrl(&cb[..cn], &mut st, None, None, &mut out);
+        assert_eq!(r, 0, "CAPS has no reply");
+        assert!(st.negotiated);
+        assert_eq!(st.caps, cap::DISPLAY | cap::STATS);
+        assert_eq!(st.instance, 9);
+        assert_eq!(st.last_op, op::CAPS);
+    }
+
+    use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+    static LAST_W: AtomicU32 = AtomicU32::new(0);
+    static LAST_H: AtomicU32 = AtomicU32::new(0);
+    static DISPLAY_STATUS: AtomicI32 = AtomicI32::new(0);
+    static ACT_W: AtomicU32 = AtomicU32::new(0);
+    static ACT_H: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn test_set_display(w: u32, h: u32) -> i32 {
+        LAST_W.store(w, Ordering::SeqCst);
+        LAST_H.store(h, Ordering::SeqCst);
+        DISPLAY_STATUS.load(Ordering::SeqCst)
+    }
+    unsafe extern "C" fn test_get_display(w: *mut u32, h: *mut u32) {
+        if !w.is_null() { *w = ACT_W.load(Ordering::SeqCst); }
+        if !h.is_null() { *h = ACT_H.load(Ordering::SeqCst); }
+    }
+
+    #[test]
+    fn guest_ctrl_display_set_calls_shim_and_acks() {
+        let mut st = CtrlState::new();
+        let mut out = [0u8; CTRL_MAX_FRAME];
+        DISPLAY_STATUS.store(0, Ordering::SeqCst);
+        ACT_W.store(1920, Ordering::SeqCst);
+        ACT_H.store(1080, Ordering::SeqCst);
+        let (db, dn) = encode_frame(CH_CTRL, &CtrlMsg::DisplaySet { width: 1920, height: 1080 });
+        let r = handle_host_ctrl(&db[..dn], &mut st, Some(test_set_display), Some(test_get_display), &mut out);
+        assert!(r > 0);
+        assert_eq!((LAST_W.load(Ordering::SeqCst), LAST_H.load(Ordering::SeqCst)), (1920, 1080));
+        let (ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(ch, CH_CTRL);
+        assert_eq!(msg, CtrlMsg::DisplayAck { status: 0, width: 1920, height: 1080 });
+        assert_eq!(st.requests, 1);
+
+        // Shim failure -> negative status, no size.
+        DISPLAY_STATUS.store(-19, Ordering::SeqCst);
+        ACT_W.store(0, Ordering::SeqCst);
+        ACT_H.store(0, Ordering::SeqCst);
+        let r = handle_host_ctrl(&db[..dn], &mut st, Some(test_set_display), Some(test_get_display), &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(msg, CtrlMsg::DisplayAck { status: -19, width: 0, height: 0 });
+
+        // No callback -> ENOSYS.
+        DISPLAY_STATUS.store(0, Ordering::SeqCst);
+        let r = handle_host_ctrl(&db[..dn], &mut st, None, None, &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(msg, CtrlMsg::DisplayAck { status: ENOSYS, width: 0, height: 0 });
+
+        // Get callback returning 0/0 falls back to the requested size.
+        DISPLAY_STATUS.store(0, Ordering::SeqCst);
+        ACT_W.store(0, Ordering::SeqCst);
+        ACT_H.store(0, Ordering::SeqCst);
+        let r = handle_host_ctrl(&db[..dn], &mut st, Some(test_set_display), Some(test_get_display), &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(msg, CtrlMsg::DisplayAck { status: 0, width: 1920, height: 1080 });
+    }
+
+    #[test]
+    fn guest_ctrl_unknown_opcode_gets_enosys_error() {
+        let mut st = CtrlState::new();
+        let mut out = [0u8; CTRL_MAX_FRAME];
+        // Unknown opcode 0x7e with a valid ECP1 header.
+        let mut frame = [0u8; CTRL_HDR_LEN + 4];
+        frame[..CTRL_HDR_LEN].copy_from_slice(&CtrlHeader::new(0x7e, CH_CTRL).encode());
+        let r = handle_host_ctrl(&frame, &mut st, None, None, &mut out);
+        assert!(r > 0);
+        let (ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(ch, CH_CTRL);
+        assert_eq!(msg, CtrlMsg::Error { code: ENOSYS });
+        assert_eq!(st.last_op, 0x7e);
+
+        // Bad version (valid magic) also gets ERROR(-38).
+        let mut bad = [0u8; CTRL_HDR_LEN];
+        bad[..CTRL_HDR_LEN].copy_from_slice(&CtrlHeader::new(op::CAPS, CH_CTRL).encode());
+        bad[4] = 2;
+        let r = handle_host_ctrl(&bad, &mut st, None, None, &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(msg, CtrlMsg::Error { code: ENOSYS });
+
+        // Bad magic is ignored entirely.
+        bad[0] ^= 0xff;
+        assert_eq!(handle_host_ctrl(&bad, &mut st, None, None, &mut out), 0);
+
+        // Truncated payload for a known opcode gets ERROR(-38) too.
+        let (cb, cn) = encode_frame(CH_CTRL, &CtrlMsg::DisplaySet { width: 800, height: 600 });
+        let r = handle_host_ctrl(&cb[..cn - 1], &mut st, None, None, &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(msg, CtrlMsg::Error { code: ENOSYS });
+    }
+
+    #[test]
+    fn guest_ctrl_stats_snapshot_volume_port() {
+        let mut st = CtrlState::new();
+        let mut out = [0u8; CTRL_MAX_FRAME];
+        // STATS_REQ -> STATS_REPLY
+        let (sb, sn) = encode_frame(CH_CTRL, &CtrlMsg::StatsReq);
+        let r = handle_host_ctrl(&sb[..sn], &mut st, None, None, &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert!(matches!(msg, CtrlMsg::StatsReply { requests: 0, .. }));
+        // SNAPSHOT_PREPARE / RESUME
+        let (pb, pn) = encode_frame(CH_CTRL, &CtrlMsg::SnapshotPrepare);
+        let r = handle_host_ctrl(&pb[..pn], &mut st, None, None, &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::SnapshotAck { status: 0 });
+        let (rb, rn) = encode_frame(CH_CTRL, &CtrlMsg::SnapshotResume);
+        let r = handle_host_ctrl(&rb[..rn], &mut st, None, None, &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::ResumeAck { status: 0 });
+        // VOLUME_ADD / REMOVE -> VolumeAck(-38)
+        let (vb, vn) = encode_frame(CH_BLK, &CtrlMsg::VolumeAdd { volume: 3, sectors: 1024, read_only: false });
+        let r = handle_host_ctrl(&vb[..vn], &mut st, None, None, &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::VolumeAck { volume: 3, status: ENOSYS });
+        // PORT_REMOVE -> PortAck(-38)
+        let (qb, qn) = encode_frame(CH_NET, &CtrlMsg::PortRemove { port: 2 });
+        let r = handle_host_ctrl(&qb[..qn], &mut st, None, None, &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::PortAck { port: 2, status: ENOSYS });
+        // LINK_STATE -> no reply
+        let (lb, ln) = encode_frame(CH_NET, &CtrlMsg::LinkState { port: 1, up: true });
+        assert_eq!(handle_host_ctrl(&lb[..ln], &mut st, None, None, &mut out), 0);
     }
 }

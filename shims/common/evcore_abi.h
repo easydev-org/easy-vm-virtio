@@ -170,6 +170,14 @@ extern int32_t evio_channel_last_frame(uint32_t *channel, uint16_t *op, uint32_t
 extern int32_t evio_channel_shutdown_stream(void);
 extern void evio_channel_shutdown(void);
 
+/* evio control plane (channel 0, ECP1): HELLO/CAPS + DISPLAY_SET/ACK + STATS. */
+typedef int32_t (*evio_set_display_fn)(uint32_t width, uint32_t height);
+typedef void (*evio_get_display_fn)(uint32_t *width, uint32_t *height);
+extern int32_t evio_ctrl_init(evio_set_display_fn set_display, evio_get_display_fn get_display);
+extern int32_t evio_ctrl_negotiated(void);
+extern uint32_t evio_ctrl_caps(void);
+extern uint32_t evio_ctrl_last_op(void);
+
 extern int32_t evio_shmem_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern int32_t evio_shmem_init(const struct HalTable *hal, size_t base);
 extern uint64_t evio_shmem_features(void);

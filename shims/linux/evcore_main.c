@@ -1543,6 +1543,11 @@ static int evio_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		dev_err(&pdev->dev, "virtio_rpc_init failed rc=%d\n", rc);
 		goto err_unmap;
 	}
+	{
+		int32_t crc = evio_ctrl_init(NULL, NULL);
+		dev_info(&pdev->dev, "evio-ctrl: init=%d negotiated=%d caps=%x\n",
+		    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
+	}
 	sc->running = 1;
 	sc->thread = kthread_create_on_node(evio_thread, sc, NUMA_NO_NODE, "evcore-evio");
 	if (IS_ERR(sc->thread)) {

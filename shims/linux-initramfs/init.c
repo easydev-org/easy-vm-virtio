@@ -1017,6 +1017,13 @@ int main(void) {
             }
         }
         virtio_rpc_init(&RPC_OPS, (const uint8_t *)"linux", (const uint8_t *)"fileos-initramfs-1");
+        {
+            int32_t crc = evio_ctrl_init(NULL, NULL);
+            char cb2[96];
+            snprintf(cb2, sizeof(cb2), "SHIM: evio-ctrl init=%d neg=%d caps=%x\n",
+                (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
+            console_write(cb2);
+        }
         console_write("SHIM: RPC(evio) mode\n");
         int loops = 0;
         while (loops++ < 200000) {

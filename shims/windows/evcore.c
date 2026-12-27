@@ -1554,6 +1554,23 @@ static int32_t w_set_display(void *ctx, uint32_t width, uint32_t height)
 	return rc;
 }
 
+/* evio control plane (channel 0) callbacks: no ctx parameter. */
+static int32_t w_ctrl_set_display(uint32_t width, uint32_t height)
+{
+	return w_set_display(NULL, width, height);
+}
+
+static void w_ctrl_get_display(uint32_t *width, uint32_t *height)
+{
+	uint32_t w = 0, h = 0;
+	if (sEvioGpuReady) {
+		w = virtio_gpu_width();
+		h = virtio_gpu_height();
+	}
+	if (width) *width = w;
+	if (height) *height = h;
+}
+
 static struct FileOpsTable sEvrpOps = {
 	NULL,
 	w_read_file, w_write_file, w_stat_file, w_list_dir, w_delete_file,
@@ -1702,6 +1719,9 @@ static void run_device(struct HalCtx *c, u16 did)
 				} else {
 					sEvioRpc = 0;
 				}
+				int32_t crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
+				ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
+				    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 			}
 		}
 	} else if (type == 43) {
@@ -1792,6 +1812,9 @@ static int ev_try_evio_rpc(void)
 						sEvKeepBars = 1;
 						ev_diag("EVRP_OVER_EVIO started\n");
 						ev_report("rpc server running on evio-channel\n");
+						int32_t crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
+						ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
+						    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 						return 1;
 					}
 					sEvioRpc = 0;
