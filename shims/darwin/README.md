@@ -145,12 +145,12 @@ no VGA device):
   whose hash changed are flushed, coalesced into row ranges and sent with
   `virtio_gpu_flush_rect()` (`TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` with the
   matching rect/offset) instead of a full-frame transfer.
-- **Personalities in `Info.plist`**: `evio-gpu` (bound to `1af4:1050`,
+- **Personalities in `Info.plist`**: `evio_gpu` (bound to `1af4:1050`,
   `IOMatchCategory = EvIoGpu`) and `evcore` (bound to `1af4:1043` virtio-serial,
   `1af4:106a` evio-channel and `1af4:106b` evio-shmem, `IOMatchCategory =
-  evcore`), plus `evio-blk` (`EvIoBlkDriver`, `1af4:1042`) and `evio-net`
+  evcore`), plus `evio_blk` (`EvIoBlkDriver`, `1af4:1042`) and `evio_net`
   (`EvIoNetDriver`, `1af4:1041`).  All four personalities are enabled: evio-blk
-  registers an `IOBlockStorageDevice` (`/dev/disk*`) and evio-net an
+  registers an `IOBlockStorageDevice` (`/dev/disk*`) and evio_net an
   `IOEthernetController` (`en*`) alongside EvIoGpu and the Evcore EVRP/evio
   personality.
 
