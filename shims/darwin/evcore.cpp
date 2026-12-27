@@ -1111,6 +1111,22 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 		ev_report("evio-shmem id=%04x base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
 			did, (unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
 			r.shm_notify_rc, r.shm_pass ? "PASS" : "FAIL");
+		/* Map the shared window and attach/initialise the frozen v1 header. */
+		if (r.shm_base && r.shm_size >= 4096) {
+			IOMemoryDescriptor *wd = IOMemoryDescriptor::withPhysicalAddress(
+			    (IOPhysicalAddress)r.shm_base, (IOByteCount)r.shm_size,
+			    kIODirectionOutIn | kIOMemoryMapperNone);
+			IOMemoryMap *wm = wd ? wd->map(kIOMapAnywhere) : NULL;
+			if (wd) wd->release();
+			if (wm) {
+				uint8_t *wb = (uint8_t *)wm->getVirtualAddress();
+				int32_t wrc = evio_shmem_win_init(wb, (size_t)r.shm_size, 256, 0, 0);
+				ev_report("evio-shmem win: map=%p init=%d\n", wb, (int)wrc);
+				wm->release();
+			} else {
+				ev_report("evio-shmem win: map failed\n");
+			}
+		}
 	}
 }
 

@@ -1730,6 +1730,19 @@ static void run_device(struct HalCtx *c, u16 did)
 		ev_report("evio-shmem id=%04x base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
 			(unsigned)did, (unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
 			(int)r.shm_notify_rc, r.shm_pass ? "PASS" : "FAIL");
+		/* Map the shared window and attach/initialise the frozen v1 header. */
+		if (r.shm_base && r.shm_size >= 4096) {
+			PHYSICAL_ADDRESS pa;
+			void *wb;
+			pa.QuadPart = (LONGLONG)r.shm_base;
+			wb = MmMapIoSpace(pa, (SIZE_T)r.shm_size, MmCached);
+			if (wb) {
+				int32_t wrc = evio_shmem_win_init((uint8_t *)wb, (size_t)r.shm_size, 256, 0, 0);
+				ev_report("evio-shmem win: map=%p init=%d\n", wb, (int)wrc);
+			} else {
+				ev_report("evio-shmem win: map failed\n");
+			}
+		}
 	}
 	if (!sEvKeepBars)
 		unmap_bars(c);

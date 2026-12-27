@@ -1540,6 +1540,14 @@ evcore_attach(device_t dev)
 		device_printf(dev, "evio-shmem base=%llx size=%llu notify=%d\n",
 		    (unsigned long long)t.shm_base, (unsigned long long)t.shm_size, t.shm_notify_rc);
 		device_printf(dev, t.shm_pass ? "EVIO_SHMEM_TEST PASS\n" : "EVIO_SHMEM_TEST FAIL\n");
+		if (t.shm_base && t.shm_size >= 4096) {
+			uint8_t *wb = (uint8_t *)pmap_mapdev((vm_paddr_t)t.shm_base,
+			    (vm_size_t)t.shm_size);
+			if (wb != NULL) {
+				int32_t wrc = evio_shmem_win_init(wb, (size_t)t.shm_size, 256, 0, 0);
+				device_printf(dev, "evio-shmem win: map=%p init=%d\n", wb, (int)wrc);
+			}
+		}
 		evcore_unmap_bars(sc);
 		sc->evio_mode = 1;
 		return (0);

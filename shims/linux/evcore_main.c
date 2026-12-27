@@ -1634,6 +1634,15 @@ static int evshm_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dev_info(&pdev->dev, "evio-shmem base=%llx size=%llu notify=%d -> %s\n",
 		 (unsigned long long)base, (unsigned long long)size, nrc,
 		 (base && size && nrc == 0) ? "EVIO_SHMEM_TEST PASS" : "EVIO_SHMEM_TEST FAIL");
+	/* Map the shared window through the page tables and attach the v1 header. */
+	if (base && size >= 4096) {
+		uint8_t *wb = (uint8_t *)ioremap((phys_addr_t)base, (size_t)size);
+		if (wb) {
+			int32_t wrc = evio_shmem_win_init(wb, (size_t)size, 256, 0, 0);
+			dev_info(&pdev->dev, "evio-shmem win: map=%p init=%d\n", wb, (int)wrc);
+			iounmap(wb);
+		}
+	}
 	dev_set_drvdata(&pdev->dev, sc);
 	return 0;
 
