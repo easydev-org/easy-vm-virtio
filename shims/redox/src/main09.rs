@@ -1867,6 +1867,91 @@ impl InputPoller {
     }
 }
 
+/// Native virtio-balloon (1af4:1045) on Redox: a userspace poll loop follows the device
+/// config `num_pages` target and allocates/frees contiguous Redox user pages, passing
+/// their PFNs (physical_address >> 12) to `virtio_balloon_inflate` / `virtio_balloon_deflate`.
+struct Balloon {
+    bus: u8,
+    dev: u8,
+    func: u8,
+    hal: &'static HalTable,
+    pages: Vec<(u64, u64, usize)>, // (virt, dma, len)
+    logged: u32,
+}
+
+fn register_native_balloon(devs: &[PciDev]) -> Option<Balloon> {
+    let dev = devs.iter().copied().find(|d| d.device_id == 0x1045)?;
+    let ctx = Box::new(HalCtx { bus: dev.bus, dev: dev.dev, func: dev.func });
+    let ctx_ptr = Box::into_raw(ctx);
+    let c = unsafe { &*ctx_ptr };
+    let hal: &'static HalTable = Box::leak(Box::new(make_hal(ctx_ptr)));
+    let mut bars = BarMap::default();
+    if !map_bars(c, &dev, &mut bars) {
+        eprintln!("evcore-redox: balloon BAR map failed");
+        return None;
+    }
+    let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
+    unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
+    let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+        virtio_core::balloon_dev::virtio_balloon_init_pci(hal as *const HalTable, &bars)
+    });
+    if rc != 0 {
+        eprintln!("evcore-redox: virtio-balloon init failed rc={}", rc);
+        return None;
+    }
+    eprintln!("evcore-redox: virtio-balloon registered as native balloon device");
+    Some(Balloon { bus: dev.bus, dev: dev.dev, func: dev.func, hal, pages: Vec::new(), logged: 0 })
+}
+
+impl Balloon {
+    /// One poll step: refresh config and inflate/deflate towards `num_pages`.
+    fn poll(&mut self) {
+        let target = with_core(self.bus, self.dev, self.func, || unsafe {
+            virtio_core::balloon_dev::virtio_balloon_config_actual();
+            virtio_core::balloon_dev::virtio_balloon_num_pages()
+        });
+        let mut actual = with_core(self.bus, self.dev, self.func, || unsafe {
+            virtio_core::balloon_dev::virtio_balloon_actual()
+        });
+        if self.logged < 6 && (target != 0 || self.logged == 0) {
+            self.logged += 1;
+            eprintln!("evcore-redox: balloon target={} actual={} npages={}", target, actual, self.pages.len());
+        }
+        while actual < target && self.pages.len() < 4096 {
+            let mut buf = DmaBuf { virt: core::ptr::null_mut(), dma: 0, len: 0 };
+            if !(unsafe { (self.hal.dma_alloc)(self.hal.ctx, 4096, 4096, &mut buf) }) {
+                break;
+            }
+            let pfn = (buf.dma >> 12) as u32;
+            let rc = with_core(self.bus, self.dev, self.func, || unsafe {
+                virtio_core::balloon_dev::virtio_balloon_inflate(&pfn, 1)
+            });
+            if rc != 1 {
+                eprintln!("evcore-redox: balloon inflate pfn={} rc={}", pfn, rc);
+                unsafe { (self.hal.dma_free)(self.hal.ctx, &buf) };
+                break;
+            }
+            self.pages.push((buf.virt as u64, buf.dma, buf.len));
+            actual += 1;
+        }
+        while actual > target && !self.pages.is_empty() {
+            let (virt, dma, len) = self.pages[self.pages.len() - 1];
+            let pfn = (dma >> 12) as u32;
+            let rc = with_core(self.bus, self.dev, self.func, || unsafe {
+                virtio_core::balloon_dev::virtio_balloon_deflate(&pfn, 1)
+            });
+            if rc != 1 {
+                eprintln!("evcore-redox: balloon deflate pfn={} rc={}", pfn, rc);
+                break;
+            }
+            let buf = DmaBuf { virt: virt as *mut u8, dma, len };
+            unsafe { (self.hal.dma_free)(self.hal.ctx, &buf) };
+            self.pages.pop();
+            actual -= 1;
+        }
+    }
+}
+
 fn start_schemes(blk: Option<BlkCfg>, net: Option<NetCfg>) {
     if let Some(b) = blk {
         let fd = open_scheme("disk.evblk", false);
@@ -1942,6 +2027,7 @@ fn main() {
                 eprintln!("evcore-redox: no RPC transport; registering native devices only");
                 let _ = register_native_rng(&devs);
                 let mut input = register_native_input(&devs);
+                let mut balloon = register_native_balloon(&devs);
                 let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal_for_native());
                 start_schemes(blk_cfg, net_cfg);
                 let mut prod_fd = -1;
@@ -1955,9 +2041,16 @@ fn main() {
                             std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
                     }
                 }
+                let mut tick = 0u32;
                 loop {
                     if let Some(ref mut ip) = input {
                         ip.poll_one(prod_fd);
+                    }
+                    tick += 1;
+                    if tick % 50 == 0 {
+                        if let Some(ref mut b) = balloon {
+                            b.poll();
+                        }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
@@ -2021,8 +2114,10 @@ fn main() {
         eprintln!("evcore-redox: EVRP server running on port {}", port);
     }
     let _ = register_native_rng(&devs);
+    let mut balloon = register_native_balloon(&devs);
     let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal);
     start_schemes(blk_cfg, net_cfg);
+    let mut balloon_tick = 0u32;
     loop {
         {
             let _g = CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2035,6 +2130,12 @@ fn main() {
                     virtio_core::serial_dev::virtio_serial_poll();
                     let _ = serial_rpc::virtio_rpc_poll();
                 }
+            }
+        }
+        balloon_tick += 1;
+        if balloon_tick % 50 == 0 {
+            if let Some(ref mut b) = balloon {
+                b.poll();
             }
         }
         if let Some(mode) = SHUTDOWN_MODE.lock().unwrap().take() {
