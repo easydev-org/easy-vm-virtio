@@ -1706,6 +1706,167 @@ fn register_native_rng(devs: &[PciDev]) -> Option<String> {
     Some(msg)
 }
 
+/// Map a Linux evdev keycode (virtio-input EV_KEY `code`) to the Redox/orbclient
+/// PS/2 set-1 scancode used by `orbclient::KeyEvent.scancode`.
+/// Linux KEY_* values for the main key block equal the PC scancode set 1 numbering
+/// (KEY_A=30=0x1e, KEY_B=48=0x30, KEY_ENTER=28=0x1c, ...).
+fn orb_scancode(linux_key: u16) -> Option<u8> {
+    match linux_key {
+        1..=88 => Some(linux_key as u8),
+        96 => Some(0x7f),
+        97 => Some(0x64),
+        100 => Some(0x64),
+        103 => Some(0x48),
+        105 => Some(0x4b),
+        106 => Some(0x4d),
+        108 => Some(0x50),
+        _ => None,
+    }
+}
+
+/// US-layout char for a Linux evdev keycode (legacy `KeyEvent.character` field).
+fn orb_char(linux_key: u16, shift: bool) -> char {
+    let base = match linux_key {
+        2 => '1', 3 => '2', 4 => '3', 5 => '4', 6 => '5', 7 => '6', 8 => '7',
+        9 => '8', 10 => '9', 11 => '0', 12 => '-', 13 => '=',
+        16 => 'q', 17 => 'w', 18 => 'e', 19 => 'r', 20 => 't', 21 => 'y',
+        22 => 'u', 23 => 'i', 24 => 'o', 25 => 'p', 26 => '[', 27 => ']',
+        30 => 'a', 31 => 's', 32 => 'd', 33 => 'f', 34 => 'g', 35 => 'h',
+        36 => 'j', 37 => 'k', 38 => 'l', 39 => ';', 40 => '\'', 41 => '`',
+        43 => '\\', 44 => 'z', 45 => 'x', 46 => 'c', 47 => 'v', 48 => 'b',
+        49 => 'n', 50 => 'm', 51 => ',', 52 => '.', 53 => '/', 57 => ' ',
+        28 => '\n', 15 => '\t', 14 => '\x08', 1 => '\x1b',
+        _ => '\0',
+    };
+    if !shift {
+        return base;
+    }
+    match base {
+        '1' => '!', '2' => '@', '3' => '#', '4' => '$', '5' => '%', '6' => '^',
+        '7' => '&', '8' => '*', '9' => '(', '0' => ')', '-' => '_', '=' => '+',
+        '[' => '{', ']' => '}', ';' => ':', '\'' => '"', '`' => '~',
+        '\\' => '|', ',' => '<', '.' => '>', '/' => '?',
+        c if c.is_ascii_lowercase() => c.to_ascii_uppercase(),
+        c => c,
+    }
+}
+
+/// Native virtio-input (1af4:1052): initialise the device and return a poller that
+/// converts EV_KEY events into orbclient `Event { code: 1, a: character, b: scancode | pressed<<8 }`
+/// (24 bytes, 3 x LE i64) for `/scheme/input/producer`.  It is polled from the main loop.
+struct InputPoller {
+    bus: u8,
+    dev: u8,
+    func: u8,
+    shift: bool,
+    logged: u32,
+}
+
+fn register_native_input(devs: &[PciDev]) -> Option<InputPoller> {
+    let dev = devs.iter().copied().find(|d| d.device_id == 0x1052)?;
+    let ctx = Box::new(HalCtx { bus: dev.bus, dev: dev.dev, func: dev.func });
+    let ctx_ptr = Box::into_raw(ctx);
+    let c = unsafe { &*ctx_ptr };
+    // The core keeps a pointer to the HalTable for the lifetime of the device,
+    // so it must live at a stable address (not on this stack frame).
+    let hal: &'static HalTable = Box::leak(Box::new(make_hal(ctx_ptr)));
+    let mut bars = BarMap::default();
+    if !map_bars(c, &dev, &mut bars) {
+        eprintln!("evcore-redox: input BAR map failed");
+        return None;
+    }
+    let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
+    unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
+    let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+        virtio_core::input_dev::virtio_input_init_pci(hal as *const HalTable, &bars)
+    });
+    if rc != 0 {
+        eprintln!("evcore-redox: virtio-input init failed rc={}", rc);
+        unsafe { drop(Box::from_raw(ctx_ptr)); }
+        return None;
+    }
+    let mut name = [0u8; 128];
+    let nlen = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+        virtio_core::input_dev::virtio_input_name(name.as_mut_ptr(), name.len())
+    });
+    let name_s = String::from_utf8_lossy(&name[..nlen.max(0) as usize]).into_owned();
+    eprintln!("evcore-redox: virtio-input name=\"{}\" -> orbclient Event producer", name_s);
+    Some(InputPoller { bus: dev.bus, dev: dev.dev, func: dev.func, shift: false, logged: 0 })
+}
+
+impl InputPoller {
+    /// Poll one EV_KEY event and write the orbclient Event (24 bytes) to `prod_fd`.
+    fn poll_one(&mut self, prod_fd: i32) {
+        let mut ev = [0u8; 8];
+        let n = with_core(self.bus, self.dev, self.func, || unsafe {
+            virtio_core::input_dev::virtio_input_read(ev.as_mut_ptr())
+        });
+        if n != 1 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            return;
+        }
+        let ty = u16::from_le_bytes([ev[0], ev[1]]);
+        let code = u16::from_le_bytes([ev[2], ev[3]]);
+        let val = u32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
+        if ty != 1 {
+            return;
+        }
+        let pressed = val != 0;
+        if code == 42 || code == 54 {
+            self.shift = pressed;
+            return;
+        }
+        let Some(sc) = orb_scancode(code) else { return; };
+        let ch = if pressed { orb_char(code, self.shift) } else { '\0' };
+        let ev24: [i64; 3] = [1, ch as i64, (sc as i64) | ((pressed as i64) << 8)];
+        let bytes = unsafe { core::slice::from_raw_parts(ev24.as_ptr() as *const u8, 24) };
+        let mut wrote = -1isize;
+        if prod_fd >= 0 {
+            wrote = unsafe { libc::write(prod_fd, bytes.as_ptr() as *const libc::c_void, 24) };
+        } else {
+            // No inputd: append the raw 24-byte orbclient Event to a file.
+            let cpath = CString::new("/var/log/evcore-input.log").unwrap();
+            let lfd = unsafe { libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC, 0o644) };
+            if lfd >= 0 {
+                wrote = unsafe { libc::write(lfd, bytes.as_ptr() as *const libc::c_void, 24) };
+                unsafe { libc::close(lfd) };
+            }
+        }
+        if self.logged < 16 {
+            self.logged += 1;
+            // Fixed-size serial line: "evcore-redox: input Event code=1 a=<dec> b=0x<hex> prod=<n>"
+            let mut line = [0u8; 96];
+            let mut o = 0usize;
+            let pre = b"evcore-redox: input Event code=1 a=";
+            line[..pre.len()].copy_from_slice(pre); o += pre.len();
+            let mut tmp = [0u8; 10]; let mut t = 0usize;
+            let mut v = ch as u32;
+            if v == 0 { tmp[0] = b'0'; t = 1; } else {
+                while v > 0 { tmp[t] = b'0' + (v % 10) as u8; t += 1; v /= 10; }
+            }
+            while t > 0 { t -= 1; line[o] = tmp[t]; o += 1; }
+            let mid = b" b=0x";
+            line[o..o+mid.len()].copy_from_slice(mid); o += mid.len();
+            let mut hv = ev24[2] as u64;
+            let mut ht = [0u8; 16]; let mut h = 0usize;
+            if hv == 0 { ht[0] = b'0'; h = 1; } else {
+                while hv > 0 { let d = (hv & 15) as u8; ht[h] = if d < 10 { b'0'+d } else { b'a'+d-10 }; h += 1; hv >>= 4; }
+            }
+            while h > 0 { h -= 1; line[o] = ht[h]; o += 1; }
+            let post = b" prod=";
+            line[o..o+post.len()].copy_from_slice(post); o += post.len();
+            let mut pv = wrote.max(0) as u32;
+            let mut pt = [0u8; 10]; let mut q = 0usize;
+            if pv == 0 { pt[0] = b'0'; q = 1; } else {
+                while pv > 0 { pt[q] = b'0' + (pv % 10) as u8; q += 1; pv /= 10; }
+            }
+            while q > 0 { q -= 1; line[o] = pt[q]; o += 1; }
+            line[o] = b'\n'; o += 1;
+            unsafe { libc::write(2, line.as_ptr() as *const libc::c_void, o) };
+        }
+    }
+}
+
 fn start_schemes(blk: Option<BlkCfg>, net: Option<NetCfg>) {
     if let Some(b) = blk {
         let fd = open_scheme("disk.evblk", false);
@@ -1780,10 +1941,25 @@ fn main() {
                  * feeds the system rand scheme) so the driver is useful on its own. */
                 eprintln!("evcore-redox: no RPC transport; registering native devices only");
                 let _ = register_native_rng(&devs);
+                let mut input = register_native_input(&devs);
                 let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal_for_native());
                 start_schemes(blk_cfg, net_cfg);
+                let mut prod_fd = -1;
+                if input.is_some() {
+                    let p = CString::new("/scheme/input/producer").unwrap();
+                    prod_fd = unsafe { libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC, 0) } as i32;
+                    if prod_fd >= 0 {
+                        eprintln!("evcore-redox: input: /scheme/input/producer fd={}", prod_fd);
+                    } else {
+                        eprintln!("evcore-redox: input: /scheme/input/producer not present (errno={}); events appended to /var/log/evcore-input.log",
+                            std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+                    }
+                }
                 loop {
-                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                    if let Some(ref mut ip) = input {
+                        ip.poll_one(prod_fd);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
         }
