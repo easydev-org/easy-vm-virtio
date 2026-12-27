@@ -7,7 +7,7 @@
  * Splitting the net driver into its own module lets `evcore` keep its block
  * device on a plain non-STREAMS major.
  *
- * Build: see Makefile. Load with add_drv -i '"pci1af4,1041"' evnet.
+ * Build: see Makefile. Load with add_drv -i '"pci1af4,1041"' evio_net.
  */
 #include <sys/types.h>
 #include <sys/conf.h>
@@ -41,20 +41,20 @@
 
 #include "evcore_abi.h"
 
-#define EVNET_MAX 4
-#define EVNET_BARS 6
-#define EVNET_DMA_SIZE (4 * 1024 * 1024)
+#define EVIO_NET_MAX 4
+#define EVIO_NET_BARS 6
+#define EVIO_NET_DMA_SIZE (4 * 1024 * 1024)
 
-struct evnet_bar {
+struct evio_net_bar {
 	ddi_acc_handle_t h;
 	caddr_t va;
 };
 
-struct evnet_state {
+struct evio_net_state {
 	dev_info_t *dip;
 	int instance;
 	ddi_acc_handle_t pci_h;
-	struct evnet_bar bars[EVNET_BARS];
+	struct evio_net_bar bars[EVIO_NET_BARS];
 	ddi_dma_handle_t dma_h;
 	ddi_acc_handle_t dma_acc;
 	caddr_t dma_va;
@@ -76,26 +76,26 @@ struct evnet_state {
 	int net_stopped;
 };
 
-static struct evnet_state evnet_states[EVNET_MAX];
-static kmutex_t evnet_attach_lock;
-static int evnet_ndev;
+static struct evio_net_state evio_net_states[EVIO_NET_MAX];
+static kmutex_t evio_net_attach_lock;
+static int evio_net_ndev;
 
-static int evnet_gld_reset(gld_mac_info_t *);
-static int evnet_gld_start(gld_mac_info_t *);
-static int evnet_gld_stop(gld_mac_info_t *);
-static int evnet_gld_setmac(gld_mac_info_t *, unsigned char *);
-static int evnet_gld_send(gld_mac_info_t *, mblk_t *, uint32_t);
-static int evnet_gld_promisc(gld_mac_info_t *, int);
-static int evnet_gld_stats(gld_mac_info_t *, uint32_t *);
-static int evnet_gld_mcast(gld_mac_info_t *, uint32_t, const unsigned char *);
-static void evnet_poll(void *arg);
+static int evio_net_gld_reset(gld_mac_info_t *);
+static int evio_net_gld_start(gld_mac_info_t *);
+static int evio_net_gld_stop(gld_mac_info_t *);
+static int evio_net_gld_setmac(gld_mac_info_t *, unsigned char *);
+static int evio_net_gld_send(gld_mac_info_t *, mblk_t *, uint32_t);
+static int evio_net_gld_promisc(gld_mac_info_t *, int);
+static int evio_net_gld_stats(gld_mac_info_t *, uint32_t *);
+static int evio_net_gld_mcast(gld_mac_info_t *, uint32_t, const unsigned char *);
+static void evio_net_poll(void *arg);
 
 /* ---- HalTable glue ---- */
 
 static uint32_t
 en_pci_read_config(void *ctx, uint16_t off, uint8_t len)
 {
-	struct evnet_state *st = ctx;
+	struct evio_net_state *st = ctx;
 	ddi_acc_handle_t h = st->pci_h;
 
 	switch (len) {
@@ -111,7 +111,7 @@ en_pci_read_config(void *ctx, uint16_t off, uint8_t len)
 static void
 en_pci_write_config(void *ctx, uint16_t off, uint8_t len, uint32_t v)
 {
-	struct evnet_state *st = ctx;
+	struct evio_net_state *st = ctx;
 	ddi_acc_handle_t h = st->pci_h;
 
 	switch (len) {
@@ -130,7 +130,7 @@ en_pci_write_config(void *ctx, uint16_t off, uint8_t len, uint32_t v)
 static int
 en_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
 {
-	struct evnet_state *st = ctx;
+	struct evio_net_state *st = ctx;
 
 	return (ev_dma_bump_alloc(&st->dma_bump, len, align, out));
 }
@@ -145,7 +145,7 @@ en_dma_free(void *ctx, const struct DmaBuf *b)
 static void
 en_dma_sync(void *ctx, const struct DmaBuf *b, int fordev)
 {
-	struct evnet_state *st = ctx;
+	struct evio_net_state *st = ctx;
 
 	if (st->dma_h == NULL || b->virt == NULL)
 		return;
@@ -203,7 +203,7 @@ en_log(void *ctx, uint8_t level, const uint8_t *msg, size_t len)
 	(void)level;
 	bcopy(msg, buf, n);
 	buf[n] = 0;
-	cmn_err(CE_NOTE, "evnet: %s", buf);
+	cmn_err(CE_NOTE, "evio-net: %s", buf);
 }
 
 /* ---- BAR / DMA setup ---- */
@@ -230,7 +230,7 @@ en_bar_rnumber(dev_info_t *dip, uint_t bar)
 }
 
 static int
-en_map_bars(struct evnet_state *st)
+en_map_bars(struct evio_net_state *st)
 {
 	dev_info_t *dip = st->dip;
 	ddi_device_acc_attr_t attr = {
@@ -241,7 +241,7 @@ en_map_bars(struct evnet_state *st)
 	};
 	int i;
 
-	for (i = 0; i < EVNET_BARS; i++) {
+	for (i = 0; i < EVIO_NET_BARS; i++) {
 		uint32_t v;
 		uint_t rn;
 		caddr_t va;
@@ -263,7 +263,7 @@ en_map_bars(struct evnet_state *st)
 		}
 		st->bars[i].h = h;
 		st->bars[i].va = va;
-		if (((v >> 1) & 3) == 2 && i + 1 < EVNET_BARS) {
+		if (((v >> 1) & 3) == 2 && i + 1 < EVIO_NET_BARS) {
 			st->bars[i + 1].va = va;
 			i++;
 		}
@@ -272,11 +272,11 @@ en_map_bars(struct evnet_state *st)
 }
 
 static void
-en_unmap_bars(struct evnet_state *st)
+en_unmap_bars(struct evio_net_state *st)
 {
 	int i;
 
-	for (i = 0; i < EVNET_BARS; i++) {
+	for (i = 0; i < EVIO_NET_BARS; i++) {
 		if (st->bars[i].h != NULL) {
 			ddi_regs_map_free(&st->bars[i].h);
 			st->bars[i].h = NULL;
@@ -286,18 +286,18 @@ en_unmap_bars(struct evnet_state *st)
 }
 
 static int
-en_alloc_dma(struct evnet_state *st)
+en_alloc_dma(struct evio_net_state *st)
 {
 	dev_info_t *dip = st->dip;
 	ddi_dma_attr_t attr = {
 		.dma_attr_version = DMA_ATTR_V0,
 		.dma_attr_addr_lo = 0,
 		.dma_attr_addr_hi = 0xFFFFFFFFFFFFFFFFULL,
-		.dma_attr_count_max = EVNET_DMA_SIZE,
+		.dma_attr_count_max = EVIO_NET_DMA_SIZE,
 		.dma_attr_align = 1,
 		.dma_attr_burstsizes = 1,
 		.dma_attr_minxfer = 1,
-		.dma_attr_maxxfer = EVNET_DMA_SIZE,
+		.dma_attr_maxxfer = EVIO_NET_DMA_SIZE,
 		.dma_attr_seg = 0xFFFFFFFFFFFFFFFFULL,
 		.dma_attr_sgllen = 1,
 		.dma_attr_granular = 1,
@@ -318,7 +318,7 @@ en_alloc_dma(struct evnet_state *st)
 		dev_err(dip, CE_WARN, "ddi_dma_alloc_handle failed");
 		return (DDI_FAILURE);
 	}
-	r = ddi_dma_mem_alloc(st->dma_h, EVNET_DMA_SIZE, &acc,
+	r = ddi_dma_mem_alloc(st->dma_h, EVIO_NET_DMA_SIZE, &acc,
 	    DDI_DMA_CONSISTENT | DDI_DMA_STREAMING, DDI_DMA_SLEEP, NULL,
 	    &st->dma_va, &st->dma_real, &st->dma_acc);
 	if (r != DDI_SUCCESS) {
@@ -336,12 +336,12 @@ en_alloc_dma(struct evnet_state *st)
 	st->dma_bump.base = (uint8_t *)st->dma_va;
 	st->dma_bump.pa = (uint64_t)cookie.dmac_laddress;
 	st->dma_bump.off = 0;
-	st->dma_bump.limit = EVNET_DMA_SIZE;
+	st->dma_bump.limit = EVIO_NET_DMA_SIZE;
 	return (DDI_SUCCESS);
 }
 
 static void
-en_free_dma(struct evnet_state *st)
+en_free_dma(struct evio_net_state *st)
 {
 	if (st->dma_h != NULL) {
 		(void) ddi_dma_unbind_handle(st->dma_h);
@@ -358,16 +358,16 @@ en_free_dma(struct evnet_state *st)
 /* ---- GLD callbacks ---- */
 
 static int
-evnet_gld_reset(gld_mac_info_t *macp)
+evio_net_gld_reset(gld_mac_info_t *macp)
 {
 	(void)macp;
 	return (GLD_SUCCESS);
 }
 
 static int
-evnet_gld_start(gld_mac_info_t *macp)
+evio_net_gld_start(gld_mac_info_t *macp)
 {
-	struct evnet_state *st = (struct evnet_state *)macp->gldm_private;
+	struct evio_net_state *st = (struct evio_net_state *)macp->gldm_private;
 
 	if (st == NULL)
 		return (GLD_FAILURE);
@@ -380,19 +380,19 @@ evnet_gld_start(gld_mac_info_t *macp)
 	st->net_link_reported = 0;
 	if (st->net_tq == NULL) {
 		st->net_stopped = 0;
-		st->net_tq = ddi_taskq_create(st->dip, "evnet", 1,
+		st->net_tq = ddi_taskq_create(st->dip, "evio-net", 1,
 		    TASKQ_DEFAULTPRI, 0);
 		if (st->net_tq != NULL)
-			(void) ddi_taskq_dispatch(st->net_tq, evnet_poll, st,
+			(void) ddi_taskq_dispatch(st->net_tq, evio_net_poll, st,
 			    TQ_SLEEP);
 	}
 	return (GLD_SUCCESS);
 }
 
 static int
-evnet_gld_stop(gld_mac_info_t *macp)
+evio_net_gld_stop(gld_mac_info_t *macp)
 {
-	struct evnet_state *st = (struct evnet_state *)macp->gldm_private;
+	struct evio_net_state *st = (struct evio_net_state *)macp->gldm_private;
 
 	if (st != NULL)
 		st->net_started = 0;
@@ -400,7 +400,7 @@ evnet_gld_stop(gld_mac_info_t *macp)
 }
 
 static int
-evnet_gld_setmac(gld_mac_info_t *macp, unsigned char *ep)
+evio_net_gld_setmac(gld_mac_info_t *macp, unsigned char *ep)
 {
 	(void)macp;
 	(void)ep;
@@ -408,9 +408,9 @@ evnet_gld_setmac(gld_mac_info_t *macp, unsigned char *ep)
 }
 
 static int
-evnet_gld_send(gld_mac_info_t *macp, mblk_t *mp, uint32_t vtag)
+evio_net_gld_send(gld_mac_info_t *macp, mblk_t *mp, uint32_t vtag)
 {
-	struct evnet_state *st = (struct evnet_state *)macp->gldm_private;
+	struct evio_net_state *st = (struct evio_net_state *)macp->gldm_private;
 	uint8_t frame[2048];
 	size_t len = 0;
 	mblk_t *bp;
@@ -437,7 +437,7 @@ evnet_gld_send(gld_mac_info_t *macp, mblk_t *mp, uint32_t vtag)
 }
 
 static int
-evnet_gld_promisc(gld_mac_info_t *macp, int flags)
+evio_net_gld_promisc(gld_mac_info_t *macp, int flags)
 {
 	(void)macp;
 	(void)flags;
@@ -445,11 +445,11 @@ evnet_gld_promisc(gld_mac_info_t *macp, int flags)
 }
 
 static int
-evnet_gld_stats(gld_mac_info_t *macp, uint32_t *stats)
+evio_net_gld_stats(gld_mac_info_t *macp, uint32_t *stats)
 {
 	/* GLD passes struct gld_stats * (not uint32_t *); update the counters. */
 	struct gld_stats *gs = (struct gld_stats *)stats;
-	struct evnet_state *st = (struct evnet_state *)macp->gldm_private;
+	struct evio_net_state *st = (struct evio_net_state *)macp->gldm_private;
 
 	if (st == NULL)
 		return (GLD_FAILURE);
@@ -464,7 +464,7 @@ evnet_gld_stats(gld_mac_info_t *macp, uint32_t *stats)
 }
 
 static int
-evnet_gld_mcast(gld_mac_info_t *macp, uint32_t flag, const unsigned char *ep)
+evio_net_gld_mcast(gld_mac_info_t *macp, uint32_t flag, const unsigned char *ep)
 {
 	(void)macp;
 	(void)flag;
@@ -473,9 +473,9 @@ evnet_gld_mcast(gld_mac_info_t *macp, uint32_t flag, const unsigned char *ep)
 }
 
 static void
-evnet_poll(void *arg)
+evio_net_poll(void *arg)
 {
-	struct evnet_state *st = arg;
+	struct evio_net_state *st = arg;
 	uint8_t *buf;
 
 	buf = kmem_alloc(2048, KM_SLEEP);
@@ -517,43 +517,43 @@ evnet_poll(void *arg)
 
 /* ---- STREAMS / GLD driver registration ---- */
 
-static struct module_info evnet_minfo = {
+static struct module_info evio_net_minfo = {
 	0,		/* mi_idnum */
-	"evnet",	/* mi_idname */
+	"evio-net",	/* mi_idname */
 	0,		/* mi_minpsz */
 	32768,		/* mi_maxpsz */
 	64 * 1024,	/* mi_hiwat */
 	0,		/* mi_lowat */
 };
 
-static struct qinit evnet_rinit = {
+static struct qinit evio_net_rinit = {
 	NULL,		/* qi_putp */
 	gld_rsrv,	/* qi_srvp */
 	gld_open,	/* qi_qopen */
 	gld_close,	/* qi_qclose */
 	NULL,		/* qi_qadmin */
-	&evnet_minfo,	/* qi_minfo */
+	&evio_net_minfo,	/* qi_minfo */
 	NULL		/* qi_mstat */
 };
 
-static struct qinit evnet_winit = {
+static struct qinit evio_net_winit = {
 	gld_wput,	/* qi_putp */
 	gld_wsrv,	/* qi_srvp */
 	NULL,		/* qi_qopen */
 	NULL,		/* qi_qclose */
 	NULL,		/* qi_qadmin */
-	&evnet_minfo,	/* qi_minfo */
+	&evio_net_minfo,	/* qi_minfo */
 	NULL		/* qi_mstat */
 };
 
-static struct streamtab evnet_streamtab = {
-	&evnet_rinit,	/* st_rdinit */
-	&evnet_winit,	/* st_wrinit */
+static struct streamtab evio_net_streamtab = {
+	&evio_net_rinit,	/* st_rdinit */
+	&evio_net_winit,	/* st_wrinit */
 	NULL,		/* st_muxrinit */
 	NULL		/* st_muxwrinit */
 };
 
-static struct cb_ops evnet_cb_ops = {
+static struct cb_ops evio_net_cb_ops = {
 	.cb_open = nulldev,
 	.cb_close = nulldev,
 	.cb_strategy = nodev,
@@ -567,7 +567,7 @@ static struct cb_ops evnet_cb_ops = {
 	.cb_segmap = nodev,
 	.cb_chpoll = nochpoll,
 	.cb_prop_op = ddi_prop_op,
-	.cb_str = &evnet_streamtab,
+	.cb_str = &evio_net_streamtab,
 	.cb_flag = D_MP,
 	.cb_rev = CB_REV,
 	.cb_aread = nodev,
@@ -575,9 +575,9 @@ static struct cb_ops evnet_cb_ops = {
 };
 
 static int
-evnet_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
+evio_net_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 {
-	struct evnet_state *st;
+	struct evio_net_state *st;
 	struct BarMap bars;
 	uint16_t vid, did;
 	uint8_t mac[ETHERADDRL];
@@ -586,12 +586,12 @@ evnet_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	if (cmd != DDI_ATTACH)
 		return (DDI_FAILURE);
 	inst = ddi_get_instance(dip);
-	if (inst < 0 || inst >= EVNET_MAX)
+	if (inst < 0 || inst >= EVIO_NET_MAX)
 		return (DDI_FAILURE);
-	st = &evnet_states[inst];
-	mutex_enter(&evnet_attach_lock);
+	st = &evio_net_states[inst];
+	mutex_enter(&evio_net_attach_lock);
 	if (st->attached) {
-		mutex_exit(&evnet_attach_lock);
+		mutex_exit(&evio_net_attach_lock);
 		return (DDI_SUCCESS);
 	}
 	st->dip = dip;
@@ -600,7 +600,7 @@ evnet_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 
 	if (pci_config_setup(dip, &st->pci_h) != DDI_SUCCESS) {
 		dev_err(dip, CE_WARN, "pci_config_setup failed");
-		mutex_exit(&evnet_attach_lock);
+		mutex_exit(&evio_net_attach_lock);
 		return (DDI_FAILURE);
 	}
 	vid = pci_config_get16(st->pci_h, PCI_CONF_VENID);
@@ -608,7 +608,7 @@ evnet_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	dev_err(dip, CE_NOTE, "vendor=%x device=%x", vid, did);
 	if (vid != 0x1af4 || did != 0x1041) {
 		pci_config_teardown(&st->pci_h);
-		mutex_exit(&evnet_attach_lock);
+		mutex_exit(&evio_net_attach_lock);
 		return (DDI_FAILURE);
 	}
 	if (en_map_bars(st) != DDI_SUCCESS)
@@ -636,7 +636,7 @@ evnet_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	st->hal.log = en_log;
 
 	bzero(&bars, sizeof (bars));
-	for (i = 0; i < EVNET_BARS; i++)
+	for (i = 0; i < EVIO_NET_BARS; i++)
 		bars.bases[i] = (size_t)st->bars[i].va;
 
 	nst = virtio_net_alloc_inst();
@@ -673,7 +673,7 @@ evnet_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		macp->gldm_private = (caddr_t)st;
 		macp->gldm_vendor_addr = st->net_addr;
 		macp->gldm_broadcast_addr = st->net_bcast;
-		macp->gldm_ident = "evnet";
+		macp->gldm_ident = "evio-net";
 		macp->gldm_type = DL_ETHER;
 		macp->gldm_minpkt = 0;
 		macp->gldm_maxpkt = ETHERMTU;
@@ -681,15 +681,15 @@ evnet_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		macp->gldm_saplen = -2;
 		macp->gldm_ppa = inst;
 		macp->gldm_capabilities = GLD_CAP_LINKSTATE;
-		macp->gldm_reset = evnet_gld_reset;
-		macp->gldm_start = evnet_gld_start;
-		macp->gldm_stop = evnet_gld_stop;
-		macp->gldm_set_mac_addr = evnet_gld_setmac;
-		macp->gldm_send = (int (*)())evnet_gld_send;
-		macp->gldm_set_promiscuous = evnet_gld_promisc;
-		macp->gldm_get_stats = (int (*)())evnet_gld_stats;
+		macp->gldm_reset = evio_net_gld_reset;
+		macp->gldm_start = evio_net_gld_start;
+		macp->gldm_stop = evio_net_gld_stop;
+		macp->gldm_set_mac_addr = evio_net_gld_setmac;
+		macp->gldm_send = (int (*)())evio_net_gld_send;
+		macp->gldm_set_promiscuous = evio_net_gld_promisc;
+		macp->gldm_get_stats = (int (*)())evio_net_gld_stats;
 		macp->gldm_ioctl = NULL;
-		macp->gldm_set_multicast = (int (*)())evnet_gld_mcast;
+		macp->gldm_set_multicast = (int (*)())evio_net_gld_mcast;
 		macp->gldm_intr = NULL;
 		macp->gldm_mctl = NULL;
 		st->net_mac = macp;
@@ -705,11 +705,11 @@ evnet_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	}
 	st->net_stopped = 0;
 	st->attached = 1;
-	evnet_ndev++;
+	evio_net_ndev++;
 	ddi_report_dev(dip);
-	dev_err(dip, CE_NOTE, "virtio-net evnet%d mac=%02x:%02x:%02x:%02x:%02x:%02x inst=%d",
+	dev_err(dip, CE_NOTE, "virtio-net evio-net%d mac=%02x:%02x:%02x:%02x:%02x:%02x inst=%d",
 	    inst, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], st->net_inst);
-	mutex_exit(&evnet_attach_lock);
+	mutex_exit(&evio_net_attach_lock);
 	return (DDI_SUCCESS);
 
 fail:
@@ -719,25 +719,25 @@ fail:
 		pci_config_teardown(&st->pci_h);
 		st->pci_h = NULL;
 	}
-	mutex_exit(&evnet_attach_lock);
+	mutex_exit(&evio_net_attach_lock);
 	return (DDI_FAILURE);
 }
 
 static int
-evnet_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
+evio_net_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 {
-	struct evnet_state *st;
+	struct evio_net_state *st;
 	int inst;
 
 	if (cmd != DDI_DETACH)
 		return (DDI_FAILURE);
 	inst = ddi_get_instance(dip);
-	if (inst < 0 || inst >= EVNET_MAX)
+	if (inst < 0 || inst >= EVIO_NET_MAX)
 		return (DDI_FAILURE);
-	st = &evnet_states[inst];
-	mutex_enter(&evnet_attach_lock);
+	st = &evio_net_states[inst];
+	mutex_enter(&evio_net_attach_lock);
 	if (!st->attached) {
-		mutex_exit(&evnet_attach_lock);
+		mutex_exit(&evio_net_attach_lock);
 		return (DDI_SUCCESS);
 	}
 	st->net_stopped = 1;
@@ -763,35 +763,35 @@ evnet_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 		st->pci_h = NULL;
 	}
 	st->attached = 0;
-	evnet_ndev--;
-	mutex_exit(&evnet_attach_lock);
+	evio_net_ndev--;
+	mutex_exit(&evio_net_attach_lock);
 	return (DDI_SUCCESS);
 }
 
-static struct dev_ops evnet_ops_dev = {
+static struct dev_ops evio_net_ops_dev = {
 	.devo_rev = DEVO_REV,
 	.devo_refcnt = 0,
 	.devo_getinfo = gld_getinfo,
 	.devo_identify = nulldev,
 	.devo_probe = nulldev,
-	.devo_attach = evnet_attach,
-	.devo_detach = evnet_detach,
+	.devo_attach = evio_net_attach,
+	.devo_detach = evio_net_detach,
 	.devo_reset = nodev,
-	.devo_cb_ops = &evnet_cb_ops,
+	.devo_cb_ops = &evio_net_cb_ops,
 	.devo_bus_ops = NULL,
 	.devo_power = NULL,
 	.devo_quiesce = ddi_quiesce_not_supported,
 };
 
-static struct modldrv evnet_modldrv = {
+static struct modldrv evio_net_modldrv = {
 	.drv_modops = &mod_driverops,
-	.drv_linkinfo = "easy-vm-virtio Rust core virtio-net",
-	.drv_dev_ops = &evnet_ops_dev,
+	.drv_linkinfo = "Easy Hypervisor virtio-net",
+	.drv_dev_ops = &evio_net_ops_dev,
 };
 
-static struct modlinkage evnet_modlinkage = {
+static struct modlinkage evio_net_modlinkage = {
 	.ml_rev = MODREV_1,
-	.ml_linkage = { &evnet_modldrv, NULL },
+	.ml_linkage = { &evio_net_modldrv, NULL },
 };
 
 int
@@ -799,10 +799,10 @@ _init(void)
 {
 	int err;
 
-	mutex_init(&evnet_attach_lock, NULL, MUTEX_DRIVER, NULL);
-	err = mod_install(&evnet_modlinkage);
+	mutex_init(&evio_net_attach_lock, NULL, MUTEX_DRIVER, NULL);
+	err = mod_install(&evio_net_modlinkage);
 	if (err != 0)
-		mutex_destroy(&evnet_attach_lock);
+		mutex_destroy(&evio_net_attach_lock);
 	return (err);
 }
 
@@ -811,16 +811,16 @@ _fini(void)
 {
 	int err;
 
-	if (evnet_ndev > 0)
+	if (evio_net_ndev > 0)
 		return (EBUSY);
-	err = mod_remove(&evnet_modlinkage);
+	err = mod_remove(&evio_net_modlinkage);
 	if (err == 0)
-		mutex_destroy(&evnet_attach_lock);
+		mutex_destroy(&evio_net_attach_lock);
 	return (err);
 }
 
 int
 _info(struct modinfo *modinfop)
 {
-	return (mod_info(&evnet_modlinkage, modinfop));
+	return (mod_info(&evio_net_modlinkage, modinfop));
 }

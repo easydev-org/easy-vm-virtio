@@ -333,7 +333,7 @@ static inline void ev_balloon_selftest(const struct HalTable *hal, const struct 
 
 /* ---- shared virtio-net self-test ---- */
 
-struct EvNetTest {
+struct EvioNetTest {
 	int32_t init_rc;
 	uint64_t feats;
 	uint8_t mac[6];
@@ -345,7 +345,7 @@ struct EvNetTest {
 };
 
 static inline void ev_net_selftest(const struct HalTable *hal, const struct BarMap *bars,
-    struct EvNetTest *r)
+    struct EvioNetTest *r)
 {
 	uint8_t frame[60];
 	uint8_t rxbuf[64];
@@ -394,7 +394,7 @@ static inline void ev_net_selftest(const struct HalTable *hal, const struct BarM
 
 /* ---- shared virtio-blk self-test ---- */
 
-struct EvBlkTest {
+struct EvioBlkTest {
 	int32_t init_rc;
 	uint64_t cap;
 	uint32_t blksize;
@@ -406,7 +406,7 @@ struct EvBlkTest {
 };
 
 static inline void ev_blk_selftest(const struct HalTable *hal, const struct BarMap *bars,
-    const char *msg, struct EvBlkTest *r)
+    const char *msg, struct EvioBlkTest *r)
 {
 	uint8_t buf[512], cmp[512];
 	size_t msglen = 0;
@@ -531,7 +531,7 @@ static inline void ev_input_selftest(const struct HalTable *hal, const struct Ba
 
 /* ---- shared virtio-gpu 2D self-test ---- */
 
-struct EvGpuTest {
+struct EvioGpuTest {
 	int32_t init_rc;
 	uint64_t feats;
 	int32_t disp_rc;
@@ -543,7 +543,7 @@ struct EvGpuTest {
 };
 
 static inline void ev_gpu_selftest(const struct HalTable *hal, const struct BarMap *bars,
-    struct EvGpuTest *r)
+    struct EvioGpuTest *r)
 {
 	uint32_t x = 0, y = 0;
 

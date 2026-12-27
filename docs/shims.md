@@ -52,10 +52,10 @@ core 实现 8 个标准 virtio 1.0+ 设备驱动 + 2 个私有 evio 设备（evi
 | 设备 | 文件 | C ABI | 说明 |
 |---|---|---|---|
 | virtio-serial/console (id 3) | `serial.rs` / `serial_dev.rs` / `serial_rpc.rs` | `virtio_serial_init[_pci]` / `poll` / `read` / `write` / `port` / `shutdown`，`virtio_rpc_init` / `virtio_rpc_poll` | 多 port、EVRP 文件 RPC；已接入全部 10 个 shim |
-| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown`；多实例 `virtio_blk_alloc_inst` / `init_pci_inst` / `read_inst` / `write_inst` / `flush_inst` / `capacity_inst` / `block_size_inst` / `shutdown_inst` | 3 描述符链 `[req][data][status]`，同步轮询完成；最多 4 个实例；Linux（blk-mq `/dev/evblkN`）、FreeBSD（GEOM `g_disk` `/dev/evblkN`）、NetBSD（`dk(4)` `/dev/evblkNd`）、OpenBSD（`struct disk` + `bdevsw` `/dev/evblkN`）、DragonFly（`disk_create`/`dev_ops` `/dev/evblkN`）、illumos（`cb_ops` 块设备 `/dev/evblkN`）、Haiku（legacy block hooks `/dev/disk/virtual/evblk/N/raw`）、Redox（v2 scheme `/scheme/disk.evblk`）、Darwin（IOKit `IOBlockStorageDevice` → `/dev/disk*`/`/dev/rdisk*`）已作为 OS 真实块设备注册，其余 shim 仍为自测 |
+| virtio-blk (id 2) | `blk.rs` / `blk_dev.rs` | `virtio_blk_init[_pci]` / `capacity` / `block_size` / `features` / `read` / `write` / `flush` / `last_status` / `shutdown`；多实例 `virtio_blk_alloc_inst` / `init_pci_inst` / `read_inst` / `write_inst` / `flush_inst` / `capacity_inst` / `block_size_inst` / `shutdown_inst` | 3 描述符链 `[req][data][status]`，同步轮询完成；最多 4 个实例；Linux（blk-mq `/dev/evio-blkN`）、FreeBSD（GEOM `g_disk` `/dev/evio-blkN`）、NetBSD（`dk(4)` `/dev/evio-blkNd`）、OpenBSD（`struct disk` + `bdevsw` `/dev/evio-blkN`）、DragonFly（`disk_create`/`dev_ops` `/dev/evio-blkN`）、illumos（`cb_ops` 块设备 `/dev/evio-blkN`）、Haiku（legacy block hooks `/dev/disk/virtual/evio-blk/N/raw`）、Redox（v2 scheme `/scheme/disk.evio-blk`）、Darwin（IOKit `IOBlockStorageDevice` → `/dev/disk*`/`/dev/rdisk*`）已作为 OS 真实块设备注册，其余 shim 仍为自测 |
 | virtio-rng (id 4) | `rng.rs` / `rng_dev.rs` | `virtio_rng_init[_pci]` / `read` / `features` / `shutdown` | 单队列（8 项）、单 device-writable 描述符（最多 64 字节/次），同步轮询完成；已接入全部 6 OS shim 并 QEMU 验证 |
 | virtio-balloon (id 5) | `balloon.rs` / `balloon_dev.rs` | `virtio_balloon_init[_pci]` / `features` / `num_pages` / `actual` / `config_actual` / `inflate` / `deflate` / `shutdown` | inflateq(0) + deflateq(1) 各 8 项，PFN 数组 device-readable 提交，同步轮询完成并维护配置空间 `actual`（偏移 4）；已接入全部 6 OS shim 并 QEMU 验证 |
-| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown`；多实例 `virtio_net_alloc_inst` / `init_pci_inst` / `mac_inst` / `link_up_inst` / `tx_inst` / `rx_inst` / `shutdown_inst` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；最多 4 个实例；Linux（`net_device` `evnetN`）、FreeBSD（`ifnet` `evnetN`）、NetBSD（`ifnet` `evnet0`）、OpenBSD（`arpcom`/`ifnet` `evnetN`）、DragonFly（`ifnet` `evnetN`）、Haiku（legacy ethernet `/dev/net/evnet`）、Redox（v2 scheme `/scheme/network.evnet`，`smolnetd` 自动发现）、Darwin（IOKit `IOEthernetController` → `en0`）已作为 OS 真实网卡注册，其余 shim 仍为自测 |
+| virtio-net (id 1) | `net.rs` / `net_dev.rs` | `virtio_net_init[_pci]` / `features` / `mac` / `link_up` / `tx` / `rx` / `shutdown`；多实例 `virtio_net_alloc_inst` / `init_pci_inst` / `mac_inst` / `link_up_inst` / `tx_inst` / `rx_inst` / `shutdown_inst` | 12 字节 modern 头；receiveq1(0) 常驻 8 个 2 KiB RX 缓冲并自动补投，transmitq1(1) 单帧同步发送；配置空间读取 MAC/link；最多 4 个实例；Linux（`net_device` `evio-netN`）、FreeBSD（`ifnet` `evio-netN`）、NetBSD（`ifnet` `evio-net0`）、OpenBSD（`arpcom`/`ifnet` `evio-netN`）、DragonFly（`ifnet` `evio-netN`）、Haiku（legacy ethernet `/dev/net/evio-net`）、Redox（v2 scheme `/scheme/network.evio-net`，`smolnetd` 自动发现）、Darwin（IOKit `IOEthernetController` → `en0`）已作为 OS 真实网卡注册，其余 shim 仍为自测 |
 | virtio-input (id 18) | `input.rs` / `input_dev.rs` | `virtio_input_init[_pci]` / `features` / `name` / `devids` / `evbits` / `absinfo` / `read` / `wait` / `shutdown` | eventq(0) 8×64B 缓冲；配置空间 select/size/data 读取 name/ids/EV_BITS/ABS_INFO；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
 | **evio-channel (type 42, PCI 0x106a)** | `evio_channel.rs` / `evio_channel_dev.rs` / `evio_channel_rpc.rs` | `evio_channel_init[_pci]` / `features` / `state` / `connect` / `poll` / `send` / `recv` / `last_frame` / `shutdown_stream` / `shutdown`，`virtio_rpc_poll_evio` | 私有连接式通道（不是 virtio-vsock，不接 OS socket）：2 队列、32 字节帧头、`CONNECT/CONNECT_ACK/DATA/CREDIT_UPDATE/SHUTDOWN/RESET/PING/PONG`、credit 窗口；EVRP 经 `evio_channel_rpc.rs` 跑在其上；easy-hypervisor 原生实现（`[virtio.evio-channel]`），Linux initramfs 实测 `EVIO_CHANNEL_TEST PASS` + `EVRP_EVIO_TEST PASS` |
 | **evio-shmem (type 43, PCI 0x106b)** | `evio_shmem.rs` / `evio_shmem_dev.rs` | `evio_shmem_init[_pci]` / `features` / `base` / `size` / `notify` / `sync` / `shutdown` | 私有共享内存数据面：config 给 `base/size` 的共享窗口（host mmap 并注册 KVM memory slot 32），queue 0 为 24 字节 `ShmemMsg`（`NOTIFY/ACK/SYNC`）doorbell；easy-hypervisor `[virtio.evio-shmem]`，Linux initramfs 实测 `EVIO_SHMEM_TEST PASS` |
@@ -125,7 +125,7 @@ virtio-net 测试（`virtio-net-pci-non-transitional`，1af4:1041；guest 读取
 真实块/网卡注册（`virtio-blk-pci-non-transitional` 1af4:1042 与 `virtio-net-pci-non-transitional`
 1af4:1041 作为 OS 存储/网络栈里的正常设备出现，而不是只做自测）：
 - Linux：`shims/linux/evrp_test.py`（FileOS Linux scratch 盘启动，加载 `evcore.ko`；检查
-  `/dev/evblk0`、`/sys/block/evblk0/size`、`dd` 写/读回，`evnet0` 配 IP 后 `ping 10.0.2.2`，
+  `/dev/evio-blk0`、`/sys/block/evio-blk0/size`、`dd` 写/读回，`evio-net0` 配 IP 后 `ping 10.0.2.2`，
   再验证 EVRP `PING/INFO/FS_WRITE/FS_READ`）→ `LINUX_EVRP_BLK_NET_TEST PASS`。
   `evcore.ko` 在 `evcore_init` 里用 `device_release_driver()` 释放 in-tree `virtio_pci`
   对 1af4:1042/1041/1043 的绑定，然后用三个 `pci_driver`（`evcore`、`evcore-blk`、`evcore-net`）
@@ -134,38 +134,38 @@ virtio-net 测试（`virtio-net-pci-non-transitional`，1af4:1041；guest 读取
   `register_netdev`，`ndo_start_xmit` 转 `virtio_net_tx_inst`，后台 kthread 轮询
   `virtio_net_rx_inst` 后 `netif_rx`。
 - FreeBSD：`shims/freebsd/evrp_test.py` 或实测脚本（启动 FileOS FreeBSD 盘，`kldload evcore.ko`；
-  `sysctl kern.disks` 含 `evblk0`、`dd if=/dev/evblk0` 写/读回，`ifconfig evnet0` 出现并可
+  `sysctl kern.disks` 含 `evio-blk0`、`dd if=/dev/evio-blk0` 写/读回，`ifconfig evio-net0` 出现并可
   收发 ICMP）→ `FREEBSD_BLK_NET_TEST PASS`。块设备用 GEOM `g_disk`：`disk_alloc` /
   `disk_create`，`d_strategy` 转 `virtio_blk_*_inst` 并 `biodone`，`d_maxsize = 128 KiB`；
   网卡用 `if_alloc(IFT_ETHER)` + `ether_ifattach`，`if_transmit` 转 `virtio_net_tx_inst`，
   后台 kthread 收包经 `if_input`（`NET_EPOCH_ENTER/EXIT` 包裹）。模块在 mountroot 前 attach，
   `evcore_thread` 必须等 `rootvnode != NULL` 再 `pwd_set_rootvnode()`。
-- NetBSD：`shims/netbsd/evcore.c` 已把 1af4:1042 注册为 `dk(4)` 块设备（`evblk0` 伪设备 +
-  `devsw_attach("evblk", ...)`，`/dev/evblk0a..p` 与 `/dev/revblk0a..p`，`d_strategy` 走
-  `dk_strategy`，`d_diskstart` 转 `virtio_blk_*_inst`，`dk_done` 完成；`dd if=/dev/evblk0d`
-  写/读回验证通过），1af4:1041 注册为 `ifnet` `evnet0`（`if_attach` + `ether_ifattach`，
+- NetBSD：`shims/netbsd/evcore.c` 已把 1af4:1042 注册为 `dk(4)` 块设备（`evio-blk0` 伪设备 +
+  `devsw_attach("evio-blk", ...)`，`/dev/evio-blk0a..p` 与 `/dev/revio-blk0a..p`，`d_strategy` 走
+  `dk_strategy`，`d_diskstart` 转 `virtio_blk_*_inst`，`dk_done` 完成；`dd if=/dev/evio-blk0d`
+  写/读回验证通过），1af4:1041 注册为 `ifnet` `evio-net0`（`if_attach` + `ether_ifattach`，
   `if_transmit` 转 `virtio_net_tx_inst`，后台 kthread 收包进 `if_percpuq_enqueue`）。
   注意：FileOS 所有开源 OS 的内核已重新构建为**不含任何原生 virtio 驱动**（仅保留 evcore），
   测试盘也改用 SATA/AHCI（Linux `sda2`、FreeBSD `ada0p2`、NetBSD `wd0`/`dk1`、OpenBSD
   `ahci0`/`sd0`、DragonFly `da0s1`、Haiku/Redox/Darwin AHCI/IDE）。NetBSD EASYFSMOD 配置已
   移除 `virtio* at pv?`/`virtio* at pci?` 与 `include "dev/virtio/virtio.config"`，`vioif0` 不再
-  出现，`evnet0` 与 `evblk0d` 独占设备；DAD 期间地址短暂 TENTATIVE 属正常
+  出现，`evio-net0` 与 `evio-blk0d` 独占设备；DAD 期间地址短暂 TENTATIVE 属正常
   （`sysctl -w net.inet.ip.dad_count=0` 可立即使用）。
 - OpenBSD：`shims/openbsd/evcore.c` 把 1af4:1042 注册为 `struct disk` + `bdevsw[19]`
-  （`evblk0` 块设备，`/dev/evblk0`；`disk_attach` + 自带 disklabel，`d_strategy` 转
+  （`evio-blk0` 块设备，`/dev/evio-blk0`；`disk_attach` + 自带 disklabel，`d_strategy` 转
   `virtio_blk_*_inst`；实测 `dd` 写/读回 `QQQQQQQQ` 通过），1af4:1041 注册为 `arpcom`/`ifnet`
-  `evnet0`（`if_attach` + `ether_ifattach` + 后台 kthread 收包，实测 `PING_OK` 通过）。
+  `evio-net0`（`if_attach` + `ether_ifattach` + 后台 kthread 收包，实测 `PING_OK` 通过）。
   `build-in-openbsd.sh` 的 `EASYFSMOD_MP` 已排除所有原生 virtio/vioblk/vio 驱动，并把
-  `evblk_open/close/strategy/ioctl/dump/size` 填入 `sys/arch/amd64/amd64/conf.c` 的
+  `evio-blk_open/close/strategy/ioctl/dump/size` 填入 `sys/arch/amd64/amd64/conf.c` 的
   `bdevsw` 槽位 19（原型必须在 `bdevsw[]` 声明前）。
 - Haiku：`shims/haiku/evcore.c` 把 1af4:1042 注册为 legacy block device
-  `/dev/disk/virtual/evblk/N/raw`（`B_GET_DEVICE_SIZE/GEOMETRY/MEDIA_STATUS`，read/write 经内核
+  `/dev/disk/virtual/evio-blk/N/raw`（`B_GET_DEVICE_SIZE/GEOMETRY/MEDIA_STATUS`，read/write 经内核
   缓冲 + `user_memcpy` 转 `virtio_blk_*_inst`；实测 `dd` 写/读回 `QQQQQQQQ` 通过），1af4:1041
-  注册为 `/dev/net/evnet`（`ETHER_GETADDR/GETFRAMESIZE/GET_LINK_STATE`，read/write 转
-  `virtio_net_rx/tx_inst`，设备节点 `/dev/net/evnet` 已出现）。
+  注册为 `/dev/net/evio-net`（`ETHER_GETADDR/GETFRAMESIZE/GET_LINK_STATE`，read/write 转
+  `virtio_net_rx/tx_inst`，设备节点 `/dev/net/evio-net` 已出现）。
 - DragonFly：`shims/dragonfly/evcore.c` 把 1af4:1042 注册为 `disk_create` + `dev_ops`
-  （`evblk0`，`d_strategy` 经 `bkvasync` 转 `virtio_blk_*_inst`；实测 `dd` 写/读回
-  `QQQQQQQQ` 通过），1af4:1041 注册为 `ifnet` `evnet0`（`if_alloc(IFT_ETHER)` +
+  （`evio-blk0`，`d_strategy` 经 `bkvasync` 转 `virtio_blk_*_inst`；实测 `dd` 写/读回
+  `QQQQQQQQ` 通过），1af4:1041 注册为 `ifnet` `evio-net0`（`if_alloc(IFT_ETHER)` +
   `ether_ifattach` + rx kthread；实测 `PING_OK` 通过）。注意每个 PCI function 必须有独立
   softc（`device_get_softc`），不能用全局单例。
 
@@ -181,10 +181,10 @@ Redox 的驱动是用户态进程，`shims/redox` 是一个链接共享 Rust cor
   `evcore` 或 `evcore selftest [blk|rng|balloon|net|serial|input|p9|scsi|gpu|snd|vsock]` 运行自测；
 - 自动扫描 `1af4:1040..107f` 的所有 virtio PCI 设备，调用 core 的
   `virtio_{blk,rng,balloon,net,serial,input,p9,scsi,gpu,snd,vsock}_init_pci` 并跑统一自测。
-- 同时把 virtio-blk 注册为真实 v2 scheme `/scheme/disk.evblk`（目录 + `0` 整盘节点，实现
+- 同时把 virtio-blk 注册为真实 v2 scheme `/scheme/disk.evio-blk`（目录 + `0` 整盘节点，实现
   Open/Close/Read/Write/Fsize/Fstat/Fstatvfs/Fpath/Fsync/Fcntl/Fevent/Cancel，经
-  `virtio_blk_*_inst` 读写），把 virtio-net 注册为 `/scheme/network.evnet`（`mac` 节点 +
-  根节点数据帧，经 `virtio_net_*_inst` 收发）；`smolnetd` 会自动发现 `network.evnet`。
+  `virtio_blk_*_inst` 读写），把 virtio-net 注册为 `/scheme/network.evio-net`（`mac` 节点 +
+  根节点数据帧，经 `virtio_net_*_inst` 收发）；`smolnetd` 会自动发现 `network.evio-net`。
   共享 core/DMA pool 用全局 `CORE_LOCK` + thread-local `CUR_PCI` 串行化。
 
 ```sh
@@ -245,8 +245,8 @@ PureDarwin 没有 DriverKit 运行时（镜像里只有 91 个 `.kext`，没有 
   kIODirectionInOut | kIOMemoryPhysicallyContiguous, ...)` + `getPhysicalAddress()`；
 - 时间：`clock_get_uptime()` / `IODelay()`。
 
-`Evcore`（1043）启动 EVRP；`EvBlkDriver`（1042）注册真实 `IOBlockStorageDevice`（`/dev/disk*`、
-`/dev/rdisk*`，整块读走 `virtio_blk_*_inst`）并挂载 `EvBlkDisk`；`EvNetDriver`（1041）注册真实
+`Evcore`（1043）启动 EVRP；`EvioBlkDriver`（1042）注册真实 `IOBlockStorageDevice`（`/dev/disk*`、
+`/dev/rdisk*`，整块读走 `virtio_blk_*_inst`）并挂载 `EvioBlkDisk`；`EvioNetDriver`（1041）注册真实
 `IOEthernetController`（`en0`，`getHardwareAddress`/`outputPacket`/定时轮询 `virtio_net_rx_inst`）。
 core/DMA pool 用 `IORecursiveLock` + 全局 DMA 表 + `sCurPci` 串行化；EVRP 轮询线程同样持锁。
 自测/注册信息用 `IOLog()` 输出并镜像到 COM1（`EVCORE_REPORT_BEGIN..END`），COM1 写入由

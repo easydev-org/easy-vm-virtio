@@ -1307,7 +1307,7 @@ fn serve_blk(fd: i32, d: BlkDev) {
                         continue;
                     }
                 };
-                let full = format!("disk.evblk:{}", suffix);
+                let full = format!("disk.evio-blk:{}", suffix);
                 let bytes = full.as_bytes();
                 let n = bytes.len().min(a2);
                 let r = copy_to_user(a1, &bytes[..n]).map(|_| n);
@@ -1541,7 +1541,7 @@ fn serve_net(fd: i32, d: NetDev) {
                         continue;
                     }
                 };
-                let full = format!("network.evnet:{}", suffix);
+                let full = format!("network.evio-net:{}", suffix);
                 let bytes = full.as_bytes();
                 let n = bytes.len().min(a2);
                 let r = copy_to_user(a1, &bytes[..n]).map(|_| n);
@@ -1648,9 +1648,9 @@ fn init_extra_devices(devs: &[PciDev], hal: &HalTable) -> (Option<BlkCfg>, Optio
 
 fn start_schemes(blk: Option<BlkCfg>, net: Option<NetCfg>) {
     if let Some(b) = blk {
-        let fd = open_scheme("disk.evblk", false);
+        let fd = open_scheme("disk.evio-blk", false);
         if fd >= 0 {
-            eprintln!("evcore-redox: registered /scheme/disk.evblk cap={}", b.cap);
+            eprintln!("evcore-redox: registered /scheme/disk.evio-blk cap={}", b.cap);
             std::thread::spawn(move || {
                 acquire_ioport_rights();
                 let d = BlkDev { bus: b.dev.bus, dev: b.dev.dev, func: b.dev.func, inst: b.inst, cap: b.cap };
@@ -1662,9 +1662,9 @@ fn start_schemes(blk: Option<BlkCfg>, net: Option<NetCfg>) {
         }
     }
     if let Some(n) = net {
-        let fd = open_scheme("network.evnet", true);
+        let fd = open_scheme("network.evio-net", true);
         if fd >= 0 {
-            eprintln!("evcore-redox: registered /scheme/network.evnet mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            eprintln!("evcore-redox: registered /scheme/network.evio-net mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                 n.mac[0], n.mac[1], n.mac[2], n.mac[3], n.mac[4], n.mac[5]);
             std::thread::spawn(move || {
                 acquire_ioport_rights();

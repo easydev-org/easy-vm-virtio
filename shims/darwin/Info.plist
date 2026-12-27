@@ -37,12 +37,12 @@
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
         </dict>
-        <key>evblk</key>
+        <key>evio-blk</key>
         <dict>
             <key>CFBundleIdentifier</key>
             <string>org.easydev.driver.evcore</string>
             <key>IOClass</key>
-            <string>EvBlkDriver</string>
+            <string>EvioBlkDriver</string>
             <key>IOPCIPrimaryMatch</key>
             <string>0x10421af4</string>
             <key>IOProbeScore</key>
@@ -50,12 +50,12 @@
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
         </dict>
-        <key>evnet</key>
+        <key>evio-net</key>
         <dict>
             <key>CFBundleIdentifier</key>
             <string>org.easydev.driver.evcore</string>
             <key>IOClass</key>
-            <string>EvNetDriver</string>
+            <string>EvioNetDriver</string>
             <key>IOPCIPrimaryMatch</key>
             <string>0x10001af4 0x10411af4</string>
             <key>IOProbeScore</key>
@@ -63,12 +63,12 @@
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
         </dict>
-        <key>evgpu</key>
+        <key>evio-gpu</key>
         <dict>
             <key>CFBundleIdentifier</key>
             <string>org.easydev.driver.evcore</string>
             <key>IOClass</key>
-            <string>EvGpu</string>
+            <string>EvioGpu</string>
             <key>IOPCIPrimaryMatch</key>
             <string>0x10501af4</string>
             <key>IOProbeScore</key>

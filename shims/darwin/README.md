@@ -124,9 +124,9 @@ Two macOS-specific details discovered on the real system:
   from the default (`AppleVirtIO` registers without one and claims the same
   devices); without it the instances are probed but never started.
 
-## Darwin virtio-gpu (EvGpu) — booting macOS without VGA
+## Darwin virtio-gpu (EvioGpu) — booting macOS without VGA
 
-`EvGpu` is a second IOFramebuffer implementation in `evcore.kext` bound to
+`EvioGpu` is a second IOFramebuffer implementation in `evcore.kext` bound to
 virtio-gpu PCI `1af4:1050`. It exposes the driver-owned contiguous framebuffer
 DMA page as the IOFramebuffer aperture, so WindowServer/IOKit draw straight into
 the pages the virtio-gpu resource is backed by.
@@ -134,10 +134,10 @@ the pages the virtio-gpu resource is backed by.
 Key pieces (verified on macOS 14.8.9, q35, `display.device = "virtio-gpu"`,
 no VGA device):
 
-- **Match against IONDRVFramebuffer**: `EvGpu::probe()` sets
+- **Match against IONDRVFramebuffer**: `EvioGpu::probe()` sets
   `AAPL,iokit-ignore-ndrv` on the PCI provider before returning, which makes
   `IONDRVFramebuffer::probe()` return NULL; no IONDRV instance is created and
-  there is no IOKit registry busy-timeout. `IOMatchCategory = EvGpu`.
+  there is no IOKit registry busy-timeout. `IOMatchCategory = EvioGpu`.
 - **VBL protocol**: `registerForInterruptType(kIOFBVBLInterruptType, ...)`
   stores the callback; a 16 ms kernel thread calls `vblTick()`, which flushes
   changed rows and then invokes the VBL callback (`IOFramebuffer::handleVBL`).
@@ -145,13 +145,13 @@ no VGA device):
   whose hash changed are flushed, coalesced into row ranges and sent with
   `virtio_gpu_flush_rect()` (`TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` with the
   matching rect/offset) instead of a full-frame transfer.
-- **Personalities in `Info.plist`**: `evgpu` (bound to `1af4:1050`,
-  `IOMatchCategory = EvGpu`) and `evcore` (bound to `1af4:1043` virtio-serial,
+- **Personalities in `Info.plist`**: `evio-gpu` (bound to `1af4:1050`,
+  `IOMatchCategory = EvioGpu`) and `evcore` (bound to `1af4:1043` virtio-serial,
   `1af4:106a` evio-channel and `1af4:106b` evio-shmem, `IOMatchCategory =
-  evcore`), plus `evblk` (`EvBlkDriver`, `1af4:1042`) and `evnet`
-  (`EvNetDriver`, `1af4:1041`).  All four personalities are enabled: evblk
-  registers an `IOBlockStorageDevice` (`/dev/disk*`) and evnet an
-  `IOEthernetController` (`en*`) alongside EvGpu and the Evcore EVRP/evio
+  evcore`), plus `evio-blk` (`EvioBlkDriver`, `1af4:1042`) and `evio-net`
+  (`EvioNetDriver`, `1af4:1041`).  All four personalities are enabled: evio-blk
+  registers an `IOBlockStorageDevice` (`/dev/disk*`) and evio-net an
+  `IOEthernetController` (`en*`) alongside EvioGpu and the Evcore EVRP/evio
   personality.
 
 ### Injecting into an existing macOS 14 disk (no OpenCore, no VGA)
@@ -166,7 +166,7 @@ no VGA device):
    `/Library/KernelCollections/AuxiliaryKernelExtensions.kc` to include
    `org.easydev.driver.evcore`).
 4. Power off, boot the same disk again: the kernel loads the rebuilt AuxKC,
-   EvGpu binds `display@1`, registers `EvGpu/display0/AppleDisplay`, and the
+   EvioGpu binds `display@1`, registers `EvioGpu/display0/AppleDisplay`, and the
    desktop is rendered through virtio-gpu.
 
 Known follow-ups: host `virtio_gpu.rs` still copies the whole backing on

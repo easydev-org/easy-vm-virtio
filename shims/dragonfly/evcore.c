@@ -1036,24 +1036,24 @@ static struct FileOpsTable evcore_ops = {
 
 /* ---- real virtio-blk block device (DragonFly disk_create / dev_ops) ---- */
 
-static int evblk_next_unit;
-static struct evcore_softc *evblk_by_unit[16];
+static int evio_blk_next_unit;
+static struct evcore_softc *evio_blk_by_unit[16];
 
 static struct evcore_softc *
-evblk_sc(cdev_t dev)
+evio_blk_sc(cdev_t dev)
 {
 	int u = dkunit(dev);
 
-	if (u >= 0 && u < (int)nitems(evblk_by_unit))
-		return (evblk_by_unit[u]);
+	if (u >= 0 && u < (int)nitems(evio_blk_by_unit))
+		return (evio_blk_by_unit[u]);
 	return (NULL);
 }
 
 static int
-evblk_open(struct dev_open_args *ap)
+evio_blk_open(struct dev_open_args *ap)
 {
 	cdev_t dev = ap->a_head.a_dev;
-	struct evcore_softc *sc = evblk_sc(dev);
+	struct evcore_softc *sc = evio_blk_sc(dev);
 
 	if (sc == NULL || sc->blk_inst < 0)
 		return (ENXIO);
@@ -1061,25 +1061,25 @@ evblk_open(struct dev_open_args *ap)
 }
 
 static int
-evblk_close(struct dev_close_args *ap)
+evio_blk_close(struct dev_close_args *ap)
 {
 	(void)ap;
 	return (0);
 }
 
 static int
-evblk_ioctl(struct dev_ioctl_args *ap)
+evio_blk_ioctl(struct dev_ioctl_args *ap)
 {
 	return (ENOTTY);
 }
 
 static int
-evblk_strategy(struct dev_strategy_args *ap)
+evio_blk_strategy(struct dev_strategy_args *ap)
 {
 	cdev_t dev = ap->a_head.a_dev;
 	struct bio *bio = ap->a_bio;
 	struct buf *bp = bio->bio_buf;
-	struct evcore_softc *sc = evblk_sc(dev);
+	struct evcore_softc *sc = evio_blk_sc(dev);
 	int rc;
 
 	if (sc == NULL || sc->blk_inst < 0) {
@@ -1132,18 +1132,18 @@ evblk_strategy(struct dev_strategy_args *ap)
 	return (0);
 }
 
-static struct dev_ops evblk_ops = {
-	{ "evblk", 0, D_DISK | D_MPSAFE | D_TRACKCLOSE },
-	.d_open = evblk_open,
-	.d_close = evblk_close,
+static struct dev_ops evio_blk_ops = {
+	{ "evio-blk", 0, D_DISK | D_MPSAFE | D_TRACKCLOSE },
+	.d_open = evio_blk_open,
+	.d_close = evio_blk_close,
 	.d_read = physread,
 	.d_write = physwrite,
-	.d_ioctl = evblk_ioctl,
-	.d_strategy = evblk_strategy,
+	.d_ioctl = evio_blk_ioctl,
+	.d_strategy = evio_blk_strategy,
 };
 
 static int
-evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
+evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars)
 {
 	struct disk_info info;
 	uint64_t cap;
@@ -1169,8 +1169,8 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 		sc->blk_inst = -1;
 		return (ENXIO);
 	}
-	lockinit(&sc->blk_lk, "evblk", 0, 0);
-	sc->blk_unit = evblk_next_unit++;
+	lockinit(&sc->blk_lk, "evio-blk", 0, 0);
+	sc->blk_unit = evio_blk_next_unit++;
 	bzero(&info, sizeof(info));
 	info.d_media_blksize = bs;
 	info.d_media_blocks = cap;
@@ -1179,20 +1179,20 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	info.d_secpercyl = info.d_secpertrack * info.d_nheads;
 	info.d_ncylinders = (u_int)(info.d_media_blocks / info.d_secpercyl);
 	info.d_dsflags = DSO_MBRQUIET;
-	if (sc->blk_unit >= 0 && sc->blk_unit < (int)nitems(evblk_by_unit))
-		evblk_by_unit[sc->blk_unit] = sc;
-	disk_create(sc->blk_unit, &sc->blk_disk, &evblk_ops);
+	if (sc->blk_unit >= 0 && sc->blk_unit < (int)nitems(evio_blk_by_unit))
+		evio_blk_by_unit[sc->blk_unit] = sc;
+	disk_create(sc->blk_unit, &sc->blk_disk, &evio_blk_ops);
 	sc->blk_disk.d_info = info;
 	sc->blk_disk.d_info.d_media_blksize = bs;
 	disk_setdiskinfo(&sc->blk_disk, &info);
 	disk_setdisktype(&sc->blk_disk, "virtio");
-	device_printf(sc->dev, "virtio-blk /dev/evblk%u cap=%ju bs=%u inst=%d\n",
+	device_printf(sc->dev, "virtio-blk /dev/evio-blk%u cap=%ju bs=%u inst=%d\n",
 	    sc->blk_unit, (uintmax_t)cap, bs, inst);
 	return (0);
 }
 
 static void
-evblk_detach(struct evcore_softc *sc)
+evio_blk_detach(struct evcore_softc *sc)
 {
 	if (sc->blk_inst >= 0) {
 		virtio_blk_shutdown_inst(sc->blk_inst);
@@ -1202,10 +1202,10 @@ evblk_detach(struct evcore_softc *sc)
 
 /* ---- real virtio-net network interface (ifnet) ---- */
 
-static int evnet_next_unit;
+static int evio_net_next_unit;
 
 static int
-evnet_tx_one(struct evcore_softc *sc, const uint8_t *frame, size_t len)
+evio_net_tx_one(struct evcore_softc *sc, const uint8_t *frame, size_t len)
 {
 	int rc;
 
@@ -1216,7 +1216,7 @@ evnet_tx_one(struct evcore_softc *sc, const uint8_t *frame, size_t len)
 }
 
 static void
-evnet_start(struct ifnet *ifp, struct ifaltq_subque *ifsq)
+evio_net_start(struct ifnet *ifp, struct ifaltq_subque *ifsq)
 {
 	struct evcore_softc *sc = ifp->if_softc;
 
@@ -1252,7 +1252,7 @@ evnet_start(struct ifnet *ifp, struct ifaltq_subque *ifsq)
 			}
 			frame = (const uint8_t *)mtod(m, void *);
 		}
-		rc = evnet_tx_one(sc, frame, len);
+		rc = evio_net_tx_one(sc, frame, len);
 		if (rc < 0) {
 			ifp->if_oerrors++;
 		} else {
@@ -1264,7 +1264,7 @@ evnet_start(struct ifnet *ifp, struct ifaltq_subque *ifsq)
 }
 
 static int
-evnet_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data, struct ucred *cr)
+evio_net_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data, struct ucred *cr)
 {
 	(void)cr;
 	switch (cmd) {
@@ -1284,7 +1284,7 @@ evnet_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data, struct ucred *cr)
 }
 
 static void
-evnet_init(void *arg)
+evio_net_init(void *arg)
 {
 	struct ifnet *ifp = arg;
 
@@ -1293,7 +1293,7 @@ evnet_init(void *arg)
 }
 
 static void
-evnet_thread(void *arg)
+evio_net_thread(void *arg)
 {
 	struct evcore_softc *sc = arg;
 	uint8_t *buf;
@@ -1340,7 +1340,7 @@ evnet_thread(void *arg)
 				if_link_state_change(ifp);
 			}
 		}
-		tsleep(sc, 0, "evnet", 1);
+		tsleep(sc, 0, "evio-net", 1);
 	}
 	kfree(buf, M_TEMP);
 	sc->net_done = 1;
@@ -1348,7 +1348,7 @@ evnet_thread(void *arg)
 }
 
 static int
-evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
+evio_net_attach(struct evcore_softc *sc, struct BarMap *bars)
 {
 	struct ifnet *ifp;
 	uint8_t mac[6];
@@ -1371,7 +1371,7 @@ evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
 		mac[0] = 0x52; mac[1] = 0x54; mac[2] = 0x00;
 		mac[3] = 0x12; mac[4] = 0x34; mac[5] = (uint8_t)(0x40 + inst);
 	}
-	lockinit(&sc->net_lk, "evnet", 0, 0);
+	lockinit(&sc->net_lk, "evio-net", 0, 0);
 	lwkt_serialize_init(&sc->net_slz);
 	ifp = if_alloc(IFT_ETHER);
 	if (ifp == NULL) {
@@ -1381,11 +1381,11 @@ evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
 	}
 	sc->net_if = ifp;
 	ifp->if_softc = sc;
-	if_initname(ifp, "evnet", evnet_next_unit++);
+	if_initname(ifp, "evio-net", evio_net_next_unit++);
 	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
-	ifp->if_init = evnet_init;
-	ifp->if_start = evnet_start;
-	ifp->if_ioctl = evnet_ioctl;
+	ifp->if_init = evio_net_init;
+	ifp->if_start = evio_net_start;
+	ifp->if_ioctl = evio_net_ioctl;
 	ifp->if_serializer = &sc->net_slz;
 	ifq_set_maxlen(&ifp->if_snd, 64);
 	ifq_set_ready(&ifp->if_snd);
@@ -1394,9 +1394,9 @@ evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
 	    LINK_STATE_UP : LINK_STATE_DOWN;
 	sc->net_stop = 0;
 	sc->net_done = 0;
-	rc = kthread_create(evnet_thread, sc, &sc->net_td, "evnet");
+	rc = kthread_create(evio_net_thread, sc, &sc->net_td, "evio-net");
 	if (rc != 0) {
-		device_printf(sc->dev, "kthread_create(evnet) failed %d\n", rc);
+		device_printf(sc->dev, "kthread_create(evio-net) failed %d\n", rc);
 		ether_ifdetach(ifp);
 		if_free(ifp);
 		sc->net_if = NULL;
@@ -1410,13 +1410,13 @@ evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
 }
 
 static void
-evnet_detach(struct evcore_softc *sc)
+evio_net_detach(struct evcore_softc *sc)
 {
 	int i;
 
 	sc->net_stop = 1;
 	for (i = 0; i < 200 && !sc->net_done && sc->net_td != NULL; i++)
-		tsleep(sc, 0, "evnetw", 1);
+		tsleep(sc, 0, "evio-netw", 1);
 	if (sc->net_if != NULL) {
 		ether_ifdetach(sc->net_if);
 		if_free(sc->net_if);
@@ -1512,25 +1512,25 @@ evcore_probe(device_t dev)
 	if (pci_get_device(dev) < 0x1040 || pci_get_device(dev) > 0x107f)
 		return (ENXIO);
 	if (pci_get_device(dev) == 0x1042)
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-blk");
+		device_set_desc(dev, "Easy Hypervisor virtio-blk");
 	else if (pci_get_device(dev) == 0x1044)
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-rng");
+		device_set_desc(dev, "Easy Hypervisor virtio-rng");
 	else if (pci_get_device(dev) == 0x1045)
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-balloon");
+		device_set_desc(dev, "Easy Hypervisor virtio-balloon");
 	else if (pci_get_device(dev) == 0x1041)
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-net");
+		device_set_desc(dev, "Easy Hypervisor virtio-net");
 	else if (pci_get_device(dev) == 0x1052)
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-input");
+		device_set_desc(dev, "Easy Hypervisor virtio-input");
 	else if (pci_get_device(dev) == 0x1050)
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-gpu");
+		device_set_desc(dev, "Easy Hypervisor virtio-gpu");
 	else if (pci_get_device(dev) == 0x1059)
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-snd");
+		device_set_desc(dev, "Easy Hypervisor virtio-snd");
 	else if (pci_get_device(dev) == 0x106a)
-		device_set_desc(dev, "easy-vm-virtio Rust core evio-channel");
+		device_set_desc(dev, "Easy Hypervisor evio-channel");
 	else if (pci_get_device(dev) == 0x106b)
-		device_set_desc(dev, "easy-vm-virtio Rust core evio-shmem");
+		device_set_desc(dev, "Easy Hypervisor evio-shmem");
 	else
-		device_set_desc(dev, "easy-vm-virtio Rust core virtio-serial");
+		device_set_desc(dev, "Easy Hypervisor virtio-serial");
 	/* Modern virtio-gpu exposes a VGA-compatible class 0x030000 device; beat vgapci. */
 	return (BUS_PROBE_SPECIFIC);
 }
@@ -1653,7 +1653,7 @@ evcore_attach(device_t dev)
 		bars.bases[i] = (size_t)sc->bar_va[i];
 
 	if (pci_get_device(dev) == 0x1042) {
-		if (evblk_attach(sc, &bars) != 0)
+		if (evio_blk_attach(sc, &bars) != 0)
 			goto fail;
 		sc->attached = 1;
 		sc->blk_mode = 1;
@@ -1692,7 +1692,7 @@ evcore_attach(device_t dev)
 		return (0);
 	}
 	if (pci_get_device(dev) == 0x1041) {
-		if (evnet_attach(sc, &bars) != 0)
+		if (evio_net_attach(sc, &bars) != 0)
 			goto fail;
 		sc->attached = 1;
 		sc->net_mode = 1;
@@ -1730,7 +1730,7 @@ evcore_attach(device_t dev)
 		return 0;
 	}
 	if (pci_get_device(dev) == 0x1050) {
-		struct EvGpuTest t;
+		struct EvioGpuTest t;
 
 		ev_gpu_selftest(&sc->hal, &bars, &t);
 		if (t.init_rc != 0) {
@@ -1829,9 +1829,9 @@ evcore_detach(device_t dev)
 	sc->attached = 0;
 	sc->port = 0;
 	if (sc->blk_mode)
-		evblk_detach(sc);
+		evio_blk_detach(sc);
 	if (sc->net_mode)
-		evnet_detach(sc);
+		evio_net_detach(sc);
 	if (!sc->blk_mode && !sc->rng_mode && !sc->balloon_mode && !sc->net_mode &&
 	    !sc->input_mode && !sc->gpu_mode &&
 	    !sc->snd_mode && !sc->evio_mode)

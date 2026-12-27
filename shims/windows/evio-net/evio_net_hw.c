@@ -1,10 +1,13 @@
-/* evblk_hw.c - HalTable + BAR/DMA glue for evblk.sys (StorPort miniport). */
+/* evio_net_hw.c - HalTable + PCI/BAR/DMA glue for evio_net.sys (NDIS 6.x miniport). */
 #include <ntddk.h>
-#include <storport.h>
+#define NDIS_MINIPORT_DRIVER 1
+#define NDIS630_MINIPORT 1
+#define NDIS_WDM 1
+#include <ndis.h>
 
 #include <stdint.h>
 #include <stddef.h>
-#include "evblk_hw.h"
+#include "evio_net_hw.h"
 
 static uint8_t h_mmio_read8(void *ctx, size_t a) { (void)ctx; return *(volatile uint8_t *)a; }
 static void h_mmio_write8(void *ctx, size_t a, uint8_t v) { (void)ctx; *(volatile uint8_t *)a = v; }
@@ -13,28 +16,29 @@ static void h_mmio_write16(void *ctx, size_t a, uint16_t v) { (void)ctx; *(volat
 static uint32_t h_mmio_read32(void *ctx, size_t a) { (void)ctx; return *(volatile uint32_t *)a; }
 static void h_mmio_write32(void *ctx, size_t a, uint32_t v) { (void)ctx; *(volatile uint32_t *)a = v; }
 
-/* StorPortGetBusData has no offset argument: refresh the 256-byte config snapshot. */
-static void evblk_cfg_refresh(EVBLK_ADAPTER *a)
+static void evio_net_cfg_refresh(PEVIO_NET_ADAPTER a)
 {
-    StorPortGetBusData(a->StorExt, PCIConfiguration, a->Bus, a->Slot, a->cfg, 256);
+    ULONG got = NdisMGetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0, a->cfg, 256);
+    if (got < 256)
+        RtlZeroMemory(a->cfg + got, 256 - got);
 }
 
 static uint32_t h_pci_read_config(void *ctx, uint16_t off, uint8_t len)
 {
-    EVBLK_ADAPTER *a = (EVBLK_ADAPTER *)ctx;
+    PEVIO_NET_ADAPTER a = (PEVIO_NET_ADAPTER)ctx;
     uint32_t val = 0;
     if (len > 4) len = 4;
     if (off + len > 256) return 0;
-    evblk_cfg_refresh(a);
-    memcpy(&val, &a->cfg[off], len);
+    evio_net_cfg_refresh(a);
+    RtlCopyMemory(&val, &a->cfg[off], len);
     return val;
 }
 
 static void h_pci_write_config(void *ctx, uint16_t off, uint8_t len, uint32_t val)
 {
-    EVBLK_ADAPTER *a = (EVBLK_ADAPTER *)ctx;
+    PEVIO_NET_ADAPTER a = (PEVIO_NET_ADAPTER)ctx;
     if (len > 4) len = 4;
-    StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &val, off, len);
+    NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, off, &val, len);
 }
 
 static int h_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
@@ -48,7 +52,7 @@ static int h_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
     hi.QuadPart = 0xFFFFFFFFULL;
     virt = MmAllocateContiguousMemory(size, hi);
     if (virt == NULL) return 0;
-    memset(virt, 0, size);
+    RtlZeroMemory(virt, size);
     pa = MmGetPhysicalAddress(virt);
     if (pa.QuadPart == 0) { MmFreeContiguousMemory(virt); return 0; }
     out->virt = (uint8_t *)virt;
@@ -80,41 +84,41 @@ static void h_log(void *ctx, uint8_t level, const uint8_t *msg, size_t len)
     (void)ctx; (void)level; (void)msg; (void)len;
 }
 
-static void map_bars(EVBLK_ADAPTER *a)
+static void map_bars(PEVIO_NET_ADAPTER a)
 {
     int i;
-    memset(&a->barmap, 0, sizeof(a->barmap));
+    RtlZeroMemory(&a->barmap, sizeof(a->barmap));
     for (i = 0; i < 6; i++) {
         uint32_t lo = 0, hi = 0, mask_lo = 0, cmd = 0;
         uint64_t base, size, mask;
         UCHAR type;
         int is64;
-        STOR_PHYSICAL_ADDRESS pa;
+        PHYSICAL_ADDRESS pa;
         PVOID va;
 
-        evblk_cfg_refresh(a);
-        memcpy(&lo, &a->cfg[0x10 + i * 4], 4);
+        evio_net_cfg_refresh(a);
+        RtlCopyMemory(&lo, &a->cfg[0x10 + i * 4], 4);
         if (lo == 0 || lo == 0xffffffffu) continue;
         if (lo & 1) continue;
         type = (UCHAR)((lo >> 1) & 3);
         if (type == 1) continue;
         is64 = (type == 2);
-        memcpy(&hi, &a->cfg[0x14 + i * 4], 4);
+        RtlCopyMemory(&hi, &a->cfg[0x14 + i * 4], 4);
         base = (uint64_t)(lo & ~0xfu) | ((uint64_t)hi << 32);
 
-        memcpy(&cmd, &a->cfg[4], 2);
+        RtlCopyMemory(&cmd, &a->cfg[4], 2);
         {
             uint32_t w = 0xffffffffu;
-            StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &w, 4, 2);
-            StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &w, (ULONG)(0x10 + i * 4), 4);
+            NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 4, &w, 2);
+            NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0x10 + i * 4, &w, 4);
             if (is64)
-                StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &w, (ULONG)(0x14 + i * 4), 4);
-            evblk_cfg_refresh(a);
-            memcpy(&mask_lo, &a->cfg[0x10 + i * 4], 4);
-            StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &lo, (ULONG)(0x10 + i * 4), 4);
+                NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0x14 + i * 4, &w, 4);
+            evio_net_cfg_refresh(a);
+            RtlCopyMemory(&mask_lo, &a->cfg[0x10 + i * 4], 4);
+            NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0x10 + i * 4, &lo, 4);
             if (is64)
-                StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &hi, (ULONG)(0x14 + i * 4), 4);
-            StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &cmd, 4, 2);
+                NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0x14 + i * 4, &hi, 4);
+            NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 4, &cmd, 2);
         }
         mask = (uint64_t)(mask_lo & ~0xfu);
         if (mask == 0 || (mask & 0xf) != 0) continue;
@@ -136,23 +140,24 @@ static void map_bars(EVBLK_ADAPTER *a)
     }
 }
 
-NTSTATUS evblk_hw_start(PEVBLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG slot)
+NTSTATUS evio_net_hw_start(PEVIO_NET_ADAPTER a, NDIS_HANDLE adapter_handle)
 {
     uint16_t cmd = 0;
     int32_t rc;
+    uint64_t did_off = 0;
 
-    a->StorExt = stor_ext;
-    a->Bus = bus;
-    a->Slot = slot;
-    a->virtio_inst = -1;
+    a->MiniportAdapterHandle = adapter_handle;
+    a->net_inst = -1;
+
+    evio_net_cfg_refresh(a);
 
     map_bars(a);
-    evblk_cfg_refresh(a);
-    memcpy(&cmd, &a->cfg[4], 2);
+    evio_net_cfg_refresh(a);
+    RtlCopyMemory(&cmd, &a->cfg[4], 2);
     cmd |= 0x6;
-    StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &cmd, 4, 2);
+    NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 4, &cmd, 2);
 
-    memset(&a->hal, 0, sizeof(a->hal));
+    RtlZeroMemory(&a->hal, sizeof(a->hal));
     a->hal.ctx = a;
     a->hal.mmio_read8 = h_mmio_read8;
     a->hal.mmio_write8 = h_mmio_write8;
@@ -171,28 +176,29 @@ NTSTATUS evblk_hw_start(PEVBLK_ADAPTER a, PVOID stor_ext, ULONG bus, ULONG slot)
     a->hal.page_size = h_page_size;
     a->hal.log = h_log;
 
-    a->virtio_inst = virtio_blk_alloc_inst();
-    if (a->virtio_inst < 0) return STATUS_UNSUCCESSFUL;
-    rc = virtio_blk_init_pci_inst(a->virtio_inst, &a->hal, &a->barmap);
+    a->net_inst = virtio_net_alloc_inst();
+    if (a->net_inst < 0) return STATUS_UNSUCCESSFUL;
+    rc = virtio_net_init_pci_inst(a->net_inst, &a->hal, &a->barmap);
     if (rc != 0) {
-        virtio_blk_free_inst(a->virtio_inst);
-        a->virtio_inst = -1;
+        virtio_net_free_inst(a->net_inst);
+        a->net_inst = -1;
         return STATUS_UNSUCCESSFUL;
     }
-    a->capacity_sectors = virtio_blk_capacity_inst(a->virtio_inst);
-    a->sector_size = virtio_blk_block_size_inst(a->virtio_inst);
-    if (a->sector_size == 0) a->sector_size = 512;
-    a->ready = (a->capacity_sectors > 0);
-    return a->ready ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    (void)did_off;
+    RtlZeroMemory(a->mac, sizeof(a->mac));
+    virtio_net_mac_inst(a->net_inst, a->mac);
+    a->link_up = virtio_net_link_up_inst(a->net_inst) != 0;
+    a->ready = 1;
+    return STATUS_SUCCESS;
 }
 
-VOID evblk_hw_stop(PEVBLK_ADAPTER a)
+VOID evio_net_hw_stop(PEVIO_NET_ADAPTER a)
 {
     int i;
-    if (a->virtio_inst >= 0) {
-        virtio_blk_shutdown_inst(a->virtio_inst);
-        virtio_blk_free_inst(a->virtio_inst);
-        a->virtio_inst = -1;
+    if (a->net_inst >= 0) {
+        virtio_net_shutdown_inst(a->net_inst);
+        virtio_net_free_inst(a->net_inst);
+        a->net_inst = -1;
     }
     for (i = 0; i < 6; i++) {
         if (a->bars[i]) {
@@ -203,48 +209,30 @@ VOID evblk_hw_stop(PEVBLK_ADAPTER a)
     a->ready = 0;
 }
 
-BOOLEAN evblk_hw_read(PEVBLK_ADAPTER a, UINT64 lba, PVOID buf, ULONG bytes)
+int evio_net_hw_tx(PEVIO_NET_ADAPTER a, const UCHAR *frame, ULONG len)
 {
-    ULONG done = 0;
-    UCHAR *p = (UCHAR *)buf;
-    UINT64 sector = lba;
-    if (!a->ready || a->virtio_inst < 0) return FALSE;
-    if (buf == NULL && bytes != 0) return FALSE;
-    while (done < bytes) {
-        ULONG chunk = bytes - done;
-        int32_t rc;
-        if (chunk > 32768) chunk = 32768;
-        rc = virtio_blk_read_inst(a->virtio_inst, sector, p + done, chunk);
-        if (rc < 0) return FALSE;
-        done += (ULONG)rc;
-        sector += (UINT64)rc / a->sector_size;
-        if (rc == 0) break;
+    int rc;
+    if (!a->ready || a->net_inst < 0 || frame == NULL || len == 0) return -1;
+    rc = virtio_net_tx_inst(a->net_inst, frame, len);
+    if (rc > 0) {
+        InterlockedIncrement(&a->tx_frames);
+        InterlockedAdd(&a->tx_bytes, rc);
+    } else {
+        InterlockedIncrement(&a->tx_errors);
     }
-    return done == bytes;
+    return rc;
 }
 
-BOOLEAN evblk_hw_write(PEVBLK_ADAPTER a, UINT64 lba, PVOID buf, ULONG bytes)
+int evio_net_hw_rx(PEVIO_NET_ADAPTER a, UCHAR *buf, ULONG cap)
 {
-    ULONG done = 0;
-    UCHAR *p = (UCHAR *)buf;
-    UINT64 sector = lba;
-    if (!a->ready || a->virtio_inst < 0) return FALSE;
-    if (buf == NULL && bytes != 0) return FALSE;
-    while (done < bytes) {
-        ULONG chunk = bytes - done;
-        int32_t rc;
-        if (chunk > 32768) chunk = 32768;
-        rc = virtio_blk_write_inst(a->virtio_inst, sector, p + done, chunk);
-        if (rc < 0) return FALSE;
-        done += (ULONG)rc;
-        sector += (UINT64)rc / a->sector_size;
-        if (rc == 0) break;
+    int rc;
+    if (!a->ready || a->net_inst < 0 || buf == NULL || cap == 0) return -1;
+    rc = virtio_net_rx_inst(a->net_inst, buf, cap);
+    if (rc > 0) {
+        InterlockedIncrement(&a->rx_frames);
+        InterlockedAdd(&a->rx_bytes, rc);
+    } else if (rc < 0) {
+        InterlockedIncrement(&a->rx_errors);
     }
-    return done == bytes;
-}
-
-BOOLEAN evblk_hw_flush(PEVBLK_ADAPTER a)
-{
-    if (!a->ready || a->virtio_inst < 0) return FALSE;
-    return virtio_blk_flush_inst(a->virtio_inst) >= 0;
+    return rc;
 }

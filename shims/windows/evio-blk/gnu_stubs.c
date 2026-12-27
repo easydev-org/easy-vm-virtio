@@ -1,4 +1,4 @@
-/* gnu_stubs.c - minimal CRT/guard helpers for linking evblk.sys with GNU ld
+/* gnu_stubs.c - minimal CRT/guard helpers for linking evio_blk.sys with GNU ld
  * against WDK storport.lib (which does not pull in ntoskrnl CRT libs). */
 #include <ntddk.h>
 

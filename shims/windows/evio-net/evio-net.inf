@@ -1,0 +1,60 @@
+; Windows NDIS 6.x miniport INF for evio-net.sys (Easy Hypervisor evio-net).
+;
+; A polled NDIS miniport for the virtio-net function (1af4:1041 modern, or
+; 1af4:1000 transitional), driving the shared Rust virtio-net core.
+
+[Version]
+Signature="$Windows NT$"
+Class=Net
+ClassGUID={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderString%
+CatalogFile=evio-net.cat
+DriverVer=12/27/2026, 200.0.1.0
+PnpLockdown=1
+
+[DestinationDirs]
+EvioNet.Files = 12
+
+[SourceDisksNames]
+0=%EvioNetDisk%
+
+[SourceDisksFiles]
+evio-net.sys=0
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%EvioNetDeviceName% = EvioNet_Inst, PCI\VEN_1AF4&DEV_1041&SUBSYS_10411AF4&REV_01
+%EvioNetDeviceName% = EvioNet_Inst, PCI\VEN_1AF4&DEV_1041&SUBSYS_11001AF4&REV_01
+%EvioNetDeviceName% = EvioNet_Inst, PCI\VEN_1AF4&DEV_1041
+%EvioNetDeviceName% = EvioNet_Inst, PCI\VEN_1AF4&DEV_1000&SUBSYS_00011AF4&REV_00
+%EvioNetDeviceName% = EvioNet_Inst, PCI\VEN_1AF4&DEV_1000&SUBSYS_10001AF4&REV_00
+%EvioNetDeviceName% = EvioNet_Inst, PCI\VEN_1AF4&DEV_1000
+
+[EvioNet_Inst]
+CopyFiles = EvioNet.Files
+Characteristic = 0x84 ; NCF_VIRTUAL | NCF_NOT_USER_REMOVABLE
+
+[EvioNet_Inst.Services]
+AddService = evio-net,0x00000002,EvioNet_Service_Inst
+
+[EvioNet_Service_Inst]
+ServiceType = %SERVICE_KERNEL_DRIVER%
+StartType = %SERVICE_DEMAND_START%
+ErrorControl = %SERVICE_ERROR_NORMAL%
+ServiceBinary = %12%\evio-net.sys
+LoadOrderGroup = NDIS
+
+[EvioNet.Files]
+evio-net.sys
+
+[Strings]
+ProviderString="EasyDev"
+ManufacturerName="EasyDev"
+EvioNetDisk="Easy Hypervisor evio-net"
+EvioNetDeviceName="Easy Hypervisor evio-net Ethernet Adapter"
+
+SERVICE_DEMAND_START = 0x00000003
+SERVICE_KERNEL_DRIVER = 0x00000001
+SERVICE_ERROR_NORMAL = 0x00000001

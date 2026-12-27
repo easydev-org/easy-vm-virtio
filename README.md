@@ -31,16 +31,16 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
   - `rpc.rs` — private "extra" host↔guest frame protocol (EVRP, replaces the userspace agent)
 
 - `shims/linux/` — Linux loadable PCI driver `evcore.ko`: EVRP over virtio-serial, plus real
-  `blk-mq` block devices (`/dev/evblkN`, 1af4:1042) and `net_device` NICs (`evnetN`, 1af4:1041)
+  `blk-mq` block devices (`/dev/evio-blkN`, 1af4:1042) and `net_device` NICs (`evio-netN`, 1af4:1041)
   backed by the shared core
-- `shims/freebsd/` — FreeBSD kmod `evcore.ko`: EVRP, real GEOM `g_disk` disks (`/dev/evblkN`)
-  and `ifnet` Ethernet interfaces (`evnetN`)
-- `shims/netbsd/` — NetBSD MISC kmod `evcore.kmod`: EVRP, real `dk(4)` disks (`/dev/evblkNd`)
-  and `ifnet` Ethernet interfaces (`evnet0`)
+- `shims/freebsd/` — FreeBSD kmod `evcore.ko`: EVRP, real GEOM `g_disk` disks (`/dev/evio-blkN`)
+  and `ifnet` Ethernet interfaces (`evio-netN`)
+- `shims/netbsd/` — NetBSD MISC kmod `evcore.kmod`: EVRP, real `dk(4)` disks (`/dev/evio-blkNd`)
+  and `ifnet` Ethernet interfaces (`evio-net0`)
 - `shims/openbsd/` — OpenBSD built-in kernel driver `evcore`: EVRP, real `struct disk`/`bdevsw`
-  block devices (`/dev/evblkN`) and `ifnet` Ethernet interfaces (`evnetN`)
+  block devices (`/dev/evio-blkN`) and `ifnet` Ethernet interfaces (`evio-netN`)
 - `shims/dragonfly/` — DragonFly kmod `evcore.ko`: EVRP, real `disk_create` block devices
-  (`/dev/evblkN`) and `ifnet` Ethernet interfaces (`evnetN`)
+  (`/dev/evio-blkN`) and `ifnet` Ethernet interfaces (`evio-netN`)
 - `shims/illumos/` — illumos kernel shim (shared core selftests + EVRP)
 - `shims/haiku/` — Haiku kernel add-on shim (legacy driver + shared core selftests + EVRP)
 - `shims/darwin/` — Darwin/PureDarwin IOKit kext shim (shared core selftests + EVRP)

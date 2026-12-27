@@ -1,4 +1,4 @@
-/* evblk.c - Windows StorPort miniport for the virtio-blk modern PCI function
+/* evio_blk.c - Windows StorPort miniport for the virtio-blk modern PCI function
  * (1af4:1042, revision 1), driving the shared Rust virtio-blk core.
  */
 #include <ntddk.h>
@@ -8,10 +8,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#include "evblk_hw.h"
+#include "evio_blk_hw.h"
 
-#define EVBLK_DEVICE_ID  0x1042
-#define EVBLK_VENDOR_ID  0x1AF4
+#define EVIO_BLK_DEVICE_ID  0x1042
+#define EVIO_BLK_VENDOR_ID  0x1AF4
 
 /* ---- SCSI command handling ---- */
 
@@ -37,7 +37,7 @@ static uint64_t get_be64(const UCHAR *p)
     return ((uint64_t)get_be32(p) << 32) | get_be32(p + 4);
 }
 
-static VOID evblk_complete(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb, UCHAR status, UCHAR scsi_status, ULONG xfer)
+static VOID evio_blk_complete(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb, UCHAR status, UCHAR scsi_status, ULONG xfer)
 {
     srb->SrbStatus = status;
     srb->ScsiStatus = scsi_status;
@@ -51,7 +51,7 @@ static UCHAR ev_srb_function(PSCSI_REQUEST_BLOCK srb)
     return srb->Function;
 }
 
-static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
+static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 {
     PUCHAR cdb;
     UCHAR op;
@@ -73,13 +73,13 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
     op = (UCHAR)(cdb[0] & 0x1f);
 
     if (!a->ready) {
-        evblk_complete(a, srb, SRB_STATUS_NO_DEVICE, SCSISTAT_GOOD, 0);
+        evio_blk_complete(a, srb, SRB_STATUS_NO_DEVICE, SCSISTAT_GOOD, 0);
         return TRUE;
     }
 
     switch (op) {
     case SCSIOP_TEST_UNIT_READY:
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
         return TRUE;
 
     case SCSIOP_INQUIRY: {
@@ -92,16 +92,16 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         inq[2] = 0x05; /* SPC-3 */
         inq[3] = 0x02;
         inq[4] = 31;   /* additional length */
-        memcpy(&inq[8],  "EasyVM  ", 8);
-        memcpy(&inq[16], "EvBlk           ", 16);
+        memcpy(&inq[8],  "EasyHyp ", 8);
+        memcpy(&inq[16], "evio-blk        ", 16);
         memcpy(&inq[32], "1.0 ", 4);
         if (buf == NULL || need == 0) {
-            evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
+            evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
             return TRUE;
         }
         if (need > sizeof(inq)) need = sizeof(inq);
         RtlCopyMemory(buf, inq, need);
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, need);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, need);
         return TRUE;
     }
 
@@ -110,13 +110,13 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         UCHAR *buf = (UCHAR *)srb->DataBuffer;
         uint64_t last = a->capacity_sectors ? a->capacity_sectors - 1 : 0;
         if (buf == NULL || srb->DataTransferLength < 8) {
-            evblk_complete(a, srb, SRB_STATUS_DATA_OVERRUN, SCSISTAT_GOOD, 0);
+            evio_blk_complete(a, srb, SRB_STATUS_DATA_OVERRUN, SCSISTAT_GOOD, 0);
             return TRUE;
         }
         put_be32(cap, (uint32_t)(last > 0xffffffffULL ? 0xffffffffu : last));
         put_be32(cap + 4, a->sector_size);
         RtlCopyMemory(buf, cap, 8);
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 8);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 8);
         return TRUE;
     }
 
@@ -124,17 +124,17 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         UCHAR *buf = (UCHAR *)srb->DataBuffer;
         uint32_t sa = get_be32(cdb + 0) & 0x1f;
         if (sa != 0x10) {
-            evblk_complete(a, srb, SRB_STATUS_INVALID_REQUEST, SCSISTAT_GOOD, 0);
+            evio_blk_complete(a, srb, SRB_STATUS_INVALID_REQUEST, SCSISTAT_GOOD, 0);
             return TRUE;
         }
         if (buf == NULL || srb->DataTransferLength < 32) {
-            evblk_complete(a, srb, SRB_STATUS_DATA_OVERRUN, SCSISTAT_GOOD, 0);
+            evio_blk_complete(a, srb, SRB_STATUS_DATA_OVERRUN, SCSISTAT_GOOD, 0);
             return TRUE;
         }
         memset(buf, 0, 32);
         put_be64(buf, a->capacity_sectors ? a->capacity_sectors - 1 : 0);
         put_be32(buf + 8, a->sector_size);
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 32);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 32);
         return TRUE;
     }
 
@@ -146,7 +146,7 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         UCHAR m[12];
         memset(m, 0, sizeof(m));
         if (buf == NULL || need == 0) {
-            evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
+            evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
             return TRUE;
         }
         if (op == SCSIOP_MODE_SENSE && page == 0x3c) {
@@ -160,7 +160,7 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
             page3c[4] = 0x01;
             if (need > 27) need = 27;
             RtlCopyMemory(buf, page3c, need);
-            evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, need);
+            evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, need);
             return TRUE;
         }
         m[0] = (op == SCSIOP_MODE_SENSE) ? 7 : 6;
@@ -170,7 +170,7 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         if (need > (op == SCSIOP_MODE_SENSE ? 4u : 8u))
             need = (op == SCSIOP_MODE_SENSE ? 4u : 8u);
         RtlCopyMemory(buf, (op == SCSIOP_MODE_SENSE) ? m : m + 4, need);
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, need);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, need);
         return TRUE;
     }
 
@@ -183,7 +183,7 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         sense[7] = 10;
         if (need > 18) need = 18;
         if (buf && need) RtlCopyMemory(buf, sense, need);
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, need);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, need);
         return TRUE;
     }
 
@@ -192,11 +192,11 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         uint32_t n = ((uint32_t)cdb[7] << 8) | cdb[8];
         ULONG bytes = n * a->sector_size;
         if (bytes > srb->DataTransferLength) bytes = srb->DataTransferLength;
-        if (!evblk_hw_read(a, lba, srb->DataBuffer, bytes)) {
-            evblk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
+        if (!evio_blk_hw_read(a, lba, srb->DataBuffer, bytes)) {
+            evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
             return TRUE;
         }
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, bytes);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, bytes);
         return TRUE;
     }
 
@@ -205,11 +205,11 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         uint32_t n = get_be32(cdb + 10);
         ULONG bytes = n * a->sector_size;
         if (bytes > srb->DataTransferLength) bytes = srb->DataTransferLength;
-        if (!evblk_hw_read(a, lba, srb->DataBuffer, bytes)) {
-            evblk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
+        if (!evio_blk_hw_read(a, lba, srb->DataBuffer, bytes)) {
+            evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
             return TRUE;
         }
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, bytes);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, bytes);
         return TRUE;
     }
 
@@ -218,11 +218,11 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         uint32_t n = ((uint32_t)cdb[7] << 8) | cdb[8];
         ULONG bytes = n * a->sector_size;
         if (bytes > srb->DataTransferLength) bytes = srb->DataTransferLength;
-        if (!evblk_hw_write(a, lba, srb->DataBuffer, bytes)) {
-            evblk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
+        if (!evio_blk_hw_write(a, lba, srb->DataBuffer, bytes)) {
+            evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
             return TRUE;
         }
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, bytes);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, bytes);
         return TRUE;
     }
 
@@ -231,29 +231,29 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         uint32_t n = get_be32(cdb + 10);
         ULONG bytes = n * a->sector_size;
         if (bytes > srb->DataTransferLength) bytes = srb->DataTransferLength;
-        if (!evblk_hw_write(a, lba, srb->DataBuffer, bytes)) {
-            evblk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
+        if (!evio_blk_hw_write(a, lba, srb->DataBuffer, bytes)) {
+            evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
             return TRUE;
         }
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, bytes);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, bytes);
         return TRUE;
     }
 
     case SCSIOP_SYNCHRONIZE_CACHE:
     case SCSIOP_SYNCHRONIZE_CACHE16:
-        if (!evblk_hw_flush(a)) {
-            evblk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
+        if (!evio_blk_hw_flush(a)) {
+            evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
             return TRUE;
         }
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
         return TRUE;
 
     case SCSIOP_START_STOP_UNIT:
-        evblk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
+        evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
         return TRUE;
 
     default:
-        evblk_complete(a, srb, SRB_STATUS_INVALID_REQUEST, SCSISTAT_GOOD, 0);
+        evio_blk_complete(a, srb, SRB_STATUS_INVALID_REQUEST, SCSISTAT_GOOD, 0);
         return TRUE;
     }
 }
@@ -262,34 +262,34 @@ static BOOLEAN evblk_startio(PEVBLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 
 static ULONG sBus, sSlot;
 
-static BOOLEAN evblk_hw_initialize(PVOID DeviceExtension)
+static BOOLEAN evio_blk_hw_initialize(PVOID DeviceExtension)
 {
-    PEVBLK_ADAPTER a = (PEVBLK_ADAPTER)DeviceExtension;
-    if (!NT_SUCCESS(evblk_hw_start(a, DeviceExtension, sBus, sSlot)))
+    PEVIO_BLK_ADAPTER a = (PEVIO_BLK_ADAPTER)DeviceExtension;
+    if (!NT_SUCCESS(evio_blk_hw_start(a, DeviceExtension, sBus, sSlot)))
         return FALSE;
     return TRUE;
 }
 
-static BOOLEAN evblk_hw_startio(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
+static BOOLEAN evio_blk_hw_startio(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 {
-    return evblk_startio((PEVBLK_ADAPTER)DeviceExtension, Srb);
+    return evio_blk_startio((PEVIO_BLK_ADAPTER)DeviceExtension, Srb);
 }
 
-static BOOLEAN evblk_hw_reset_bus(PVOID DeviceExtension, ULONG PathId)
+static BOOLEAN evio_blk_hw_reset_bus(PVOID DeviceExtension, ULONG PathId)
 {
     (void)DeviceExtension; (void)PathId;
     return TRUE;
 }
 
-static VOID evblk_hw_dma_started(PVOID DeviceExtension) { (void)DeviceExtension; }
+static VOID evio_blk_hw_dma_started(PVOID DeviceExtension) { (void)DeviceExtension; }
 
-static BOOLEAN evblk_hw_adapter_state(PVOID DeviceExtension, PVOID Context, BOOLEAN SaveState)
+static BOOLEAN evio_blk_hw_adapter_state(PVOID DeviceExtension, PVOID Context, BOOLEAN SaveState)
 {
     (void)DeviceExtension; (void)Context; (void)SaveState;
     return TRUE;
 }
 
-static ULONG evblk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInformation,
+static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInformation,
     PCHAR ArgumentString, PPORT_CONFIGURATION_INFORMATION ConfigInfo, PBOOLEAN Reserved3)
 {
     ULONG vid = 0;
@@ -308,7 +308,7 @@ static ULONG evblk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PVOID
         StorPortGetBusData(DeviceExtension, PCIConfiguration, bus, slot, c4, 4);
         vid = (ULONG)c4[0] | ((ULONG)c4[1] << 8) | ((ULONG)c4[2] << 16) | ((ULONG)c4[3] << 24);
     }
-    if ((vid & 0xffff) != EVBLK_VENDOR_ID || ((vid >> 16) & 0xffff) != EVBLK_DEVICE_ID)
+    if ((vid & 0xffff) != EVIO_BLK_VENDOR_ID || ((vid >> 16) & 0xffff) != EVIO_BLK_DEVICE_ID)
         return SP_RETURN_NOT_FOUND;
 
     ConfigInfo->AdapterInterfaceType = PCIBus;
@@ -327,7 +327,7 @@ static ULONG evblk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PVOID
     ConfigInfo->InitiatorBusId[0] = 7;
     ConfigInfo->SrbType = SRB_TYPE_SCSI_REQUEST_BLOCK;
     ConfigInfo->AddressType = 0;
-    ConfigInfo->DeviceExtensionSize = sizeof(EVBLK_ADAPTER);
+    ConfigInfo->DeviceExtensionSize = sizeof(EVIO_BLK_ADAPTER);
     ConfigInfo->SpecificLuExtensionSize = 0;
     ConfigInfo->SrbExtensionSize = 0;
     ConfigInfo->Dma64BitAddresses = 0;
@@ -336,17 +336,17 @@ static ULONG evblk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PVOID
     return SP_RETURN_FOUND;
 }
 
-static SCSI_ADAPTER_CONTROL_STATUS evblk_hw_adapter_control(PVOID DeviceExtension,
+static SCSI_ADAPTER_CONTROL_STATUS evio_blk_hw_adapter_control(PVOID DeviceExtension,
     SCSI_ADAPTER_CONTROL_TYPE ControlType, PVOID Parameters)
 {
-    PEVBLK_ADAPTER a = (PEVBLK_ADAPTER)DeviceExtension;
+    PEVIO_BLK_ADAPTER a = (PEVIO_BLK_ADAPTER)DeviceExtension;
     (void)Parameters;
     switch (ControlType) {
     case ScsiStopAdapter:
-        evblk_hw_stop(a);
+        evio_blk_hw_stop(a);
         break;
     case ScsiRestartAdapter:
-        (void)evblk_hw_start(a, DeviceExtension, a->Bus, a->Slot);
+        (void)evio_blk_hw_start(a, DeviceExtension, a->Bus, a->Slot);
         break;
     case ScsiQuerySupportedControlTypes: {
         PSCSI_SUPPORTED_CONTROL_TYPE_LIST list = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)Parameters;
@@ -366,9 +366,9 @@ static SCSI_ADAPTER_CONTROL_STATUS evblk_hw_adapter_control(PVOID DeviceExtensio
     return ScsiAdapterControlSuccess;
 }
 
-static VOID evblk_hw_free_resources(PVOID DeviceExtension)
+static VOID evio_blk_hw_free_resources(PVOID DeviceExtension)
 {
-    evblk_hw_stop((PEVBLK_ADAPTER)DeviceExtension);
+    evio_blk_hw_stop((PEVIO_BLK_ADAPTER)DeviceExtension);
 }
 
 NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
@@ -379,14 +379,14 @@ NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     RtlZeroMemory(&init, sizeof(init));
     init.HwInitializationDataSize = sizeof(HW_INITIALIZATION_DATA);
     init.AdapterInterfaceType = PCIBus;
-    init.HwInitialize = evblk_hw_initialize;
-    init.HwStartIo = evblk_hw_startio;
+    init.HwInitialize = evio_blk_hw_initialize;
+    init.HwStartIo = evio_blk_hw_startio;
     init.HwInterrupt = NULL;
-    init.HwFindAdapter = evblk_hw_find_adapter;
-    init.HwResetBus = evblk_hw_reset_bus;
-    init.HwDmaStarted = evblk_hw_dma_started;
-    init.HwAdapterState = evblk_hw_adapter_state;
-    init.DeviceExtensionSize = sizeof(EVBLK_ADAPTER);
+    init.HwFindAdapter = evio_blk_hw_find_adapter;
+    init.HwResetBus = evio_blk_hw_reset_bus;
+    init.HwDmaStarted = evio_blk_hw_dma_started;
+    init.HwAdapterState = evio_blk_hw_adapter_state;
+    init.DeviceExtensionSize = sizeof(EVIO_BLK_ADAPTER);
     init.SpecificLuExtensionSize = 0;
     init.SrbExtensionSize = 0;
     init.NumberOfAccessRanges = 0;
@@ -396,8 +396,8 @@ NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     init.AutoRequestSense = TRUE;
     init.MultipleRequestPerLu = FALSE;
     init.ReceiveEvent = FALSE;
-    init.HwAdapterControl = evblk_hw_adapter_control;
-    init.HwFreeAdapterResources = evblk_hw_free_resources;
+    init.HwAdapterControl = evio_blk_hw_adapter_control;
+    init.HwFreeAdapterResources = evio_blk_hw_free_resources;
 
     len = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
     return (NTSTATUS)len;

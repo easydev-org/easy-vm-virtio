@@ -77,7 +77,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         return Status;
     }
 
-    // EVGPU: drive the virtio-gpu 2D function directly (the Rust core owns the queues and the
+    // EVIO_GPU: drive the virtio-gpu 2D function directly (the Rust core owns the queues and the
     // DMA framebuffer). Do not use DxgkCbAcquirePostDisplayOwnership: the UEFI GOP may have set
     // up a different scanout, and our virtio_gpu_framebuffer_init() binds scanout 0 to our own
     // 2D resource.
@@ -140,11 +140,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::EvgpuStartHardware()
     PAGED_CODE();
     if (m_Hw)
         return STATUS_SUCCESS;
-    m_Hw = evgpu_hw_create(&m_DxgkInterface, m_DxgkInterface.DeviceHandle);
+    m_Hw = evio_gpu_hw_create(&m_DxgkInterface, m_DxgkInterface.DeviceHandle);
     if (!m_Hw)
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (!evgpu_hw_start(m_Hw)) {
-        evgpu_hw_destroy(m_Hw);
+    if (!evio_gpu_hw_start(m_Hw)) {
+        evio_gpu_hw_destroy(m_Hw);
         m_Hw = NULL;
         return STATUS_UNSUCCESSFUL;
     }
@@ -155,7 +155,7 @@ VOID BASIC_DISPLAY_DRIVER::EvgpuStopHardware()
 {
     PAGED_CODE();
     if (m_Hw) {
-        evgpu_hw_destroy(m_Hw);
+        evio_gpu_hw_destroy(m_Hw);
         m_Hw = NULL;
     }
 }
@@ -533,17 +533,17 @@ NTSTATUS BASIC_DISPLAY_DRIVER::PresentDisplayOnly(_In_ CONST DXGKARG_PRESENT_DIS
                                                                     pPresentDisplayOnly->NumDirtyRects,
                                                                     pPresentDisplayOnly->pDirtyRect,
                                                                     RotationNeededByFb);
-                // EVGPU: transfer the updated pixels to the host scanout. (The caller's rect
+                // EVIO_GPU: transfer the updated pixels to the host scanout. (The caller's rect
                 // arrays stay valid until PresentDisplayOnly returns; the sync blt path in
                 // BDD_HWBLT copies into the Rust core's framebuffer synchronously.)
                 if (NT_SUCCESS(pst) && m_Hw) {
                     if (pPresentDisplayOnly->NumDirtyRects > 0)
-                        evgpu_hw_flush_rects(m_Hw, pPresentDisplayOnly->pDirtyRect, pPresentDisplayOnly->NumDirtyRects);
+                        evio_gpu_hw_flush_rects(m_Hw, pPresentDisplayOnly->pDirtyRect, pPresentDisplayOnly->NumDirtyRects);
                     else if (pPresentDisplayOnly->NumMoves > 0) {
                         for (ULONG mi = 0; mi < pPresentDisplayOnly->NumMoves; mi++)
-                            evgpu_hw_flush_rects(m_Hw, &pPresentDisplayOnly->pMoves[mi].DestRect, 1);
+                            evio_gpu_hw_flush_rects(m_Hw, &pPresentDisplayOnly->pMoves[mi].DestRect, 1);
                     } else
-                        evgpu_hw_flush_rects(m_Hw, NULL, 0);
+                        evio_gpu_hw_flush_rects(m_Hw, NULL, 0);
                 }
                 return pst;
             }

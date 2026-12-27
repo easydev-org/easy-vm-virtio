@@ -142,14 +142,14 @@ struct evcore_softc {
 };
 
 /* Forward declarations of the block and network drivers. */
-static int evblk_attach(struct evcore_softc *sc, struct BarMap *bars);
-static void evblk_detach(struct evcore_softc *sc);
-static int evnet_attach(struct evcore_softc *sc, struct BarMap *bars);
-static void evnet_detach(struct evcore_softc *sc);
-static int evblk_devsw_init(void);
-static void evblk_devsw_fini(void);
-static int evnet_if_init(void);
-static void evnet_if_fini(void);
+static int evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars);
+static void evio_blk_detach(struct evcore_softc *sc);
+static int evio_net_attach(struct evcore_softc *sc, struct BarMap *bars);
+static void evio_net_detach(struct evcore_softc *sc);
+static int evio_blk_devsw_init(void);
+static void evio_blk_devsw_fini(void);
+static int evio_net_if_init(void);
+static void evio_net_if_fini(void);
 
 static kmutex_t evcore_dma_lock;
 
@@ -971,58 +971,58 @@ static struct FileOpsTable evcore_ops = {
 };
 
 
-/* ---- evblk pseudo device (gives the dk_softc a device_t) ---- */
+/* ---- evio_blk pseudo device (gives the dk_softc a device_t) ---- */
 
-struct evblk_dev_softc {
+struct evio_blk_dev_softc {
 	struct evcore_softc *ev;
 };
 
-CFDRIVER_DECL(evblk, DV_DISK, NULL);
+CFDRIVER_DECL(evio_blk, DV_DISK, NULL);
 
-static devmajor_t evblk_bmajor = -1, evblk_cmajor = -1;
-static devmajor_t evnet_bmajor = -1, evnet_cmajor = -1;
+static devmajor_t evio_blk_bmajor = -1, evio_blk_cmajor = -1;
+static devmajor_t evio_net_bmajor = -1, evio_net_cmajor = -1;
 
-static int evblk_open(dev_t, int, int, struct lwp *);
-static int evblk_close(dev_t, int, int, struct lwp *);
-static void evblk_strategy(struct buf *);
-static int evblk_ioctl(dev_t, u_long, void *, int, struct lwp *);
-static int evblk_size(dev_t);
+static int evio_blk_open(dev_t, int, int, struct lwp *);
+static int evio_blk_close(dev_t, int, int, struct lwp *);
+static void evio_blk_strategy(struct buf *);
+static int evio_blk_ioctl(dev_t, u_long, void *, int, struct lwp *);
+static int evio_blk_size(dev_t);
 
 static int
-evblk_match(device_t parent, cfdata_t cf, void *aux)
+evio_blk_match(device_t parent, cfdata_t cf, void *aux)
 {
 	(void)parent; (void)cf; (void)aux;
 	return (1);
 }
 
 static void
-evblk_attach_dev(device_t parent, device_t self, void *aux)
+evio_blk_attach_dev(device_t parent, device_t self, void *aux)
 {
-	struct evblk_dev_softc *dsc = device_private(self);
+	struct evio_blk_dev_softc *dsc = device_private(self);
 
 	(void)parent;
 	dsc->ev = aux;
 }
 
 static int
-evblk_detach_dev(device_t self, int flags)
+evio_blk_detach_dev(device_t self, int flags)
 {
 	(void)self; (void)flags;
 	return (0);
 }
 
-CFATTACH_DECL3_NEW(evblk, sizeof(struct evblk_dev_softc),
-    evblk_match, evblk_attach_dev, evblk_detach_dev, NULL, NULL, NULL,
+CFATTACH_DECL3_NEW(evio_blk, sizeof(struct evio_blk_dev_softc),
+    evio_blk_match, evio_blk_attach_dev, evio_blk_detach_dev, NULL, NULL, NULL,
     DVF_DETACH_SHUTDOWN);
 
-static struct cfdata evblk_cfdata;
-static device_t evblk_pdev;
+static struct cfdata evio_blk_cfdata;
+static device_t evio_blk_pdev;
 
 static struct evcore_softc *
-evblk_lookup(dev_t dev)
+evio_blk_lookup(dev_t dev)
 {
-	device_t d = device_lookup(&evblk_cd, DISKUNIT(dev));
-	struct evblk_dev_softc *dsc;
+	device_t d = device_lookup(&evio_blk_cd, DISKUNIT(dev));
+	struct evio_blk_dev_softc *dsc;
 
 	if (d == NULL)
 		return (NULL);
@@ -1030,86 +1030,86 @@ evblk_lookup(dev_t dev)
 	return (dsc != NULL ? dsc->ev : NULL);
 }
 
-static dev_type_read(evblk_read);
-static dev_type_write(evblk_write);
-static dev_type_dump(evblk_dump);
-static dev_type_discard(evblk_discard_op);
+static dev_type_read(evio_blk_read);
+static dev_type_write(evio_blk_write);
+static dev_type_dump(evio_blk_dump);
+static dev_type_discard(evio_blk_discard_op);
 
-static const struct bdevsw evblk_bdevsw = {
-	.d_open = evblk_open,
-	.d_close = evblk_close,
-	.d_strategy = evblk_strategy,
-	.d_ioctl = evblk_ioctl,
-	.d_dump = evblk_dump,
-	.d_psize = evblk_size,
-	.d_discard = evblk_discard_op,
+static const struct bdevsw evio_blk_bdevsw = {
+	.d_open = evio_blk_open,
+	.d_close = evio_blk_close,
+	.d_strategy = evio_blk_strategy,
+	.d_ioctl = evio_blk_ioctl,
+	.d_dump = evio_blk_dump,
+	.d_psize = evio_blk_size,
+	.d_discard = evio_blk_discard_op,
 	.d_flag = D_DISK,
 };
 
-static const struct cdevsw evblk_cdevsw = {
-	.d_open = evblk_open,
-	.d_close = evblk_close,
-	.d_read = evblk_read,
-	.d_write = evblk_write,
-	.d_ioctl = evblk_ioctl,
+static const struct cdevsw evio_blk_cdevsw = {
+	.d_open = evio_blk_open,
+	.d_close = evio_blk_close,
+	.d_read = evio_blk_read,
+	.d_write = evio_blk_write,
+	.d_ioctl = evio_blk_ioctl,
 	.d_stop = nostop,
 	.d_tty = notty,
 	.d_poll = nopoll,
 	.d_mmap = nommap,
 	.d_kqfilter = nokqfilter,
-	.d_discard = evblk_discard_op,
+	.d_discard = evio_blk_discard_op,
 	.d_flag = D_DISK,
 };
 
 static int
-evblk_devsw_init(void)
+evio_blk_devsw_init(void)
 {
 	int error;
 
-	evblk_bmajor = evblk_cmajor = -1;
-	error = devsw_attach("evblk", &evblk_bdevsw, &evblk_bmajor,
-	    &evblk_cdevsw, &evblk_cmajor);
+	evio_blk_bmajor = evio_blk_cmajor = -1;
+	error = devsw_attach("evio-blk", &evio_blk_bdevsw, &evio_blk_bmajor,
+	    &evio_blk_cdevsw, &evio_blk_cmajor);
 	if (error != 0)
 		return (error);
-	error = config_cfdriver_attach(&evblk_cd);
+	error = config_cfdriver_attach(&evio_blk_cd);
 	if (error != 0) {
-		devsw_detach(&evblk_bdevsw, &evblk_cdevsw);
+		devsw_detach(&evio_blk_bdevsw, &evio_blk_cdevsw);
 		return (error);
 	}
-	error = config_cfattach_attach(evblk_cd.cd_name, &evblk_ca);
+	error = config_cfattach_attach(evio_blk_cd.cd_name, &evio_blk_ca);
 	if (error != 0) {
-		config_cfdriver_detach(&evblk_cd);
-		devsw_detach(&evblk_bdevsw, &evblk_cdevsw);
+		config_cfdriver_detach(&evio_blk_cd);
+		devsw_detach(&evio_blk_bdevsw, &evio_blk_cdevsw);
 		return (error);
 	}
 	return (0);
 }
 
 static void
-evblk_devsw_fini(void)
+evio_blk_devsw_fini(void)
 {
-	(void)config_cfattach_detach(evblk_cd.cd_name, &evblk_ca);
-	(void)config_cfdriver_detach(&evblk_cd);
-	devsw_detach(&evblk_bdevsw, &evblk_cdevsw);
+	(void)config_cfattach_detach(evio_blk_cd.cd_name, &evio_blk_ca);
+	(void)config_cfdriver_detach(&evio_blk_cd);
+	devsw_detach(&evio_blk_bdevsw, &evio_blk_cdevsw);
 }
 
-struct evnet_dev_softc {
+struct evio_net_dev_softc {
 	struct evcore_softc *ev;
 };
 
-CFDRIVER_DECL(evnet, DV_IFNET, NULL);
+CFDRIVER_DECL(evio_net, DV_IFNET, NULL);
 
 static int
-evnet_if_init(void)
+evio_net_if_init(void)
 {
-	evnet_bmajor = evnet_cmajor = -1;
-	return (config_cfdriver_attach(&evnet_cd));
+	evio_net_bmajor = evio_net_cmajor = -1;
+	return (config_cfdriver_attach(&evio_net_cd));
 }
 
 static void
-evnet_if_fini(void)
+evio_net_if_fini(void)
 {
-	(void)config_cfdriver_detach(&evnet_cd);
+	(void)config_cfdriver_detach(&evio_net_cd);
 }
 
 static void ev_unmap_bars(struct evcore_softc *sc);
@@ -1117,9 +1117,9 @@ static void ev_unmap_bars(struct evcore_softc *sc);
 /* ---- real virtio-blk block device (dk(4)) ---- */
 
 static int
-evblk_open(dev_t dev, int flags, int fmt, struct lwp *l)
+evio_blk_open(dev_t dev, int flags, int fmt, struct lwp *l)
 {
-	struct evcore_softc *sc = evblk_lookup(dev);
+	struct evcore_softc *sc = evio_blk_lookup(dev);
 	int ret;
 
 	if (sc == NULL || !sc->blk_attached)
@@ -1129,9 +1129,9 @@ evblk_open(dev_t dev, int flags, int fmt, struct lwp *l)
 }
 
 static int
-evblk_close(dev_t dev, int flags, int fmt, struct lwp *l)
+evio_blk_close(dev_t dev, int flags, int fmt, struct lwp *l)
 {
-	struct evcore_softc *sc = evblk_lookup(dev);
+	struct evcore_softc *sc = evio_blk_lookup(dev);
 
 	if (sc == NULL)
 		return (ENXIO);
@@ -1139,9 +1139,9 @@ evblk_close(dev_t dev, int flags, int fmt, struct lwp *l)
 }
 
 static void
-evblk_strategy(struct buf *bp)
+evio_blk_strategy(struct buf *bp)
 {
-	struct evcore_softc *sc = evblk_lookup(bp->b_dev);
+	struct evcore_softc *sc = evio_blk_lookup(bp->b_dev);
 
 	if (sc == NULL || !sc->blk_attached) {
 		bp->b_error = ENXIO;
@@ -1153,9 +1153,9 @@ evblk_strategy(struct buf *bp)
 }
 
 static int
-evblk_ioctl(dev_t dev, u_long cmd, void *addr, int flag, struct lwp *l)
+evio_blk_ioctl(dev_t dev, u_long cmd, void *addr, int flag, struct lwp *l)
 {
-	struct evcore_softc *sc = evblk_lookup(dev);
+	struct evcore_softc *sc = evio_blk_lookup(dev);
 	int error;
 
 	if (sc == NULL)
@@ -1170,9 +1170,9 @@ evblk_ioctl(dev_t dev, u_long cmd, void *addr, int flag, struct lwp *l)
 }
 
 static int
-evblk_size(dev_t dev)
+evio_blk_size(dev_t dev)
 {
-	struct evcore_softc *sc = evblk_lookup(dev);
+	struct evcore_softc *sc = evio_blk_lookup(dev);
 
 	if (sc == NULL)
 		return (-1);
@@ -1180,45 +1180,45 @@ evblk_size(dev_t dev)
 }
 
 static int
-evblk_read(dev_t dev, struct uio *uio, int ioflag)
+evio_blk_read(dev_t dev, struct uio *uio, int ioflag)
 {
 	(void)ioflag;
-	return (physio(evblk_strategy, NULL, dev, B_READ, minphys, uio));
+	return (physio(evio_blk_strategy, NULL, dev, B_READ, minphys, uio));
 }
 
 static int
-evblk_write(dev_t dev, struct uio *uio, int ioflag)
+evio_blk_write(dev_t dev, struct uio *uio, int ioflag)
 {
 	(void)ioflag;
-	return (physio(evblk_strategy, NULL, dev, B_WRITE, minphys, uio));
+	return (physio(evio_blk_strategy, NULL, dev, B_WRITE, minphys, uio));
 }
 
 static int
-evblk_dump(dev_t dev, daddr_t blkno, void *va, size_t size)
+evio_blk_dump(dev_t dev, daddr_t blkno, void *va, size_t size)
 {
 	(void)dev; (void)blkno; (void)va; (void)size;
 	return (ENXIO);
 }
 
 static int
-evblk_discard_op(dev_t dev, off_t pos, off_t len)
+evio_blk_discard_op(dev_t dev, off_t pos, off_t len)
 {
 	(void)dev; (void)pos; (void)len;
 	return (EOPNOTSUPP);
 }
 
 static struct evcore_softc *
-evblk_dev_ev(device_t self)
+evio_blk_dev_ev(device_t self)
 {
-	struct evblk_dev_softc *dsc = device_private(self);
+	struct evio_blk_dev_softc *dsc = device_private(self);
 
 	return (dsc != NULL ? dsc->ev : NULL);
 }
 
 static int
-evblk_diskstart(device_t self, struct buf *bp)
+evio_blk_diskstart(device_t self, struct buf *bp)
 {
-	struct evcore_softc *sc = evblk_dev_ev(self);
+	struct evcore_softc *sc = evio_blk_dev_ev(self);
 	uint64_t sector = (uint64_t)bp->b_rawblkno * 8;
 	int rc;
 
@@ -1242,9 +1242,9 @@ evblk_diskstart(device_t self, struct buf *bp)
 }
 
 static int
-evblk_dumpblocks(device_t self, void *va, daddr_t blkno, int nblk)
+evio_blk_dumpblocks(device_t self, void *va, daddr_t blkno, int nblk)
 {
-	struct evcore_softc *sc = evblk_dev_ev(self);
+	struct evcore_softc *sc = evio_blk_dev_ev(self);
 	int rc;
 
 	mutex_enter(&sc->blk_mutex);
@@ -1255,7 +1255,7 @@ evblk_dumpblocks(device_t self, void *va, daddr_t blkno, int nblk)
 }
 
 static int
-evblk_discard(device_t self, off_t pos, off_t len)
+evio_blk_discard(device_t self, off_t pos, off_t len)
 {
 	(void)self;
 	(void)pos;
@@ -1264,9 +1264,9 @@ evblk_discard(device_t self, off_t pos, off_t len)
 }
 
 static int
-evblk_lastclose(device_t self)
+evio_blk_lastclose(device_t self)
 {
-	struct evcore_softc *sc = evblk_dev_ev(self);
+	struct evcore_softc *sc = evio_blk_dev_ev(self);
 
 	mutex_enter(&sc->blk_mutex);
 	(void)virtio_blk_flush_inst(sc->blk_inst);
@@ -1274,17 +1274,17 @@ evblk_lastclose(device_t self)
 	return (0);
 }
 
-static const struct dkdriver evblk_dkdriver = {
-	.d_strategy = evblk_strategy,
+static const struct dkdriver evio_blk_dkdriver = {
+	.d_strategy = evio_blk_strategy,
 	.d_minphys = minphys,
-	.d_diskstart = evblk_diskstart,
-	.d_dumpblocks = evblk_dumpblocks,
-	.d_lastclose = evblk_lastclose,
-	.d_discard = evblk_discard,
+	.d_diskstart = evio_blk_diskstart,
+	.d_dumpblocks = evio_blk_dumpblocks,
+	.d_lastclose = evio_blk_lastclose,
+	.d_discard = evio_blk_discard,
 };
 
 static int
-evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
+evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars)
 {
 	struct dk_softc *dksc = &sc->blk_dk;
 	struct disk *dk;
@@ -1314,22 +1314,22 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	if (bs < DEV_BSIZE)
 		bs = DEV_BSIZE;
 	mutex_init(&sc->blk_mutex, MUTEX_DEFAULT, IPL_BIO);
-	memset(&evblk_cfdata, 0, sizeof(evblk_cfdata));
-	evblk_cfdata.cf_name = evblk_cd.cd_name;
-	evblk_cfdata.cf_atname = evblk_cd.cd_name;
-	evblk_cfdata.cf_unit = 0;
-	evblk_cfdata.cf_fstate = FSTATE_STAR;
-	evblk_pdev = config_attach_pseudo_acquire(&evblk_cfdata, sc);
-	if (evblk_pdev == NULL) {
-		printf("evcore: cannot attach evblk pseudo device\n");
+	memset(&evio_blk_cfdata, 0, sizeof(evio_blk_cfdata));
+	evio_blk_cfdata.cf_name = evio_blk_cd.cd_name;
+	evio_blk_cfdata.cf_atname = evio_blk_cd.cd_name;
+	evio_blk_cfdata.cf_unit = 0;
+	evio_blk_cfdata.cf_fstate = FSTATE_STAR;
+	evio_blk_pdev = config_attach_pseudo_acquire(&evio_blk_cfdata, sc);
+	if (evio_blk_pdev == NULL) {
+		printf("evcore: cannot attach evio-blk pseudo device\n");
 		mutex_destroy(&sc->blk_mutex);
 		virtio_blk_shutdown_inst(inst);
 		sc->blk_inst = -1;
 		return (ENXIO);
 	}
-	sc->dev = evblk_pdev;
+	sc->dev = evio_blk_pdev;
 	dk_init(dksc, sc->dev, DKTYPE_LD);
-	disk_init(&dksc->sc_dkdev, dksc->sc_xname, &evblk_dkdriver);
+	disk_init(&dksc->sc_dkdev, dksc->sc_xname, &evio_blk_dkdriver);
 	/* geometry in units of the logical sector size */
 	dksc->sc_dkdev.dk_geom.dg_secsize = bs;
 	dksc->sc_dkdev.dk_geom.dg_secperunit = cap * 512 / bs;
@@ -1347,7 +1347,7 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	sc->blk_disk = &dksc->sc_dkdev;
 	dk = &dksc->sc_dkdev;
 	sc->blk_attached = 1;
-	/* create /dev/evblk0{,d} nodes and discover wedges (GPT/FFS) */
+	/* create /dev/evio_blk0{,d} nodes and discover wedges (GPT/FFS) */
 	{
 		static const char partname[] = "abcdefghijklmnop";
 		int i;
@@ -1355,26 +1355,26 @@ evblk_attach(struct evcore_softc *sc, struct BarMap *bars)
 		dev_t dev;
 
 		for (i = 0; i < MAXPARTITIONS; i++) {
-			dev = MAKEDISKDEV(evblk_bmajor, 0, i);
-			snprintf(path, sizeof(path), "/dev/evblk0%c", partname[i]);
+			dev = MAKEDISKDEV(evio_blk_bmajor, 0, i);
+			snprintf(path, sizeof(path), "/dev/evio-blk0%c", partname[i]);
 			(void)do_sys_unlink(path, UIO_SYSSPACE);
 			(void)do_sys_mknod(curlwp, path,
 			    S_IFBLK | 0640, dev, UIO_SYSSPACE);
-			snprintf(path, sizeof(path), "/dev/revblk0%c", partname[i]);
+			snprintf(path, sizeof(path), "/dev/revio-blk0%c", partname[i]);
 			(void)do_sys_unlink(path, UIO_SYSSPACE);
 			(void)do_sys_mknod(curlwp, path,
 			    S_IFCHR | 0640, dev, UIO_SYSSPACE);
 		}
 	}
-	/* Partition discovery is deferred to a kthread; see evblk_disc_thread. */
+	/* Partition discovery is deferred to a kthread; see evio_blk_disc_thread. */
 
-	printf("evcore: virtio-blk /dev/evblk0d cap=%llu bs=%u inst=%d\n",
+	printf("evcore: virtio-blk /dev/evio-blk0d cap=%llu bs=%u inst=%d\n",
 	    (unsigned long long)cap, bs, inst);
 	return (0);
 }
 
 static void
-evblk_detach(struct evcore_softc *sc)
+evio_blk_detach(struct evcore_softc *sc)
 {
 	struct dk_softc *dksc = &sc->blk_dk;
 
@@ -1393,9 +1393,9 @@ evblk_detach(struct evcore_softc *sc)
 		disk_destroy(sc->blk_disk);
 		sc->blk_disk = NULL;
 	}
-	if (evblk_pdev != NULL) {
-		(void)config_detach(evblk_pdev, DETACH_QUIET);
-		evblk_pdev = NULL;
+	if (evio_blk_pdev != NULL) {
+		(void)config_detach(evio_blk_pdev, DETACH_QUIET);
+		evio_blk_pdev = NULL;
 	}
 	dk_detach(dksc);
 	mutex_destroy(&sc->blk_mutex);
@@ -1409,7 +1409,7 @@ evblk_detach(struct evcore_softc *sc)
 /* ---- real virtio-net network interface (ifnet) ---- */
 
 static int
-evnet_init(struct ifnet *ifp)
+evio_net_init(struct ifnet *ifp)
 {
 	struct evcore_softc *sc = ifp->if_softc;
 
@@ -1422,14 +1422,14 @@ evnet_init(struct ifnet *ifp)
 }
 
 static void
-evnet_stop(struct ifnet *ifp, int disable)
+evio_net_stop(struct ifnet *ifp, int disable)
 {
 	(void)disable;
 	ifp->if_flags &= ~IFF_RUNNING;
 }
 
 static int
-evnet_transmit(struct ifnet *ifp, struct mbuf *m)
+evio_net_transmit(struct ifnet *ifp, struct mbuf *m)
 {
 	struct evcore_softc *sc = ifp->if_softc;
 	uint8_t *buf;
@@ -1484,13 +1484,13 @@ evnet_transmit(struct ifnet *ifp, struct mbuf *m)
 }
 
 static int
-evnet_ioctl(struct ifnet *ifp, u_long cmd, void *data)
+evio_net_ioctl(struct ifnet *ifp, u_long cmd, void *data)
 {
 	return (ether_ioctl(ifp, cmd, data));
 }
 
 static void
-evnet_rx_thread(void *arg)
+evio_net_rx_thread(void *arg)
 {
 	struct evcore_softc *sc = arg;
 	struct ifnet *ifp = &sc->net_ec.ec_if;
@@ -1526,7 +1526,7 @@ evnet_rx_thread(void *arg)
 					if_link_state_change(ifp, LINK_STATE_DOWN);
 			}
 		}
-		kpause("evnet", false, 1, NULL);
+		kpause("evio-net", false, 1, NULL);
 	}
 	kmem_free(buf, 2048);
 	sc->net_done = 1;
@@ -1534,7 +1534,7 @@ evnet_rx_thread(void *arg)
 }
 
 static int
-evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
+evio_net_attach(struct evcore_softc *sc, struct BarMap *bars)
 {
 	struct ifnet *ifp = &sc->net_ec.ec_if;
 	uint8_t mac[ETHER_ADDR_LEN];
@@ -1558,13 +1558,13 @@ evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
 	}
 	mutex_init(&sc->net_mutex, MUTEX_DEFAULT, IPL_NET);
 	ifp->if_softc = sc;
-	if_initname(ifp, "evnet", 0);
+	if_initname(ifp, "evio-net", 0);
 	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
 	ifp->if_baudrate = 1000000000;
-	ifp->if_init = evnet_init;
-	ifp->if_stop = evnet_stop;
-	ifp->if_transmit = evnet_transmit;
-	ifp->if_ioctl = evnet_ioctl;
+	ifp->if_init = evio_net_init;
+	ifp->if_stop = evio_net_stop;
+	ifp->if_transmit = evio_net_transmit;
+	ifp->if_ioctl = evio_net_ioctl;
 	IFQ_SET_READY(&ifp->if_snd);
 	sc->net_ec.ec_capabilities |= ETHERCAP_VLAN_MTU;
 	if_attach(ifp);
@@ -1585,8 +1585,8 @@ evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
 	sc->net_attached = 1;
 	sc->net_stop = 0;
 	sc->net_done = 0;
-	if (kthread_create(PRI_NONE, 0, NULL, evnet_rx_thread, sc, &sc->net_lwp,
-	    "evnet") != 0) {
+	if (kthread_create(PRI_NONE, 0, NULL, evio_net_rx_thread, sc, &sc->net_lwp,
+	    "evio-net") != 0) {
 		sc->net_attached = 0;
 		ether_ifdetach(ifp);
 		if_detach(ifp);
@@ -1602,13 +1602,13 @@ evnet_attach(struct evcore_softc *sc, struct BarMap *bars)
 }
 
 static void
-evnet_detach(struct evcore_softc *sc)
+evio_net_detach(struct evcore_softc *sc)
 {
 	int i;
 
 	sc->net_stop = 1;
 	for (i = 0; i < 200 && !sc->net_done && sc->net_lwp != NULL; i++)
-		kpause("evnetw", false, 1, NULL);
+		kpause("evio-netw", false, 1, NULL);
 	if (sc->net_attached) {
 		struct ifnet *ifp = &sc->net_ec.ec_if;
 
@@ -1854,7 +1854,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		bars.bases[i] = (size_t)sc->bars[i].va;
 
 	if (did == 0x1042) {
-		rc = evblk_attach(sc, &bars);
+		rc = evio_blk_attach(sc, &bars);
 		if (rc != 0) {
 			ev_unmap_bars(sc);
 			if (sc->dmamap != NULL)
@@ -1910,7 +1910,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		return;
 	}
 	if (did == 0x1041) {
-		rc = evnet_attach(sc, &bars);
+		rc = evio_net_attach(sc, &bars);
 		if (rc != 0) {
 			ev_unmap_bars(sc);
 			if (sc->dmamap != NULL)
@@ -1959,7 +1959,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		return 0;
 	}
 	if (did == 0x1050) {
-		struct EvGpuTest t;
+		struct EvioGpuTest t;
 
 		ev_gpu_selftest(&sc->hal, &bars, &t);
 		if (t.init_rc != 0) {
@@ -2059,9 +2059,9 @@ fail:
 
 
 static struct evcore_softc evcore_sc;
-static struct evcore_softc evblk_sc;
-static struct evcore_softc evnet_sc;
-static int evblk_have, evnet_have;
+static struct evcore_softc evio_blk_sc;
+static struct evcore_softc evio_net_sc;
+static int evio_blk_have, evio_net_have;
 
 /* Disable MSI-X left enabled by the in-kernel virtio driver before taking over. */
 static void
@@ -2134,12 +2134,12 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 	(void)opaque;
 	switch (cmd) {
 	case MODULE_CMD_INIT:
-		if (evblk_devsw_init() != 0) {
-			printf("evcore: cannot register evblk devsw\n");
+		if (evio_blk_devsw_init() != 0) {
+			printf("evcore: cannot register evio-blk devsw\n");
 			return (EIO);
 		}
-		if (evnet_if_init() != 0) {
-			evblk_devsw_fini();
+		if (evio_net_if_init() != 0) {
+			evio_blk_devsw_fini();
 			return (EIO);
 		}
 		found = 1;
@@ -2155,17 +2155,17 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 		/* Real virtio-blk block device(s). */
 		if (evcore_find_one(0x1042, &pa)) {
 			evcore_pci_quiesce(&pa);
-			evcore_attach(&evblk_sc, &pa);
-			if (evblk_sc.attached)
-				evblk_have = 1;
+			evcore_attach(&evio_blk_sc, &pa);
+			if (evio_blk_sc.attached)
+				evio_blk_have = 1;
 			any = 1;
 		}
 		/* Real virtio-net network interface(s). */
 		if (evcore_find_one(0x1041, &pa)) {
 			evcore_pci_quiesce(&pa);
-			evcore_attach(&evnet_sc, &pa);
-			if (evnet_sc.attached)
-				evnet_have = 1;
+			evcore_attach(&evio_net_sc, &pa);
+			if (evio_net_sc.attached)
+				evio_net_have = 1;
 			any = 1;
 		}
 		/* Remaining virtio devices: self-test only. */
@@ -2185,8 +2185,8 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 		if (!any) {
 			printf("evcore: no virtio PCI device\n");
 			mutex_destroy(&evcore_dma_lock);
-			evblk_devsw_fini();
-			evnet_if_fini();
+			evio_blk_devsw_fini();
+			evio_net_if_fini();
 			found = 0;
 			return (ENXIO);
 		}
@@ -2194,25 +2194,25 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 	case MODULE_CMD_FINI:
 		if (!found)
 			return (ENOENT);
-		if (evblk_have) {
-			evblk_detach(&evblk_sc);
-			evblk_have = 0;
-			evblk_sc.attached = 0;
-			evblk_sc.blk_mode = 0;
+		if (evio_blk_have) {
+			evio_blk_detach(&evio_blk_sc);
+			evio_blk_have = 0;
+			evio_blk_sc.attached = 0;
+			evio_blk_sc.blk_mode = 0;
 		}
-		if (evnet_have) {
-			evnet_detach(&evnet_sc);
-			evnet_have = 0;
-			evnet_sc.attached = 0;
-			evnet_sc.net_mode = 0;
+		if (evio_net_have) {
+			evio_net_detach(&evio_net_sc);
+			evio_net_have = 0;
+			evio_net_sc.attached = 0;
+			evio_net_sc.net_mode = 0;
 		}
 		if (evcore_sc.attached) {
 			if (evcore_sc.blk_mode) {
-				evblk_detach(&evcore_sc);
+				evio_blk_detach(&evcore_sc);
 				evcore_sc.blk_mode = 0;
 			}
 			if (evcore_sc.net_mode) {
-				evnet_detach(&evcore_sc);
+				evio_net_detach(&evcore_sc);
 				evcore_sc.net_mode = 0;
 			}
 			if (!evcore_sc.rng_mode && !evcore_sc.balloon_mode &&
@@ -2236,8 +2236,8 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			evcore_sc.net_mode = 0;
 		}
 		mutex_destroy(&evcore_dma_lock);
-		evblk_devsw_fini();
-		evnet_if_fini();
+		evio_blk_devsw_fini();
+		evio_net_if_fini();
 		found = 0;
 		return (0);
 	default:

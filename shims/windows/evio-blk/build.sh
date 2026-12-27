@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build the Windows EvBlk StorPort miniport driver (evblk.sys, x86_64).
+# Build the Windows evio-blk StorPort miniport driver (evio-blk.sys, x86_64).
 #
-# Toolchain (same as ../evgpu): clang-cl for objects, GNU ld for the link,
+# Toolchain (same as ../evio-gpu): clang-cl for objects, GNU ld for the link,
 # WDK 10.0.26100 headers + storport.lib import library, mingw-w64 ntoskrnl/hal.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -19,8 +19,8 @@ FLAGS=(--target=x86_64-pc-windows-msvc -I. -I.. -I"$WDK_INC" -I../../common
 	-mno-red-zone -fms-extensions -fms-compatibility -fdelayed-template-parsing
 	-Wno-everything -std=c17)
 
-clang-cl "${FLAGS[@]}" -c evblk.c -Fo evblk.obj
-clang-cl "${FLAGS[@]}" -c evblk_hw.c -Fo evblk_hw.obj
+clang-cl "${FLAGS[@]}" -c evio_blk.c -Fo evio_blk.obj
+clang-cl "${FLAGS[@]}" -c evio_blk_hw.c -Fo evio_blk_hw.obj
 clang-cl "${FLAGS[@]}" -c gnu_stubs.c -Fo gnu_stubs.obj
 x86_64-w64-mingw32-gcc -c guard_thunk.c -o guard_thunk.o -ffreestanding -mno-red-zone
 
@@ -34,12 +34,12 @@ if [ ! -f libstorport.a ]; then
 fi
 
 x86_64-w64-mingw32-ld -mi386pep --subsystem native --entry DriverEntry \
-	-o evblk.ld.sys \
-	evblk.obj evblk_hw.obj gnu_stubs.obj guard_thunk.o \
+	-o evio-blk.ld.sys \
+	evio_blk.obj evio_blk_hw.obj gnu_stubs.obj guard_thunk.o \
 	libstorport.a \
 	"$CORE_A" "$MINGW_LIB/libntoskrnl.a" "$MINGW_LIB/libhal.a" "$BUILTINS"
 
-python3 - evblk.ld.sys evblk.sys <<PYEOF
+python3 - evio-blk.ld.sys evio-blk.sys <<PYEOF
 import struct, sys
 src, dst = sys.argv[1], sys.argv[2]
 b = bytearray(open(src, "rb").read())
@@ -71,14 +71,14 @@ struct.pack_into("<II", out, opt + 112 + 32, 0, 0)
 struct.pack_into("<I", out, opt + 64, 0)
 open(dst, "wb").write(out)
 PYEOF
-rm -f evblk.ld.sys
+rm -f evio-blk.ld.sys
 
 if [ -n "${EVSIGN_CERT:-}" ] && [ -n "${EVSIGN_KEY:-}" ] && command -v osslsigncode >/dev/null; then
 	ac=()
 	[ -n "${EVSIGN_CA:-}" ] && ac=(-ac "$EVSIGN_CA")
-	osslsigncode sign -certs "$EVSIGN_CERT" -key "$EVSIGN_KEY" "${ac[@]}" -n evblk \
-		-h sha256 -in evblk.sys -out evblk.signed.sys >/dev/null
-	mv -f evblk.signed.sys evblk.sys
-	echo "signed $PWD/evblk.sys"
+	osslsigncode sign -certs "$EVSIGN_CERT" -key "$EVSIGN_KEY" "${ac[@]}" -n evio-blk \
+		-h sha256 -in evio-blk.sys -out evio-blk.signed.sys >/dev/null
+	mv -f evio-blk.signed.sys evio-blk.sys
+	echo "signed $PWD/evio-blk.sys"
 fi
-echo "built $PWD/evblk.sys"
+echo "built $PWD/evio-blk.sys"

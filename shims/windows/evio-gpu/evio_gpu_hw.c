@@ -1,14 +1,14 @@
 /*
- * evgpu_hw.c — Windows virtio-gpu 2D hardware glue for the EvGpu display-only driver.
+ * evio_gpu_hw.c — Windows virtio-gpu 2D hardware glue for the EvioGpu display-only driver.
  *
  * Brings up the 1af4:1050 function directly via the DXGKRNL_INTERFACE (PCI config space + BAR
  * mappings) and drives it through the portable Rust core's virtio_gpu_* C ABI.
  */
-#include "evgpu_hw.h"
+#include "evio_gpu_hw.h"
 
-#define EVGPU_TAG 'pEvG'
+#define EVIO_GPU_TAG 'pEvG'
 
-static int evgpu_dma_alloc(VOID* ctx, size_t len, size_t align, struct DmaBuf* out)
+static int evio_gpu_dma_alloc(VOID* ctx, size_t len, size_t align, struct DmaBuf* out)
 {
     PHYSICAL_ADDRESS highest;
     SIZE_T size;
@@ -33,19 +33,19 @@ static int evgpu_dma_alloc(VOID* ctx, size_t len, size_t align, struct DmaBuf* o
     return 1;
 }
 
-static void evgpu_dma_free(VOID* ctx, const struct DmaBuf* b)
+static void evio_gpu_dma_free(VOID* ctx, const struct DmaBuf* b)
 {
     (VOID)ctx;
     if (b && b->virt)
         MmFreeContiguousMemory(b->virt);
 }
 
-static void evgpu_dma_sync(VOID* ctx, const struct DmaBuf* b)
+static void evio_gpu_dma_sync(VOID* ctx, const struct DmaBuf* b)
 {
     (VOID)ctx; (VOID)b;
 }
 
-static UINT64 evgpu_now_us(VOID* ctx)
+static UINT64 evio_gpu_now_us(VOID* ctx)
 {
     LARGE_INTEGER c, f;
     (VOID)ctx;
@@ -56,22 +56,22 @@ static UINT64 evgpu_now_us(VOID* ctx)
                     ((c.QuadPart % f.QuadPart) * 1000000ULL) / f.QuadPart);
 }
 
-static void evgpu_delay_us(VOID* ctx, UINT32 us)
+static void evio_gpu_delay_us(VOID* ctx, UINT32 us)
 {
     (VOID)ctx;
     KeStallExecutionProcessor(us);
 }
 
-static size_t evgpu_page_size(VOID* ctx) { (VOID)ctx; return PAGE_SIZE; }
+static size_t evio_gpu_page_size(VOID* ctx) { (VOID)ctx; return PAGE_SIZE; }
 
-static void evgpu_log(VOID* ctx, UINT8 level, const UINT8* msg, size_t len)
+static void evio_gpu_log(VOID* ctx, UINT8 level, const UINT8* msg, size_t len)
 {
     (VOID)ctx; (VOID)level; (VOID)msg; (VOID)len;
 }
 
-static UINT32 evgpu_pci_read(VOID* ctx, UINT16 off, UINT8 len)
+static UINT32 evio_gpu_pci_read(VOID* ctx, UINT16 off, UINT8 len)
 {
-    struct EvGpuHw* hw = (struct EvGpuHw*)ctx;
+    struct EvioGpuHw* hw = (struct EvioGpuHw*)ctx;
     UINT32 v = 0;
     ULONG got = 0;
     if (len > 4) len = 4;
@@ -80,51 +80,51 @@ static UINT32 evgpu_pci_read(VOID* ctx, UINT16 off, UINT8 len)
     return v;
 }
 
-static VOID evgpu_pci_write(VOID* ctx, UINT16 off, UINT8 len, UINT32 v)
+static VOID evio_gpu_pci_write(VOID* ctx, UINT16 off, UINT8 len, UINT32 v)
 {
-    struct EvGpuHw* hw = (struct EvGpuHw*)ctx;
+    struct EvioGpuHw* hw = (struct EvioGpuHw*)ctx;
     ULONG wrote = 0;
     if (len > 4) len = 4;
     hw->dxgk->DxgkCbWriteDeviceSpace(hw->device_handle, DXGK_WHICHSPACE_CONFIG,
                                      &v, off, len, &wrote);
 }
 
-struct EvGpuHw* evgpu_hw_create(const DXGKRNL_INTERFACE* dxgk, HANDLE dev_handle)
+struct EvioGpuHw* evio_gpu_hw_create(const DXGKRNL_INTERFACE* dxgk, HANDLE dev_handle)
 {
-    struct EvGpuHw* hw;
+    struct EvioGpuHw* hw;
     if (!dxgk)
         return NULL;
-    hw = (struct EvGpuHw*)ExAllocatePoolZero(NonPagedPool, sizeof(*hw), EVGPU_TAG);
+    hw = (struct EvioGpuHw*)ExAllocatePoolZero(NonPagedPool, sizeof(*hw), EVIO_GPU_TAG);
     if (!hw)
         return NULL;
     hw->dxgk = dxgk;
     hw->device_handle = dev_handle;
     hw->hal.ctx = hw;
-    hw->hal.mmio_read8 = evgpu_mmio_r8;
-    hw->hal.mmio_write8 = evgpu_mmio_w8;
-    hw->hal.mmio_read16 = evgpu_mmio_r16;
-    hw->hal.mmio_write16 = evgpu_mmio_w16;
-    hw->hal.mmio_read32 = evgpu_mmio_r32;
-    hw->hal.mmio_write32 = evgpu_mmio_w32;
-    hw->hal.pci_read_config = evgpu_pci_read;
-    hw->hal.pci_write_config = evgpu_pci_write;
-    hw->hal.dma_alloc = evgpu_dma_alloc;
-    hw->hal.dma_free = evgpu_dma_free;
-    hw->hal.dma_sync_for_device = evgpu_dma_sync;
-    hw->hal.dma_sync_for_cpu = evgpu_dma_sync;
-    hw->hal.now_us = evgpu_now_us;
-    hw->hal.delay_us = evgpu_delay_us;
-    hw->hal.page_size = evgpu_page_size;
-    hw->hal.log = evgpu_log;
+    hw->hal.mmio_read8 = evio_gpu_mmio_r8;
+    hw->hal.mmio_write8 = evio_gpu_mmio_w8;
+    hw->hal.mmio_read16 = evio_gpu_mmio_r16;
+    hw->hal.mmio_write16 = evio_gpu_mmio_w16;
+    hw->hal.mmio_read32 = evio_gpu_mmio_r32;
+    hw->hal.mmio_write32 = evio_gpu_mmio_w32;
+    hw->hal.pci_read_config = evio_gpu_pci_read;
+    hw->hal.pci_write_config = evio_gpu_pci_write;
+    hw->hal.dma_alloc = evio_gpu_dma_alloc;
+    hw->hal.dma_free = evio_gpu_dma_free;
+    hw->hal.dma_sync_for_device = evio_gpu_dma_sync;
+    hw->hal.dma_sync_for_cpu = evio_gpu_dma_sync;
+    hw->hal.now_us = evio_gpu_now_us;
+    hw->hal.delay_us = evio_gpu_delay_us;
+    hw->hal.page_size = evio_gpu_page_size;
+    hw->hal.log = evio_gpu_log;
     return hw;
 }
 
-VOID evgpu_hw_destroy(struct EvGpuHw* hw)
+VOID evio_gpu_hw_destroy(struct EvioGpuHw* hw)
 {
     if (!hw)
         return;
-    evgpu_hw_stop(hw);
-    ExFreePoolWithTag(hw, EVGPU_TAG);
+    evio_gpu_hw_stop(hw);
+    ExFreePoolWithTag(hw, EVIO_GPU_TAG);
 }
 
 /*
@@ -133,13 +133,13 @@ VOID evgpu_hw_destroy(struct EvGpuHw* hw)
  * windows + Bochs DISPI, BAR4 = 8 KiB MSI-X.  Sizes are fixed by the device model, so avoid
  * writing config space (the PnP bus owner may object on some systems).
  */
-static BOOLEAN evgpu_map_bars(struct EvGpuHw* hw)
+static BOOLEAN evio_gpu_map_bars(struct EvioGpuHw* hw)
 {
     static const ULONG bar_size[6] = { 0x00800000u, 0x1000u, 0x4000u, 0x1000u, 0x2000u, 0x1000u };
     ULONG i;
     RtlZeroMemory(&hw->bars, sizeof(hw->bars));
     for (i = 0; i < 6; i++) {
-        UINT32 bar = evgpu_cfg_read32(hw, 0x10 + i * 4);
+        UINT32 bar = evio_gpu_cfg_read32(hw, 0x10 + i * 4);
         UINT32 type = (bar >> 1) & 3;
         UINT64 addr;
         ULONG len;
@@ -153,7 +153,7 @@ static BOOLEAN evgpu_map_bars(struct EvGpuHw* hw)
             continue;
         addr = (UINT64)(bar & ~0xfu);
         if (type == 2 && i < 5) {
-            addr |= ((UINT64)evgpu_cfg_read32(hw, 0x10 + (i + 1) * 4) << 32);
+            addr |= ((UINT64)evio_gpu_cfg_read32(hw, 0x10 + (i + 1) * 4) << 32);
         }
         if (addr == 0)
             continue;
@@ -174,32 +174,32 @@ static BOOLEAN evgpu_map_bars(struct EvGpuHw* hw)
     return hw->bars.bases[2] != 0;
 }
 
-BOOLEAN evgpu_hw_start(struct EvGpuHw* hw)
+BOOLEAN evio_gpu_hw_start(struct EvioGpuHw* hw)
 {
     UINT32 x = 0, y = 0, w = 0, h = 0;
     int32_t rc;
 
     if (!hw || hw->started)
         return FALSE;
-    if (evgpu_cfg_read16(hw, 0x00) != EVGPU_VENDOR_ID ||
-        evgpu_cfg_read16(hw, 0x02) != EVGPU_DEVICE_ID)
+    if (evio_gpu_cfg_read16(hw, 0x00) != EVIO_GPU_VENDOR_ID ||
+        evio_gpu_cfg_read16(hw, 0x02) != EVIO_GPU_DEVICE_ID)
         return FALSE;
     /* Enable memory space + bus master, disable INTx (MSI-X only). */
-    evgpu_cfg_write16(hw, 0x04, (UINT16)((evgpu_cfg_read16(hw, 0x04) | 6) & ~0x400));
-    if (!evgpu_map_bars(hw))
+    evio_gpu_cfg_write16(hw, 0x04, (UINT16)((evio_gpu_cfg_read16(hw, 0x04) | 6) & ~0x400));
+    if (!evio_gpu_map_bars(hw))
         return FALSE;
     rc = virtio_gpu_init_pci(&hw->hal, &hw->bars);
     if (rc != 0) {
-        DbgPrint("evgpu: virtio_gpu_init_pci -> %d\n", rc);
+        DbgPrint("evio-gpu: virtio_gpu_init_pci -> %d\n", rc);
         return FALSE;
     }
     (VOID)virtio_gpu_display_info(&x, &y, &w, &h);
     if (!w || !h) {
-        w = EVGPU_DEFAULT_W;
-        h = EVGPU_DEFAULT_H;
+        w = EVIO_GPU_DEFAULT_W;
+        h = EVIO_GPU_DEFAULT_H;
     }
     if (virtio_gpu_framebuffer_init(w, h) != 0) {
-        DbgPrint("evgpu: framebuffer_init %ux%u failed\n", w, h);
+        DbgPrint("evio-gpu: framebuffer_init %ux%u failed\n", w, h);
         virtio_gpu_shutdown();
         return FALSE;
     }
@@ -207,12 +207,12 @@ BOOLEAN evgpu_hw_start(struct EvGpuHw* hw)
     hw->height = virtio_gpu_height();
     hw->stride = virtio_gpu_stride();
     hw->started = TRUE;
-    DbgPrint("evgpu: started %ux%u stride=%u fb=%p\n", hw->width, hw->height, hw->stride,
+    DbgPrint("evio-gpu: started %ux%u stride=%u fb=%p\n", hw->width, hw->height, hw->stride,
              virtio_gpu_framebuffer());
     return TRUE;
 }
 
-VOID evgpu_hw_stop(struct EvGpuHw* hw)
+VOID evio_gpu_hw_stop(struct EvioGpuHw* hw)
 {
     if (!hw)
         return;
@@ -224,7 +224,7 @@ VOID evgpu_hw_stop(struct EvGpuHw* hw)
      * through the same owner is not required (DxgkCbUnmapMemory has no per-call entry). */
 }
 
-int32_t evgpu_hw_resize(struct EvGpuHw* hw, UINT32 w, UINT32 h)
+int32_t evio_gpu_hw_resize(struct EvioGpuHw* hw, UINT32 w, UINT32 h)
 {
     int32_t rc;
     if (!hw || !hw->started)
@@ -238,7 +238,7 @@ int32_t evgpu_hw_resize(struct EvGpuHw* hw, UINT32 w, UINT32 h)
     return rc;
 }
 
-int32_t evgpu_hw_flush_rects(struct EvGpuHw* hw, const RECT* rects, ULONG count)
+int32_t evio_gpu_hw_flush_rects(struct EvioGpuHw* hw, const RECT* rects, ULONG count)
 {
     ULONG i;
     int32_t rc = 0;

@@ -1489,16 +1489,16 @@ w_proc_kill(void *ctx, uint64_t pid)
 	return job ? 0 : -3;
 }
 
-static int sEvGpuReady = 0;
+static int sEvioGpuReady = 0;
 
-/* EVRP SET_DISPLAY: the evcore self-test leaves the GPU shut down; the EvGpu WDDM display
- * miniport (evgpu.sys) owns the scanout on real Windows.  For a guest where evcore itself is
- * the only virtio-gpu user (no EvGpu 0x1050 driver bound), SET_DISPLAY re-inits the GPU, resizes
+/* EVRP SET_DISPLAY: the evcore self-test leaves the GPU shut down; the EvioGpu WDDM display
+ * miniport (evio_gpu.sys) owns the scanout on real Windows.  For a guest where evcore itself is
+ * the only virtio-gpu user (no EvioGpu 0x1050 driver bound), SET_DISPLAY re-inits the GPU, resizes
  * the scanout and keeps it alive for the host to read. */
 static int32_t w_set_display(void *ctx, uint32_t width, uint32_t height)
 {
 	(void)ctx;
-	if (!sEvGpuReady) {
+	if (!sEvioGpuReady) {
 		struct BarMap bars;
 		memset(&bars, 0, sizeof(bars));
 		map_bars(&sEvHalCtx, &bars);
@@ -1508,11 +1508,11 @@ static int32_t w_set_display(void *ctx, uint32_t width, uint32_t height)
 			virtio_gpu_shutdown();
 			return -19;
 		}
-		sEvGpuReady = 1;
+		sEvioGpuReady = 1;
 	}
 	int32_t rc = virtio_gpu_resize(width, height);
 	if (rc == 0)
-		ev_report("evgpu: external resize -> %ux%u\n",
+		ev_report("evio-gpu: external resize -> %ux%u\n",
 		    (unsigned)virtio_gpu_width(), (unsigned)virtio_gpu_height());
 	return rc;
 }
@@ -1561,14 +1561,14 @@ static void run_device(struct HalCtx *c, u16 did)
 		return;
 	}
 	if (type == 1) {
-		struct EvNetTest r;
+		struct EvioNetTest r;
 		ev_net_selftest(&sHal, &bars, &r);
 		ev_report("net id=%04x feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d -> NET_TEST %s\n",
 			(unsigned)did, (unsigned long long)r.feats, r.mac[0], r.mac[1],
 			r.mac[2], r.mac[3], r.mac[4], r.mac[5], (int)r.link_up,
 			(int)r.tx_rc, (int)r.rx_rc, r.pass ? "PASS" : "FAIL");
 	} else if (type == 2) {
-		struct EvBlkTest r;
+		struct EvioBlkTest r;
 		ev_blk_selftest(&sHal, &bars, "BLK-WRITE-TEST-WINDOWS-OS!", &r);
 		ev_report("blk id=%04x init=%d cap=%llu blksize=%u feats=0x%llx read0=%d write=%d flush=%d readback=%d data=%s -> BLK_TEST %s\n",
 			(unsigned)did, (int)r.init_rc, (unsigned long long)r.cap, (unsigned)r.blksize,
@@ -1613,7 +1613,7 @@ static void run_device(struct HalCtx *c, u16 did)
 			(unsigned)did, r.name, r.has_key, (unsigned long long)r.feats,
 			r.pass ? "PASS" : "FAIL");
 	} else if (type == 16) {
-		struct EvGpuTest r;
+		struct EvioGpuTest r;
 		ev_gpu_selftest(&sHal, &bars, &r);
 		ev_report("gpu id=%04x disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
 			(unsigned)did, (unsigned)r.disp_w, (unsigned)r.disp_h,

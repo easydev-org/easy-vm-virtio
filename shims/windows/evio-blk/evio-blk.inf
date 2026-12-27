@@ -1,4 +1,4 @@
-; Windows StorPort miniport INF for evblk.sys (easy-vm EvBlk).
+; Windows StorPort miniport INF for evio-blk.sys (Easy Hypervisor evio-blk).
 ;
 ; A StorPort miniport for the virtio-blk modern PCI function 1af4:1042 driven by
 ; the shared Rust virtio-blk core (virtio_blk_* C ABI).
@@ -8,48 +8,48 @@ Signature="$Windows NT$"
 Class=SCSIAdapter
 ClassGUID={4d36e97b-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderString%
-CatalogFile=evblk.cat
+CatalogFile=evio-blk.cat
 DriverVer=12/27/2026, 2.0.0.0
 PnpLockdown=1
 
 [DestinationDirs]
-EvBlk.Files = 12
+EvioBlk.Files = 12
 
 [SourceDisksNames]
-0=%EvBlkDisk%
+0=%EvioBlkDisk%
 
 [SourceDisksFiles]
-evblk.sys=0
+evio-blk.sys=0
 
 [Manufacturer]
 %ManufacturerName%=Standard,NTamd64
 
 [Standard.NTamd64]
-%EvBlkDeviceName% = EvBlk_Inst, PCI\VEN_1AF4&DEV_1042&SUBSYS_11001AF4&REV_01
-%EvBlkDeviceName% = EvBlk_Inst, PCI\VEN_1AF4&DEV_1042&SUBSYS_10421AF4&REV_01
-%EvBlkDeviceName% = EvBlk_Inst, PCI\VEN_1AF4&DEV_1042
+%EvioBlkDeviceName% = EvioBlk_Inst, PCI\VEN_1AF4&DEV_1042&SUBSYS_11001AF4&REV_01
+%EvioBlkDeviceName% = EvioBlk_Inst, PCI\VEN_1AF4&DEV_1042&SUBSYS_10421AF4&REV_01
+%EvioBlkDeviceName% = EvioBlk_Inst, PCI\VEN_1AF4&DEV_1042
 
-[EvBlk_Inst]
-CopyFiles = EvBlk.Files
+[EvioBlk_Inst]
+CopyFiles = EvioBlk.Files
 
-[EvBlk_Inst.Services]
-AddService = evblk,0x00000002,EvBlk_Service_Inst
+[EvioBlk_Inst.Services]
+AddService = evio-blk,0x00000002,EvioBlk_Service_Inst
 
-[EvBlk_Service_Inst]
+[EvioBlk_Service_Inst]
 ServiceType = %SERVICE_KERNEL_DRIVER%
 StartType = %SERVICE_BOOT_START%
 ErrorControl = %SERVICE_ERROR_NORMAL%
-ServiceBinary = %12%\evblk.sys
+ServiceBinary = %12%\evio-blk.sys
 LoadOrderGroup = SCSI Miniport
 
-[EvBlk.Files]
-evblk.sys
+[EvioBlk.Files]
+evio-blk.sys
 
 [Strings]
 ProviderString="EasyDev"
 ManufacturerName="EasyDev"
-EvBlkDisk="EasyVM EvBlk"
-EvBlkDeviceName="EasyVM EvBlk SCSI Adapter"
+EvioBlkDisk="Easy Hypervisor evio-blk"
+EvioBlkDeviceName="Easy Hypervisor evio-blk SCSI Adapter"
 
 SERVICE_BOOT_START = 0x00000000
 SERVICE_KERNEL_DRIVER = 0x00000001

@@ -1,4 +1,4 @@
-# Build the illumos driver shims `evcore` (block/EVRP) and `evnet` (GLD net) (ELF kmod,
+# Build the illumos driver shims `evcore` (block/EVRP) and `evio-net` (GLD net) (ELF kmod,
 # `ld -ztype=kmod`).
 #
 # Run inside an illumos/OmniOS build environment (the OmniOS r151060 builder VM has gcc 14):
@@ -8,7 +8,7 @@
 # -mno-mmx -mno-sse -msoft-float (otherwise GCC emits XMM instructions, which fault in the
 # kernel because the kernel stack is not 16-byte aligned and SSE is disabled in CR0/CR4).
 KMOD := evcore
-NETMOD := evnet
+NETMOD := evio_net
 CC ?= /opt/gcc-14/bin/gcc
 LD ?= /usr/bin/ld
 CFLAGS := -I../common -mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float \
@@ -20,17 +20,17 @@ all: $(KMOD) $(NETMOD)
 $(KMOD): evcore.o virtio_core_kmod.o
 	$(LD) -ztype=kmod -o $@ evcore.o virtio_core_kmod.o
 
-$(NETMOD): evnet.o virtio_core_kmod.o
-	$(LD) -ztype=kmod -N misc/gld -N misc/mac -N drv/ip -o $@ evnet.o virtio_core_kmod.o
+$(NETMOD): evio_net.o virtio_core_kmod.o
+	$(LD) -ztype=kmod -N misc/gld -N misc/mac -N drv/ip -o $@ evio_net.o virtio_core_kmod.o
 
 evcore.o: evcore.c
 	$(CC) $(CFLAGS) -c evcore.c -o $@
 
-evnet.o: evnet.c
-	$(CC) $(CFLAGS) -c evnet.c -o $@
+evio_net.o: evio_net.c
+	$(CC) $(CFLAGS) -c evio_net.c -o $@
 
 virtio_core_kmod.o:
 	./build-rust.sh
 
 clean:
-	rm -f $(KMOD) $(NETMOD) evcore.o evnet.o
+	rm -f $(KMOD) $(NETMOD) evcore.o evio_net.o
