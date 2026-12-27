@@ -57,9 +57,16 @@ cmd = ["qemu-system-x86_64", "-machine", "pc,accel=kvm", "-cpu", "Skylake-Client
        "-chardev", "socket,id=ser0,path=%s,server=off" % vser,
        "-device", "virtio-serial-pci-non-transitional",
        "-device", "virtserialport,chardev=ser0,name=fileos"]
+if os.environ.get('EVCORE_ROS_EXTRA', '1') == '1':
+    cmd += ["-device", "virtio-keyboard-pci,disable-legacy=on",
+            "-device", "virtio-gpu-pci,disable-legacy=on",
+            "-audiodev", "none,id=a0",
+            "-device", "virtio-sound-pci,audiodev=a0,disable-legacy=on"]
 p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 keys = ['BLK_TEST PASS', 'RNG_TEST PASS', 'BALLOON_TEST PASS', 'NET_TEST PASS', 'SERIAL_TEST PASS']
+if os.environ.get('EVCORE_ROS_EXTRA', '1') == '1':
+    keys += ['INPUT_TEST PASS', 'GPU_TEST PASS', 'SND_TEST PASS']
 ok = False
 q = None
 conn = None

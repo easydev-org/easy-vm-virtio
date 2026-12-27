@@ -422,7 +422,12 @@ EVSIGN_CERT=cert.pem EVSIGN_KEY=key.pem ./build.sh  # Authenticode 签名（test
   `REACTOS_EVCORE_TEST PASS`（`RNG/BALLOON/NET/SERIAL/BLK_TEST PASS`；ReactOS 1586 实测
   `rng id=1044 ... RNG_TEST PASS`、`balloon ... BALLOON_TEST PASS`、`virtio-balloon registered as native balloon device`、
   `net id=1041 ... NET_TEST PASS`、`serial id=1043 ... SERIAL_TEST PASS`、
-  `blk id=1042 init=0 cap=8192 blksize=512 feats=0x130000044 read0=512 write=512 flush=0 readback=512 data=BLK-WRITE-TEST-WINDOWS-O -> BLK_TEST PASS`）。
+  `blk id=1042 init=0 cap=8192 blksize=512 feats=0x130000044 read0=512 write=512 flush=0 readback=512 data=BLK-WRITE-TEST-WINDOWS-O -> BLK_TEST PASS`）；
+  扩展设备（`EVCORE_ROS_EXTRA=1` 默认开启）同时挂 virtio-keyboard / virtio-gpu / virtio-sound，COM1 报告实测
+  `input id=1052 name="QEMU Virtio Keyboard" has_key=1 feats=0x130000000 -> INPUT_TEST PASS`、
+  `gpu id=1050 disp=1280x800 fb=64x32 flush=0 -> GPU_TEST PASS`、
+  `snd id=1059 streams=2 dir=0 setup=0 play=0 -> SND_TEST PASS`（8 个标准 virtio 设备自测全 PASS；ReactOS 无 VHF/IOAudio 框架，input/snd 仍为自测）。
+  PureDarwin 全设备回归（`/tmp/pd_full_test.py`，QEMU `pd_renamed.raw`）：`evio-blk0 /dev/evio-blk0 cap=8192 block=512`、`RNG_TEST PASS`（`virtio-rng wrote 64 bytes to XNU random (ret=0)`）、`BALLOON_TEST PASS`（native balloon，QMP `actual` 2147483648 → 2142887936）、`INPUT_TEST PASS`（native IOHIKeyboard，QMP send-key `a`/`b` 回显 `a\x08ab`）、`SERIAL_TEST PASS`；evio-channel/evio-shmem/EVRP 在 PureDarwin 上经 easy-hypervisor 运行时卡在 `rooting via boot-uuid`（AHCI/NVMe/virtio-scsi 均未枚举出根盘，QEMU 正常），属 easy-hypervisor 存储兼容性阻塞。
 - Windows 11 x64（真实 tiny11core 发布盘，`10.0.26200.6584`）：
   `shims/windows/evcore_tiny11_test.py`（盘内自带 `easyvm-agent` 作为 boot service 反连
   `172.30.0.1:47590`；第一阶段开 testsigning、把测试 CA 加进 Root/TrustedPublisher、推送
