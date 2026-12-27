@@ -164,7 +164,7 @@ VOID evio_blk_hw_notify_change(PEVIO_BLK_ADAPTER a)
     if (!a || !a->StorExt)
         return;
     /* Tell the port driver the target's LUN list changed; it re-issues REPORT LUNS. */
-    StorPortNotification(BusChangeDetected, a->StorExt);
+    StorPortNotification(BusChangeDetected, a->StorExt, (UCHAR)0);
 }
 
 static uint8_t h_mmio_read8(void *ctx, size_t a) { (void)ctx; return *(volatile uint8_t *)a; }
