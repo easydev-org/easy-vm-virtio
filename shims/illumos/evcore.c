@@ -1412,6 +1412,7 @@ evcore_balloon_loop(void *arg)
 {
 	struct evcore_state *st = arg;
 
+	init_mstate(curthread, LMS_SYSTEM);
 	for (;;) {
 		uint32_t target;
 
@@ -1434,13 +1435,18 @@ evcore_balloon_loop(void *arg)
 				break;
 			pfn = hat_getpfnum(kas.a_hat, va);
 			if (pfn == PFN_INVALID) {
+				cmn_err(CE_WARN, "evcore: balloon hat_getpfnum invalid");
 				kmem_free(va, PAGESIZE);
 				break;
 			}
 			pfnu = (uint32_t)pfn;
-			if (virtio_balloon_inflate(&pfnu, 1) != 1) {
-				kmem_free(va, PAGESIZE);
-				break;
+			{
+				int irc = virtio_balloon_inflate(&pfnu, 1);
+				if (irc != 1) {
+					cmn_err(CE_WARN, "evcore: balloon inflate pfn=%u rc=%d", pfnu, irc);
+					kmem_free(va, PAGESIZE);
+					break;
+				}
 			}
 			st->balloon_va[st->balloon_npages++] = va;
 		}
@@ -1448,12 +1454,27 @@ evcore_balloon_loop(void *arg)
 			void *va = st->balloon_va[st->balloon_npages - 1];
 			uint32_t pfnu = (uint32_t)hat_getpfnum(kas.a_hat, (caddr_t)va);
 
-			if (virtio_balloon_deflate(&pfnu, 1) != 1)
-				break;
+			{
+				int drc = virtio_balloon_deflate(&pfnu, 1);
+				if (drc != 1) {
+					cmn_err(CE_WARN, "evcore: balloon deflate pfn=%u rc=%d", pfnu, drc);
+					break;
+				}
+			}
 			st->balloon_npages--;
 			kmem_free(va, PAGESIZE);
 		}
-		delay(drv_usectohz(100000));
+		/*
+		 * Sleep (not delay(): delay() busy-waits for the whole interval and
+		 * starved the guest).  cv_timedwait releases st->lock while waiting.
+		 */
+		mutex_enter(&st->lock);
+		if (st->balloon_stop) {
+			mutex_exit(&st->lock);
+			break;
+		}
+		(void) cv_timedwait(&st->cv, &st->lock, drv_usectohz(100000));
+		mutex_exit(&st->lock);
 	}
 	thread_exit();
 }
@@ -2125,7 +2146,10 @@ evcore_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 	if (st->blk_mode)
 		evblk_detach(st);
 	if (st->balloon_mode) {
+		mutex_enter(&st->lock);
 		st->balloon_stop = 1;
+		cv_broadcast(&st->cv);
+		mutex_exit(&st->lock);
 		delay(drv_usectohz(300000));
 		for (int i = st->balloon_npages - 1; i >= 0; i--) {
 			uint32_t pfnu = (uint32_t)hat_getpfnum(kas.a_hat,
