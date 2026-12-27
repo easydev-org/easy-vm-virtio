@@ -2205,7 +2205,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		printf(t.ch_pass ? "evcore: EVIO_CHANNEL_TEST PASS\n" : "evcore: EVIO_CHANNEL_TEST FAIL\n");
 		ev_unmap_bars(sc);
 		sc->evio_mode = 1;
-		return 0;
+		return;
 	}
 	if (did == 0x1050) {
 		struct EvIoGpuTest t;
@@ -2264,7 +2264,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		printf(t.shm_pass ? "evcore: EVIO_SHMEM_TEST PASS\n" : "evcore: EVIO_SHMEM_TEST FAIL\n");
 		ev_unmap_bars(sc);
 		sc->evio_mode = 1;
-		return 0;
+		return;
 	}
 
 	rc = virtio_serial_init_pci(&sc->hal, &bars);
