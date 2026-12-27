@@ -27,6 +27,8 @@ struct Chunk {
     virt: usize,
     dma: u64,
     len: usize,
+    /// The HalTable::ctx that allocated this chunk (free must use the same ctx).
+    ctx: *mut core::ffi::c_void,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -45,7 +47,7 @@ struct Pool {
     nfree: usize,
 }
 
-const ZERO_CHUNK: Chunk = Chunk { virt: 0, dma: 0, len: 0 };
+const ZERO_CHUNK: Chunk = Chunk { virt: 0, dma: 0, len: 0, ctx: core::ptr::null_mut() };
 const ZERO_HAL: HalTable = HalTable {
     ctx: core::ptr::null_mut(),
     mmio_read8: dummy_mmio_read8,
@@ -171,7 +173,7 @@ impl Pool {
             return false;
         }
         let idx = self.nchunks;
-        self.chunks[idx] = Chunk { virt: raw.virt as usize, dma: raw.dma, len: raw.len };
+        self.chunks[idx] = Chunk { virt: raw.virt as usize, dma: raw.dma, len: raw.len, ctx: self.hal.ctx };
         self.nchunks += 1;
         self.insert_free(FreeBlk { chunk: idx as u16, off: 0, len: raw.len });
         self.merge_free();
@@ -232,7 +234,7 @@ impl Pool {
         for i in 0..self.nchunks {
             let c = self.chunks[i];
             let raw = DmaBuf { virt: c.virt as *mut u8, dma: c.dma, len: c.len };
-            (self.hal.dma_free)(self.hal.ctx, &raw);
+            (self.hal.dma_free)(c.ctx, &raw);
         }
         self.nchunks = 0;
         self.nfree = 0;
@@ -241,10 +243,13 @@ impl Pool {
 
 /// Get the pool, (re)initialising it in place when the platform HAL changes.
 /// (No large stack temporaries: kernel poll threads have small stacks.)
+/// Platform identity for the pool: the alloc/free callback pair. The `ctx` pointer is NOT part
+/// of the identity: on platforms where every device instance has its own context (Darwin IOKit
+/// kexts, FreeBSD softc, Linux pci dev), switching devices must not tear down other devices'
+/// live DMA chunks. Each chunk remembers the ctx that allocated it (see `Chunk::ctx`).
 unsafe fn pool_with(hal: &HalTable) -> &'static mut Pool {
     let pp = ptr::addr_of_mut!(POOL);
     let same = (*pp).ready
-        && (*pp).hal.ctx == hal.ctx
         && (*pp).hal.dma_alloc as usize == hal.dma_alloc as usize
         && (*pp).hal.dma_free as usize == hal.dma_free as usize;
     if !same {
@@ -255,6 +260,8 @@ unsafe fn pool_with(hal: &HalTable) -> &'static mut Pool {
         (*pp).nchunks = 0;
         (*pp).nfree = 0;
         (*pp).ready = true;
+    } else {
+        (*pp).hal = *hal;
     }
     &mut *pp
 }
@@ -275,6 +282,37 @@ pub unsafe fn reset() {
     if (*p).ready {
         (*p).release_chunks();
     }
+}
+
+/// Release only the chunks owned by `hal.ctx` (one device shutting down must not free the
+/// buffers of the other devices on the same platform).
+pub unsafe fn reset_for(hal: &HalTable) {
+    let p = ptr::addr_of_mut!(POOL);
+    if !(*p).ready {
+        return;
+    }
+    let mut kept = 0usize;
+    for i in 0..(*p).nchunks {
+        let c = (*p).chunks[i];
+        if c.ctx == hal.ctx {
+            let raw = DmaBuf { virt: c.virt as *mut u8, dma: c.dma, len: c.len };
+            ((*p).hal.dma_free)(c.ctx, &raw);
+        } else {
+            (*p).chunks[kept] = c;
+            kept += 1;
+        }
+    }
+    // Any free-list entries referring to removed chunks are dropped.
+    let mut nf = 0usize;
+    for i in 0..(*p).nfree {
+        let f = (*p).free[i];
+        if (f.chunk as usize) < kept {
+            (*p).free[nf] = f;
+            nf += 1;
+        }
+    }
+    (*p).nchunks = kept;
+    (*p).nfree = nf;
 }
 
 /// C ABI: release all pooled chunks back to the platform allocator.

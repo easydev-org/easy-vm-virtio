@@ -36,8 +36,6 @@
             <integer>100000</integer>
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
-            <key>IOMatchCategory</key>
-            <string>evcore</string>
         </dict>
         <key>evblk</key>
         <dict>
@@ -51,8 +49,6 @@
             <integer>100000</integer>
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
-            <key>IOMatchCategory</key>
-            <string>EvBlkDriver</string>
         </dict>
         <key>evnet</key>
         <dict>
@@ -66,8 +62,6 @@
             <integer>100000</integer>
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
-            <key>IOMatchCategory</key>
-            <string>EvNetDriver</string>
         </dict>
         <key>evgpu</key>
         <dict>
@@ -81,8 +75,6 @@
             <integer>100000</integer>
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
-            <key>IOMatchCategory</key>
-            <string>EvGpu</string>
         </dict>
     </dict>
     <key>OSBundleLibraries</key>

@@ -445,8 +445,8 @@ static int32_t ev_kick_script(const char *script_path)
 	if (!ev_runner_present() &&
 	    KUNCExecute((char *)script_path, 0 /* kOpenAppAsRoot */, 0 /* kOpenApplicationPath */) == 0)
 		return 0;
-	char todo[160];
 	uint32_t seq = ++sSpawnSeq;
+	char todo[160];
 	snprintf(todo, sizeof(todo), "/tmp/evcore-todo-%08x", seq);
 	vfs_context_t ctx = vfs_context_create(nullptr);
 	vnode_t vp = nullptr;
@@ -633,17 +633,20 @@ static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *ou
 			break;
 		uio_addiov(uio, (user_addr_t)(uintptr_t)rbuf, RBUF_SZ);
 		int nent = 0;
-		int err = VNOP_READDIR(vp, uio, VNODE_READDIR_EXTENDED, &eofflag, &nent, ctx);
+		int err = VNOP_READDIR(vp, uio, VNODE_READDIR_EXTENDED | VNODE_READDIR_REQSEEKOFF, &eofflag, &nent, ctx);
 		size_t got = RBUF_SZ - (size_t)uio_resid(uio);
 		off_t next = uio_offset(uio);
 		uio_free(uio);
+
 		if (err != 0 || got == 0)
 			break;
 		off_t seekoff = 0;
 		size_t off = 0;
-		while (off + sizeof(struct direntry) <= got) {
+		/* d_reclen gives the actual record size; do not compare against sizeof(direntry)
+		 * (which includes the full 1024-byte d_name array and can exceed the buffer). */
+		while (off + 21 <= got) {
 			struct direntry *de = (struct direntry *)(rbuf + off);
-			if (de->d_reclen == 0 || off + de->d_reclen > got)
+			if (de->d_reclen == 0 || de->d_reclen < 21 || off + de->d_reclen > got)
 				break;
 			if (de->d_seekoff != 0)
 				seekoff = (off_t)de->d_seekoff;

@@ -574,7 +574,8 @@ pub unsafe extern "C" fn virtio_serial_shutdown() {
         drop(d);
     }
     IN_USE.store(false, Ordering::SeqCst);
-    crate::dma_pool::reset();
+    // Do not call dma_pool::reset(): on Darwin one kext hosts several devices (blk/net/evio),
+    // each with its own HalTable ctx; a global reset would free their live DMA rings.
 }
 
 /// C ABI: create a virtio-serial device on a virtio-pci modern function using `hal` and the
