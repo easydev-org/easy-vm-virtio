@@ -334,7 +334,11 @@ pub unsafe extern "C" fn evio_channel_connect(channel: u32) -> i32 {
 pub unsafe extern "C" fn evio_channel_poll() -> i32 {
     with_dev(|d| {
         let mut n = 0;
-        while d.poll_once() > 0 {
+        // The RX data area is a single buffer (rx_data). A burst of queued DATA frames
+        // would otherwise overwrite the previous one before the caller has drained it
+        // with evio_channel_recv(); an EVRP request larger than one 4064-byte frame
+        // spans several frames and must be read one at a time.
+        while d.rx_data_len <= d.rx_data_off && d.poll_once() > 0 {
             n += 1;
         }
         n
