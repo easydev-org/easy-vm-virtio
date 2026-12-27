@@ -25,28 +25,36 @@ public:
 };
 
 /* virtio-blk: IOService bound to 1af4:1042 publishes an IOBlockStorageDevice nub. */
+class EvioBlkDisk;
+
 class EvioBlkDriver : public IOService {
 	OSDeclareDefaultStructors(EvioBlkDriver)
 public:
+	static const int kMaxVolumes = 8;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
-	IOReturn readWrite(bool write, UInt64 block, UInt64 nblks, IOMemoryDescriptor *buffer);
-	IOReturn flush();
+	IOReturn readWrite(bool write, UInt32 volume, UInt64 block, UInt64 nblks, IOMemoryDescriptor *buffer);
+	IOReturn flush(UInt32 volume);
 	UInt64 blockCount() const { return fCapacity; }
 	UInt32 blockSize() const { return fBlockSize; }
 	bool isReadOnly() const { return false; }
+	/* Phase G: hot-added evio volumes (VOLUME_ADD/REMOVE on the evio control plane). */
+	bool addVolume(UInt32 volume, UInt64 sectors, bool readOnly);
+	bool removeVolume(UInt32 volume);
 private:
 	EvHalCtx *fCtx;
 	int fInst;
 	UInt64 fCapacity;
 	UInt32 fBlockSize;
-	IOService *fDisk;
+	EvioBlkDisk *fDisks[kMaxVolumes];
 };
 
 class EvioBlkDisk : public IOBlockStorageDevice {
 	OSDeclareDefaultStructors(EvioBlkDisk)
 public:
-	bool initWithController(EvioBlkDriver *controller);
+	bool initWithController(EvioBlkDriver *controller, UInt32 volume = 0,
+	    UInt64 sectors = 0, UInt32 blockSize = 0, bool readOnly = false);
+	UInt64 sectorCount() const { return fSectors; }
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free() APPLE_KEXT_OVERRIDE;
@@ -70,6 +78,10 @@ public:
 	virtual IOReturn reportWriteProtection(bool *isWriteProtected) APPLE_KEXT_OVERRIDE;
 private:
 	EvioBlkDriver *fController;
+	UInt32 fVolume;
+	UInt64 fSectors;
+	UInt32 fBlockSize;
+	bool fReadOnly;
 };
 
 /* virtio-net: IOKit Ethernet controller bound to 1af4:1041. */

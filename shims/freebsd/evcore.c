@@ -71,6 +71,16 @@
 
 #define EVCORE_BARS 6
 
+#define EVIO_BLK_MAX_VOLS 8
+
+struct evio_blk_vol {
+	struct evcore_softc *sc;
+	uint32_t id;
+	uint64_t sectors;
+	int read_only;
+	struct disk *disk;
+};
+
 struct evcore_softc {
 	device_t dev;
 	struct resource *bars[EVCORE_BARS];
@@ -91,6 +101,7 @@ struct evcore_softc {
 	struct proc *kproc;
 	/* Real block device (GEOM g_disk) */
 	struct disk *blk_disk;
+	struct evio_blk_vol *blk_vols[EVIO_BLK_MAX_VOLS];
 	int blk_inst;
 	struct mtx blk_mtx;
 	/* Real network interface (ifnet) */
@@ -778,9 +789,9 @@ static int evio_blk_next_unit;
 static int
 evio_blk_open(struct disk *dp)
 {
-	struct evcore_softc *sc = dp->d_drv1;
+	struct evio_blk_vol *vol = dp->d_drv1;
 
-	if (sc == NULL || sc->blk_inst < 0)
+	if (vol == NULL || vol->sc == NULL || vol->sc->blk_inst < 0)
 		return (ENXIO);
 	return (0);
 }
@@ -795,10 +806,11 @@ evio_blk_close(struct disk *dp)
 static void
 evio_blk_strategy(struct bio *bp)
 {
-	struct evcore_softc *sc = bp->bio_disk->d_drv1;
+	struct evio_blk_vol *vol = bp->bio_disk->d_drv1;
+	struct evcore_softc *sc = vol ? vol->sc : NULL;
 	int rc;
 
-	if (sc == NULL || sc->blk_inst < 0) {
+	if (sc == NULL || sc->blk_inst < 0 || vol == NULL) {
 		bp->bio_resid = bp->bio_bcount;
 		bp->bio_error = ENXIO;
 		bp->bio_flags |= BIO_ERROR;
@@ -807,19 +819,21 @@ evio_blk_strategy(struct bio *bp)
 	}
 	rc = 0;
 	mtx_lock(&sc->blk_mtx);
-	switch (bp->bio_cmd) {
+	if (vol->read_only && bp->bio_cmd == BIO_WRITE) {
+		rc = -EROFS;
+	} else switch (bp->bio_cmd) {
 	case BIO_READ:
-		rc = virtio_blk_read_inst(sc->blk_inst,
+		rc = virtio_blk_read_vol_inst(sc->blk_inst, vol->id,
 		    (uint64_t)bp->bio_offset / 512, (uint8_t *)bp->bio_data,
 		    (size_t)bp->bio_bcount);
 		break;
 	case BIO_WRITE:
-		rc = virtio_blk_write_inst(sc->blk_inst,
+		rc = virtio_blk_write_vol_inst(sc->blk_inst, vol->id,
 		    (uint64_t)bp->bio_offset / 512, (const uint8_t *)bp->bio_data,
 		    (size_t)bp->bio_bcount);
 		break;
 	case BIO_FLUSH:
-		rc = virtio_blk_flush_inst(sc->blk_inst);
+		rc = virtio_blk_flush_vol_inst(sc->blk_inst, vol->id);
 		if (rc >= 0)
 			rc = 0;
 		break;
@@ -847,10 +861,105 @@ evio_blk_strategy(struct bio *bp)
 	biodone(bp);
 }
 
+static struct evcore_softc *evcore_blk_sc;
+static struct mtx evio_blk_vol_mtx;
+static int evio_blk_vol_mtx_init;
+
+/* Create the GEOM disk for volume `id` (0 = default disk, 1..N = hot-added). */
+static struct evio_blk_vol *
+evio_blk_vol_create(struct evcore_softc *sc, uint32_t id, uint64_t sectors,
+    int read_only, uint32_t bs)
+{
+	struct evio_blk_vol *vol;
+	struct disk *dp;
+
+	if (sectors == 0 || bs < 512)
+		return (NULL);
+	vol = malloc(sizeof(*vol), M_DEVBUF, M_WAITOK | M_ZERO);
+	vol->sc = sc;
+	vol->id = id;
+	vol->sectors = sectors;
+	vol->read_only = read_only;
+	dp = disk_alloc();
+	dp->d_open = evio_blk_open;
+	dp->d_close = evio_blk_close;
+	dp->d_strategy = evio_blk_strategy;
+	dp->d_name = "evio-blk";
+	dp->d_unit = evio_blk_next_unit++;
+	dp->d_drv1 = vol;
+	dp->d_sectorsize = bs;
+	dp->d_mediasize = (off_t)sectors * 512;
+	dp->d_maxsize = 128 * 1024;
+	dp->d_flags = DISKFLAG_CANFLUSHCACHE;
+	dp->d_stripesize = bs;
+	dp->d_stripeoffset = 0;
+	vol->disk = dp;
+	disk_create(dp, DISK_VERSION);
+	if (id != 0)
+		device_printf(sc->dev, "evio-blk: VOLUME_ADD id=%u sectors=%llu ro=%d -> /dev/%s%d\n",
+		    (unsigned)id, (unsigned long long)sectors, read_only,
+		    dp->d_name, dp->d_unit);
+	return (vol);
+}
+
+static void
+evio_blk_vol_destroy(struct evio_blk_vol *vol)
+{
+	if (vol == NULL)
+		return;
+	if (vol->id != 0)
+		device_printf(vol->sc->dev, "evio-blk: VOLUME_REMOVE id=%u\n", (unsigned)vol->id);
+	if (vol->disk != NULL) {
+		disk_destroy(vol->disk);
+		vol->disk = NULL;
+	}
+	free(vol, M_DEVBUF);
+}
+
+/* Phase G: evio control-plane callback for VOLUME_ADD / VOLUME_REMOVE. */
+static int32_t
+evio_blk_ctrl_volume(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add)
+{
+	struct evcore_softc *sc = evcore_blk_sc;
+	struct evio_blk_vol *vol;
+	uint32_t bs;
+
+	if (sc == NULL || sc->blk_inst < 0)
+		return (-19);
+	if (volume == 0 || volume >= EVIO_BLK_MAX_VOLS)
+		return (-22);
+	if (!evio_blk_vol_mtx_init)
+		return (-19);
+	mtx_lock(&evio_blk_vol_mtx);
+	if (add) {
+		if (sc->blk_vols[volume] != NULL) {
+			mtx_unlock(&evio_blk_vol_mtx);
+			return (-17);
+		}
+		bs = virtio_blk_block_size_inst(sc->blk_inst);
+		vol = evio_blk_vol_create(sc, volume, sectors, read_only != 0, bs);
+		if (vol == NULL) {
+			mtx_unlock(&evio_blk_vol_mtx);
+			return (-12);
+		}
+		sc->blk_vols[volume] = vol;
+		mtx_unlock(&evio_blk_vol_mtx);
+		return (0);
+	}
+	vol = sc->blk_vols[volume];
+	if (vol == NULL) {
+		mtx_unlock(&evio_blk_vol_mtx);
+		return (-2);
+	}
+	sc->blk_vols[volume] = NULL;
+	mtx_unlock(&evio_blk_vol_mtx);
+	evio_blk_vol_destroy(vol);
+	return (0);
+}
+
 static int
 evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars)
 {
-	struct disk *dp;
 	uint64_t cap;
 	uint32_t bs;
 	int inst, rc;
@@ -877,34 +986,38 @@ evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	if (bs < 512)
 		bs = 512;
 	mtx_init(&sc->blk_mtx, "evio-blk", NULL, MTX_DEF);
-	dp = disk_alloc();
-	dp->d_open = evio_blk_open;
-	dp->d_close = evio_blk_close;
-	dp->d_strategy = evio_blk_strategy;
-	dp->d_name = "evio-blk";
-	dp->d_unit = evio_blk_next_unit++;
-	dp->d_drv1 = sc;
-	dp->d_sectorsize = bs;
-	dp->d_mediasize = (off_t)cap * 512;
-	dp->d_maxsize = 128 * 1024;
-	dp->d_flags = DISKFLAG_CANFLUSHCACHE;
-	dp->d_stripesize = bs;
-	dp->d_stripeoffset = 0;
-	sc->blk_disk = dp;
-	disk_create(dp, DISK_VERSION);
+	if (!evio_blk_vol_mtx_init) {
+		mtx_init(&evio_blk_vol_mtx, "evio-blk-vol", NULL, MTX_DEF);
+		evio_blk_vol_mtx_init = 1;
+	}
+	sc->blk_vols[0] = evio_blk_vol_create(sc, 0, cap, 0, bs);
+	if (sc->blk_vols[0] == NULL) {
+		virtio_blk_shutdown_inst(inst);
+		sc->blk_inst = -1;
+		return (ENXIO);
+	}
+	sc->blk_disk = sc->blk_vols[0]->disk;
+	evcore_blk_sc = sc;
 	device_printf(sc->dev, "virtio-blk /dev/%s%d cap=%ju bs=%u inst=%d\n",
-	    dp->d_name, dp->d_unit, (uintmax_t)cap, bs, inst);
+	    sc->blk_disk->d_name, sc->blk_disk->d_unit, (uintmax_t)cap, bs, inst);
 	return (0);
 }
 
 static void
 evio_blk_detach(struct evcore_softc *sc)
 {
-	if (sc->blk_disk != NULL) {
-		disk_destroy(sc->blk_disk);
-		sc->blk_disk = NULL;
-		mtx_destroy(&sc->blk_mtx);
+	int i;
+
+	if (evcore_blk_sc == sc)
+		evcore_blk_sc = NULL;
+	for (i = 0; i < EVIO_BLK_MAX_VOLS; i++) {
+		if (sc->blk_vols[i] != NULL) {
+			evio_blk_vol_destroy(sc->blk_vols[i]);
+			sc->blk_vols[i] = NULL;
+		}
 	}
+	sc->blk_disk = NULL;
+	mtx_destroy(&sc->blk_mtx);
 	if (sc->blk_inst >= 0) {
 		virtio_blk_shutdown_inst(sc->blk_inst);
 		sc->blk_inst = -1;
@@ -1480,6 +1593,7 @@ evcore_attach(device_t dev)
 		sc->evio_evrp = 1;
 		{
 			int32_t crc = evio_ctrl_init(NULL, NULL);
+			evio_ctrl_set_hotplug(evio_blk_ctrl_volume, NULL);
 			device_printf(dev, "evio-ctrl: init=%d negotiated=%d caps=%x\n",
 			    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 		}

@@ -970,6 +970,24 @@ static void d_ctrl_get_display(uint32_t *width, uint32_t *height)
 	if (height) *height = 0;
 }
 
+static EvioBlkDriver *sBlkDriver;
+
+/* Phase G: evio control-plane VOLUME_ADD/REMOVE callback. */
+static int32_t d_ctrl_volume(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add)
+{
+	EvioBlkDriver *drv = sBlkDriver;
+	if (!drv)
+		return -19;
+	if (volume == 0 || volume >= (uint32_t)EvioBlkDriver::kMaxVolumes)
+		return -22;
+	if (add) {
+		if (sectors == 0)
+			return -22;
+		return drv->addVolume(volume, sectors, read_only != 0) ? 0 : -12;
+	}
+	return drv->removeVolume(volume) ? 0 : -2;
+}
+
 struct FileOpsTable sRpcOps = {
 	nullptr,
 	d_read_file, d_write_file, d_stat_file, d_list_dir, d_delete_file,
@@ -1099,6 +1117,7 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 						ev_report("evrp: evio-channel rpc_init=%d\n", (int)rrc);
 					}
 					int32_t crc = evio_ctrl_init(d_ctrl_set_display, d_ctrl_get_display);
+					evio_ctrl_set_hotplug(d_ctrl_volume, NULL);
 					ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
 					    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 				}
@@ -1193,8 +1212,10 @@ bool EvioBlkDriver::start(IOService *provider)
 	IORecursiveLockUnlock(fCtx->lock);
 	if (fInst < 0 || fCapacity == 0)
 		return false;
+	for (int i = 0; i < kMaxVolumes; i++)
+		fDisks[i] = NULL;
 	EvioBlkDisk *disk = new EvioBlkDisk;
-	if (!disk || !disk->initWithController(this)) {
+	if (!disk || !disk->initWithController(this, 0, fCapacity, fBlockSize, false)) {
 		if (disk) disk->release();
 		return false;
 	}
@@ -1202,7 +1223,8 @@ bool EvioBlkDriver::start(IOService *provider)
 		disk->release();
 		return false;
 	}
-	fDisk = disk;
+	fDisks[0] = disk;
+	sBlkDriver = this;
 	disk->registerService();
 	registerService();
 	ev_report("evio-blk%d: /dev/evio-blk%d cap=%llu block=%u\n",
@@ -1220,18 +1242,61 @@ void EvioBlkDriver::stop(IOService *provider)
 	}
 	if (fCtx && fCtx->lock)
 		IORecursiveLockUnlock(fCtx->lock);
-	if (fDisk) {
-		fDisk->terminate();
-		fDisk->release();
-		fDisk = NULL;
+	if (sBlkDriver == this)
+		sBlkDriver = NULL;
+	for (int i = 0; i < kMaxVolumes; i++) {
+		if (fDisks[i]) {
+			fDisks[i]->terminate();
+			fDisks[i]->release();
+			fDisks[i] = NULL;
+		}
 	}
 	super::stop(provider);
 }
 
-IOReturn EvioBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemoryDescriptor *buffer)
+bool EvioBlkDriver::addVolume(UInt32 volume, UInt64 sectors, bool readOnly)
 {
+	if (volume == 0 || volume >= (UInt32)kMaxVolumes || fInst < 0)
+		return false;
+	if (fDisks[volume])
+		return false;
+	EvioBlkDisk *disk = new EvioBlkDisk;
+	if (!disk || !disk->initWithController(this, volume, sectors, fBlockSize, readOnly)) {
+		if (disk) disk->release();
+		return false;
+	}
+	if (!disk->attach(this) || !disk->start(this)) {
+		disk->release();
+		return false;
+	}
+	fDisks[volume] = disk;
+	disk->registerService();
+	ev_report("evio-blk: VOLUME_ADD id=%u sectors=%llu ro=%u\n",
+	    (unsigned)volume, (unsigned long long)sectors, (unsigned)readOnly);
+	return true;
+}
+
+bool EvioBlkDriver::removeVolume(UInt32 volume)
+{
+	if (volume == 0 || volume >= (UInt32)kMaxVolumes)
+		return false;
+	EvioBlkDisk *disk = fDisks[volume];
+	if (!disk)
+		return false;
+	fDisks[volume] = NULL;
+	disk->terminate();
+	disk->release();
+	ev_report("evio-blk: VOLUME_REMOVE id=%u\n", (unsigned)volume);
+	return true;
+}
+
+IOReturn EvioBlkDriver::readWrite(bool write, UInt32 volume, UInt64 block, UInt64 nblks, IOMemoryDescriptor *buffer)
+{
+	EvioBlkDisk *d = volume < (UInt32)kMaxVolumes ? fDisks[volume] : NULL;
+	if (!d)
+		return kIOReturnNoDevice;
 	UInt64 bytes = nblks * fBlockSize;
-	UInt64 total = fCapacity * fBlockSize;
+	UInt64 total = d->sectorCount() * fBlockSize;
 	UInt64 off = block * fBlockSize;
 	if (off >= total)
 		return kIOReturnError;
@@ -1250,7 +1315,7 @@ IOReturn EvioBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemo
 				break;
 			}
 			IORecursiveLockLock(fCtx->lock);
-			int rc = virtio_blk_write_inst(fInst, (off + done) / 512, tmp, chunk);
+			int rc = virtio_blk_write_vol_inst(fInst, volume, (off + done) / 512, tmp, chunk);
 			IORecursiveLockUnlock(fCtx->lock);
 			if (rc < 0) {
 				err = kIOReturnError;
@@ -1258,7 +1323,7 @@ IOReturn EvioBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemo
 			}
 		} else {
 			IORecursiveLockLock(fCtx->lock);
-			int rc = virtio_blk_read_inst(fInst, (off + done) / 512, tmp, chunk);
+			int rc = virtio_blk_read_vol_inst(fInst, volume, (off + done) / 512, tmp, chunk);
 			IORecursiveLockUnlock(fCtx->lock);
 			if (rc < 0) {
 				err = kIOReturnError;
@@ -1275,23 +1340,28 @@ IOReturn EvioBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemo
 	return err;
 }
 
-IOReturn EvioBlkDriver::flush()
+IOReturn EvioBlkDriver::flush(UInt32 volume)
 {
 	IORecursiveLockLock(fCtx->lock);
-	int rc = virtio_blk_flush_inst(fInst);
+	int rc = virtio_blk_flush_vol_inst(fInst, volume);
 	IORecursiveLockUnlock(fCtx->lock);
 	return rc < 0 ? kIOReturnError : kIOReturnSuccess;
 }
 
 OSDefineMetaClassAndStructors(EvioBlkDisk, IOBlockStorageDevice)
 
-bool EvioBlkDisk::initWithController(EvioBlkDriver *controller)
+bool EvioBlkDisk::initWithController(EvioBlkDriver *controller, UInt32 volume,
+    UInt64 sectors, UInt32 blockSize, bool readOnly)
 {
 	if (!controller)
 		return false;
 	if (!init(NULL))
 		return false;
 	fController = controller;
+	fVolume = volume;
+	fSectors = sectors;
+	fBlockSize = blockSize ? blockSize : 512;
+	fReadOnly = readOnly;
 	OSDictionary *protocol = OSDictionary::withCapacity(1);
 	OSString *location = OSString::withCString(kIOPropertyInternalKey);
 	if (protocol && location) {
@@ -1301,8 +1371,17 @@ bool EvioBlkDisk::initWithController(EvioBlkDriver *controller)
 	if (location) location->release();
 	if (protocol) protocol->release();
 	setProperty(kIOBlockStorageDeviceTypeKey, kIOBlockStorageDeviceTypeGeneric);
-	setName("evio-blk");
-	setLocation("0");
+	if (volume == 0) {
+		setName("evio-blk");
+		setLocation("0");
+	} else {
+		char nm[32];
+		snprintf(nm, sizeof(nm), "evio-blk-vol%u", (unsigned)volume);
+		setName(nm);
+		char loc[16];
+		snprintf(loc, sizeof(loc), "%u", (unsigned)volume);
+		setLocation(loc);
+	}
 	return true;
 }
 
@@ -1330,24 +1409,29 @@ IOReturn EvioBlkDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
 	IOReturn prep = buffer->prepare();
 	if (prep != kIOReturnSuccess)
 		return prep;
-	IOReturn ret = fController->readWrite(write, block, nblks, buffer);
+	if (fReadOnly && write) {
+		buffer->complete();
+		IOStorage::complete(completion, kIOReturnNotPermitted, 0);
+		return kIOReturnSuccess;
+	}
+	IOReturn ret = fController->readWrite(write, fVolume, block, nblks, buffer);
 	buffer->complete();
 	IOStorage::complete(completion, ret,
-	    ret == kIOReturnSuccess ? nblks * fController->blockSize() : 0);
+	    ret == kIOReturnSuccess ? nblks * fBlockSize : 0);
 	return kIOReturnSuccess;
 }
 
 IOReturn EvioBlkDisk::doSynchronize(UInt64 block, UInt64 nblks, IOStorageSynchronizeOptions options)
 {
 	(void)block; (void)nblks; (void)options;
-	return fController ? fController->flush() : kIOReturnNoDevice;
+	return fController ? fController->flush(fVolume) : kIOReturnNoDevice;
 }
 IOReturn EvioBlkDisk::doEjectMedia(void) { return kIOReturnUnsupported; }
 IOReturn EvioBlkDisk::doFormatMedia(UInt64 byteCapacity) { (void)byteCapacity; return kIOReturnUnsupported; }
 UInt32 EvioBlkDisk::doGetFormatCapacities(UInt64 *capacities, UInt32 capacitiesMaxCount) const
 {
 	if (capacities && capacitiesMaxCount && fController)
-		capacities[0] = fController->blockCount() * fController->blockSize();
+		capacities[0] = fSectors * fBlockSize;
 	return 1;
 }
 char *EvioBlkDisk::getVendorString(void) { return (char *)"Easy Hypervisor"; }
@@ -1357,7 +1441,7 @@ char *EvioBlkDisk::getAdditionalDeviceInfoString(void) { return (char *)""; }
 IOReturn EvioBlkDisk::reportBlockSize(UInt64 *blockSize)
 {
 	if (!blockSize || !fController) return kIOReturnBadArgument;
-	*blockSize = fController->blockSize();
+	*blockSize = fBlockSize;
 	return kIOReturnSuccess;
 }
 IOReturn EvioBlkDisk::reportEjectability(bool *isEjectable)
@@ -1368,13 +1452,13 @@ IOReturn EvioBlkDisk::reportEjectability(bool *isEjectable)
 IOReturn EvioBlkDisk::reportMaxValidBlock(UInt64 *maxBlock)
 {
 	if (!maxBlock || !fController) return kIOReturnBadArgument;
-	UInt64 blocks = fController->blockCount();
+	UInt64 blocks = fSectors;
 	*maxBlock = blocks ? blocks - 1 : 0;
 	return kIOReturnSuccess;
 }
 IOReturn EvioBlkDisk::reportMediaState(bool *mediaPresent, bool *changedState)
 {
-	if (mediaPresent) *mediaPresent = fController != NULL;
+	if (mediaPresent) *mediaPresent = (fController != NULL && fSectors != 0);
 	if (changedState) *changedState = false;
 	return kIOReturnSuccess;
 }
@@ -1385,7 +1469,7 @@ IOReturn EvioBlkDisk::reportRemovability(bool *isRemovable)
 }
 IOReturn EvioBlkDisk::reportWriteProtection(bool *isWriteProtected)
 {
-	if (isWriteProtected) *isWriteProtected = false;
+	if (isWriteProtected) *isWriteProtected = fReadOnly;
 	return kIOReturnSuccess;
 }
 
