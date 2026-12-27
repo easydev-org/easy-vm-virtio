@@ -422,6 +422,40 @@ static struct BarMap sEvBars;
 static struct HalTable sEvHal;
 static int sEvKeepBars;
 
+/* ---- native virtio-rng: feed virtio-rng entropy into the CNG pool ---- */
+typedef NTSTATUS (*EvEntropyRegisterSourceFn)(PVOID *, ULONG, PCWSTR);
+typedef NTSTATUS (*EvEntropyProvideDataFn)(PVOID, PVOID, ULONG, ULONG);
+
+static PVOID sRngCngHandle;
+static struct HalCtx sRngCtx;
+static struct BarMap sRngBars;
+static struct HalTable sRngHal;
+static EvEntropyProvideDataFn sRngProvide;
+static int sRngFeedCount;
+
+static VOID NTAPI
+ev_rng_thread(PVOID ctx)
+{
+	(void)ctx;
+	for (;;) {
+		u8 buf[64];
+		int n;
+		LARGE_INTEGER due;
+
+		n = virtio_rng_read(buf, sizeof(buf));
+		if (n > 0 && sRngProvide != NULL && sRngCngHandle != NULL) {
+			/* 8 bits of entropy per byte (max accepted is 8000 per byte). */
+			NTSTATUS st = sRngProvide(sRngCngHandle, buf, (ULONG)n, (ULONG)n * 8);
+			if (!NT_SUCCESS(st))
+				ev_report("virtio-rng EntropyProvideData failed 0x%08x\n", (unsigned)st);
+			else if (sRngFeedCount++ == 0)
+				ev_report("virtio-rng fed %d bytes into CNG entropy pool\n", n);
+		}
+		due.QuadPart = -1000000LL; /* 100 ms */
+		KeDelayExecutionThread(KernelMode, FALSE, &due);
+	}
+}
+
 /* ---- native virtio-balloon ---- */
 #define EVBALLOON_MAX_PAGES 8192
 static PVOID sBalloonMdls[EVBALLOON_MAX_PAGES];
@@ -1594,6 +1628,90 @@ static int32_t w_set_display(void *ctx, uint32_t width, uint32_t height)
 	return rc;
 }
 
+/* ---- native virtio-rng: inject entropy into the Windows CNG entropy pool ----
+ *
+ * cng.sys (boot-start, always loaded) exports the entropy APIs used by tpm.sys:
+ *   0: NTSTATUS EntropyRegisterSource(PVOID *handle, ULONG type, PCWSTR name)
+ *   1: NTSTATUS EntropyProvideData(PVOID handle, PVOID data, ULONG bytes, ULONG entropy)
+ * The handle is a "NtrpSryc" tagged context.  Resolve cng.sys through the
+ * exported PsLoadedModuleList (ntoskrnl) and its export table in memory. */
+
+typedef struct _EV_LIST_ENTRY { struct _EV_LIST_ENTRY *Flink, *Blink; } EV_LIST_ENTRY;
+typedef struct _EV_UNICODE_STRING { USHORT Length, MaximumLength; PWSTR Buffer; } EV_UNICODE_STRING;
+
+/* Minimal in-memory PE export lookup. */
+static PVOID
+ev_pe_export(PVOID base, const char *name)
+{
+	PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
+	if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE)
+		return NULL;
+	PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)((PUCHAR)base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+		return NULL;
+	IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+	if (!dir.VirtualAddress || !dir.Size)
+		return NULL;
+	PIMAGE_EXPORT_DIRECTORY exp = (PIMAGE_EXPORT_DIRECTORY)((PUCHAR)base + dir.VirtualAddress);
+	if (!MmIsAddressValid(exp))
+		return NULL;
+	PULONG names = (PULONG)((PUCHAR)base + exp->AddressOfNames);
+	PUSHORT ords = (PUSHORT)((PUCHAR)base + exp->AddressOfNameOrdinals);
+	PULONG funcs = (PULONG)((PUCHAR)base + exp->AddressOfFunctions);
+	for (ULONG i = 0; i < exp->NumberOfNames; i++) {
+		const char *n = (const char *)((PUCHAR)base + names[i]);
+		if (!MmIsAddressValid((PVOID)n))
+			continue;
+		const char *a = n, *b = name;
+		while (*a && *b && *a == *b) { a++; b++; }
+		if (*a == 0 && *b == 0) {
+			ULONG rva = funcs[ords[i]];
+			if (!rva)
+				return NULL;
+			return (PVOID)((PUCHAR)base + rva);
+		}
+	}
+	return NULL;
+}
+
+static PVOID
+ev_loaded_module(const char *wanted)
+{
+	extern PVOID RtlPcToFileHeader(PVOID, PVOID *);
+	PVOID hdr = NULL;
+	PVOID ntbase = RtlPcToFileHeader((PVOID)&ZwClose, &hdr);
+	if (!ntbase)
+		return NULL;
+	EV_LIST_ENTRY *head = (EV_LIST_ENTRY *)ev_pe_export(ntbase, "PsLoadedModuleList");
+	if (!head || !MmIsAddressValid(head))
+		return NULL;
+	EV_LIST_ENTRY *cur = head->Flink;
+	for (int guard = 0; guard < 512 && cur && cur != head; guard++) {
+		if (!MmIsAddressValid(cur))
+			break;
+		PUCHAR ent = (PUCHAR)cur;
+		PVOID dll = *(PVOID *)(ent + 0x30);
+		EV_UNICODE_STRING *us = (EV_UNICODE_STRING *)(ent + 0x58);
+		if (dll && us->Buffer && us->Length && MmIsAddressValid(us->Buffer)) {
+			char nm[64];
+			ULONG j = 0;
+			for (ULONG i = 0; i < us->Length / 2 && j + 1 < sizeof(nm); i++) {
+				WCHAR c = us->Buffer[i];
+				if (c == L'.' && i + 4 < us->Length / 2) {
+					/* keep the base name only */
+				}
+				if (c < 128)
+					nm[j++] = (char)c;
+			}
+			nm[j] = 0;
+			if (strstr(nm, wanted) != NULL)
+				return dll;
+		}
+		cur = cur->Flink;
+	}
+	return NULL;
+}
+
 static struct FileOpsTable sEvrpOps = {
 	NULL,
 	w_read_file, w_write_file, w_stat_file, w_list_dir, w_delete_file,
@@ -1676,6 +1794,58 @@ static void run_device(struct HalCtx *c, u16 did)
 			(unsigned)did, (unsigned long long)r.feats, (int)r.n1, (int)r.n2,
 			r.data[0], r.data[1], r.data[2], r.data[3],
 			r.pass ? "PASS" : "FAIL");
+		/* Register as a native entropy source: keep the device up and feed
+		 * virtio-rng bytes into the CNG entropy pool (cng.sys). */
+		sRngHal = sHal;
+		sRngCtx = *c;
+		sRngBars = bars;
+		sRngHal.ctx = &sRngCtx;
+		if (virtio_rng_init_pci(&sRngHal, &sRngBars) == 0) {
+			PVOID cng = ev_loaded_module("cng.sys");
+			EvEntropyRegisterSourceFn reg = cng ?
+				(EvEntropyRegisterSourceFn)ev_pe_export(cng, "EntropyRegisterSource") : NULL;
+			EvEntropyProvideDataFn prov = cng ?
+				(EvEntropyProvideDataFn)ev_pe_export(cng, "EntropyProvideData") : NULL;
+			NTSTATUS st = STATUS_NOT_FOUND;
+			if (reg && prov) {
+				static WCHAR srcname[] = L"easy-vm-virtio virtio-rng";
+				st = reg(&sRngCngHandle, 1, srcname);
+				if (NT_SUCCESS(st) && sRngCngHandle) {
+					sRngProvide = prov;
+					/* Feed one batch now to prove the path works. */
+					u8 seed[64];
+					int n = -1;
+					for (int k = 0; k < 100 && n <= 0; k++) {
+						n = virtio_rng_read(seed, sizeof(seed));
+						if (n <= 0)
+							h_delay_us(c, 1000);
+					}
+					NTSTATUS fst = STATUS_UNSUCCESSFUL;
+					if (n > 0)
+						fst = prov(sRngCngHandle, seed, (ULONG)n, (ULONG)n * 8);
+					ev_report("virtio-rng entropy source registered with CNG (reg=0x%08x feed=0x%08x n=%d)\n",
+						(unsigned)st, (unsigned)fst, n);
+					st = fst;
+				} else {
+					ev_report("virtio-rng EntropyRegisterSource failed 0x%08x\n", (unsigned)st);
+				}
+			} else {
+				ev_report("virtio-rng: cng.sys entropy exports not found (cng=%p)\n", cng);
+			}
+			if (NT_SUCCESS(st) && sRngProvide != NULL) {
+				HANDLE rth = NULL;
+				if (NT_SUCCESS(PsCreateSystemThread(&rth, THREAD_ALL_ACCESS, NULL,
+					NULL, NULL, ev_rng_thread, NULL))) {
+					ZwClose(rth);
+					sEvKeepBars = 1;
+					ev_report("virtio-rng registered as native CNG entropy source\n");
+				} else {
+					virtio_rng_shutdown();
+				}
+			} else {
+				virtio_rng_shutdown();
+			}
+		}
 	} else if (type == 5) {
 		struct EvBalloonTest r;
 		ev_balloon_selftest(&sHal, &bars, &r);
