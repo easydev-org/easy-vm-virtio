@@ -89,8 +89,8 @@ static void map_bars(PEVIO_NET_ADAPTER a)
     int i;
     RtlZeroMemory(&a->barmap, sizeof(a->barmap));
     for (i = 0; i < 6; i++) {
-        uint32_t lo = 0, hi = 0, mask_lo = 0, cmd = 0;
-        uint64_t base, size, mask;
+        uint32_t lo = 0, hi = 0;
+        uint64_t base, size;
         UCHAR type;
         int is64;
         PHYSICAL_ADDRESS pa;
@@ -98,36 +98,43 @@ static void map_bars(PEVIO_NET_ADAPTER a)
 
         evio_net_cfg_refresh(a);
         RtlCopyMemory(&lo, &a->cfg[0x10 + i * 4], 4);
-        if (lo == 0 || lo == 0xffffffffu) continue;
-        if (lo & 1) continue;
+        if (lo & 1)
+            continue; /* I/O BAR */
         type = (UCHAR)((lo >> 1) & 3);
-        if (type == 1) continue;
+        if (type == 1)
+            continue;
         is64 = (type == 2);
-        RtlCopyMemory(&hi, &a->cfg[0x14 + i * 4], 4);
-        base = (uint64_t)(lo & ~0xfu) | ((uint64_t)hi << 32);
-
-        RtlCopyMemory(&cmd, &a->cfg[4], 2);
-        {
-            uint32_t w = 0xffffffffu;
-            NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 4, &w, 2);
-            NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0x10 + i * 4, &w, 4);
-            if (is64)
-                NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0x14 + i * 4, &w, 4);
-            evio_net_cfg_refresh(a);
-            RtlCopyMemory(&mask_lo, &a->cfg[0x10 + i * 4], 4);
-            NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0x10 + i * 4, &lo, 4);
-            if (is64)
-                NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0x14 + i * 4, &hi, 4);
-            NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 4, &cmd, 2);
+        base = (uint64_t)(lo & ~0xfu);
+        if (is64 && i < 5) {
+            RtlCopyMemory(&hi, &a->cfg[0x14 + i * 4], 4);
+            base |= ((uint64_t)hi << 32);
         }
-        mask = (uint64_t)(mask_lo & ~0xfu);
-        if (mask == 0 || (mask & 0xf) != 0) continue;
-        size = (~mask) + 1;
-        if (size < PAGE_SIZE || size > 0x10000000ULL) continue;
-
+        /* Modern windows live on BAR0 (modern) or BAR1 (transitional, BAR0=legacy I/O);
+         * the 0x4000 window holds COMMON/NOTIFY/ISR/DEVICE_CFG. Avoid BAR-size probing. */
+        {
+            uint32_t b0 = 0;
+            RtlCopyMemory(&b0, &a->cfg[0x10], 4);
+            size = ((i == 0 && !(b0 & 1)) || (i == 1 && (b0 & 1)) || i == 4) ? 0x4000 : 0x1000;
+        }
+        if (base == 0) {
+            uint64_t win = 0xfd000000ULL + (uint64_t)(i + 1) * 0x40000ULL;
+            uint32_t wlo = (uint32_t)(win & 0xffffffffu) | (lo & 0xfu);
+            uint16_t cmd = 0;
+            NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0x10 + i * 4, &wlo, 4);
+            if (is64 && i < 5) {
+                uint32_t whi = (uint32_t)(win >> 32);
+                NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 0x14 + i * 4, &whi, 4);
+            }
+            evio_net_cfg_refresh(a);
+            RtlCopyMemory(&cmd, &a->cfg[4], 2);
+            cmd |= 0x2;
+            NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, 4, &cmd, 2);
+            base = win;
+        }
         pa.QuadPart = (LONGLONG)base;
         va = MmMapIoSpace(pa, (SIZE_T)size, MmNonCached);
-        if (!va) continue;
+        if (!va)
+            continue;
         a->bars[i] = va;
         a->bar_sizes[i] = (ULONG)size;
         a->barmap.bases[i] = (size_t)va;
@@ -144,13 +151,11 @@ NTSTATUS evio_net_hw_start(PEVIO_NET_ADAPTER a, NDIS_HANDLE adapter_handle)
 {
     uint16_t cmd = 0;
     int32_t rc;
-    uint64_t did_off = 0;
 
     a->MiniportAdapterHandle = adapter_handle;
     a->net_inst = -1;
 
     evio_net_cfg_refresh(a);
-
     map_bars(a);
     evio_net_cfg_refresh(a);
     RtlCopyMemory(&cmd, &a->cfg[4], 2);
@@ -184,7 +189,6 @@ NTSTATUS evio_net_hw_start(PEVIO_NET_ADAPTER a, NDIS_HANDLE adapter_handle)
         a->net_inst = -1;
         return STATUS_UNSUCCESSFUL;
     }
-    (void)did_off;
     RtlZeroMemory(a->mac, sizeof(a->mac));
     virtio_net_mac_inst(a->net_inst, a->mac);
     a->link_up = virtio_net_link_up_inst(a->net_inst) != 0;

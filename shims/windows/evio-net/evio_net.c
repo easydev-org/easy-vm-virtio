@@ -33,6 +33,7 @@ static const ULONG evio_net_supported_oids[] = {
     OID_GEN_VENDOR_ID,
     OID_GEN_VENDOR_DESCRIPTION,
     OID_GEN_CURRENT_LOOKAHEAD,
+    OID_GEN_CURRENT_PACKET_FILTER,
     OID_GEN_DRIVER_VERSION,
     OID_GEN_MAC_OPTIONS,
     OID_GEN_MEDIA_CONNECT_STATUS,
@@ -115,6 +116,9 @@ evio_net_query(PEVIO_NET_ADAPTER a, PNDIS_OID_REQUEST req)
     }
     case OID_GEN_CURRENT_LOOKAHEAD:
         v32 = 1500;
+        goto u32;
+    case OID_GEN_CURRENT_PACKET_FILTER:
+        v32 = a->packet_filter;
         goto u32;
     case OID_GEN_DRIVER_VERSION:
         v16 = 0x0100; /* NDIS 6.0 */
@@ -235,8 +239,15 @@ static NDIS_STATUS
 evio_net_set(PEVIO_NET_ADAPTER a, PNDIS_OID_REQUEST req)
 {
     NDIS_OID oid = req->DATA.SET_INFORMATION.Oid;
-    (void)a;
     switch (oid) {
+    case OID_GEN_CURRENT_PACKET_FILTER: {
+        ULONG f = 0;
+        if (req->DATA.SET_INFORMATION.InformationBufferLength >= sizeof(ULONG))
+            RtlCopyMemory(&f, req->DATA.SET_INFORMATION.InformationBuffer, sizeof(ULONG));
+        a->packet_filter = f;
+        req->DATA.SET_INFORMATION.BytesRead = req->DATA.SET_INFORMATION.InformationBufferLength;
+        return NDIS_STATUS_SUCCESS;
+    }
     case OID_802_3_MULTICAST_LIST:
     case OID_GEN_CURRENT_LOOKAHEAD:
     case OID_802_3_CURRENT_ADDRESS:
@@ -261,53 +272,62 @@ evio_net_return_nbls(PEVIO_NET_ADAPTER a, PNET_BUFFER_LIST nbl, ULONG flags)
     }
 }
 
-static VOID
-evio_net_timer_dpc(PVOID ctx)
+static VOID evio_net_tx_drain(PEVIO_NET_ADAPTER a);
+static VOID evio_net_poll_once(PEVIO_NET_ADAPTER a)
 {
-    PEVIO_NET_ADAPTER a = (PEVIO_NET_ADAPTER)ctx;
     UCHAR frame[2048];
     int n;
-    UINT count = 0;
-
-    if (a == NULL || !a->ready)
-        return;
-    if (InterlockedCompareExchange(&a->poll_running, 1, 0) != 0)
-        return;
 
     for (;;) {
         PNET_BUFFER_LIST nbl;
-        PVOID data;
-        ULONG len;
+        PMDL mdl;
+        UCHAR *buf;
+
         n = evio_net_hw_rx(a, frame, sizeof(frame));
         if (n <= 0)
             break;
-        if (n < 14)
+        if (n < 14 || a->packet_filter == 0)
             continue;
-        nbl = NdisAllocateNetBufferAndNetBufferList(a->RecvNblPool, 0, 0, NULL, 0, (SIZE_T)n);
-        if (nbl == NULL)
+        buf = NULL;
+        if (NdisAllocateMemoryWithTag((PVOID *)&buf, 2048, 'tvnE') != NDIS_STATUS_SUCCESS || buf == NULL)
             break;
+        RtlCopyMemory(buf, frame, (size_t)n);
+        mdl = NdisAllocateMdl(a->MiniportAdapterHandle, buf, (ULONG)n);
+        if (mdl == NULL) {
+            NdisFreeMemoryWithTag(buf, 'tvnE');
+            break;
+        }
+        nbl = NdisAllocateNetBufferAndNetBufferList(a->RecvNblPool, 0, 0, mdl, 0, (SIZE_T)n);
+        if (nbl == NULL) {
+            NdisFreeMdl(mdl);
+            NdisFreeMemoryWithTag(buf, 'tvnE');
+            break;
+        }
         nbl->SourceHandle = a->MiniportAdapterHandle;
         nbl->Status = NDIS_STATUS_SUCCESS;
-        data = NdisGetDataBuffer(nbl->FirstNetBuffer, (ULONG)n, NULL, 1, 0);
-        if (data == NULL) {
-            NdisFreeNetBufferList(nbl);
-            continue;
-        }
-        RtlCopyMemory(data, frame, (size_t)n);
         NdisMIndicateReceiveNetBufferLists(a->MiniportAdapterHandle, nbl, NDIS_DEFAULT_PORT_NUMBER, 1, 0);
-        count++;
     }
-
-    InterlockedExchange(&a->poll_running, 0);
-    (void)count;
 }
 
-/* NDIS timer function (DPC) for periodic RX polling. */
 static VOID
-evio_net_ndis_timer(PVOID s1, PVOID ctx, PVOID s2, PVOID s3)
+evio_net_poll_thread(PVOID ctx)
 {
-    (void)s1; (void)s2; (void)s3;
-    evio_net_timer_dpc((PEVIO_NET_ADAPTER)ctx);
+    PEVIO_NET_ADAPTER a = (PEVIO_NET_ADAPTER)ctx;
+    LARGE_INTEGER due;
+
+    due.QuadPart = -1000000LL; /* 100 ms: let NDIS finish Initialize */
+    KeDelayExecutionThread(KernelMode, FALSE, &due);
+    for (;;) {
+        if (InterlockedCompareExchange(&a->stop_poll, 1, 1) == 1)
+            break;
+        if (a->ready) {
+            evio_net_tx_drain(a);
+            evio_net_poll_once(a);
+        }
+        due.QuadPart = -100000LL; /* 10 ms */
+        KeDelayExecutionThread(KernelMode, FALSE, &due);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 /* ---- send path ---- */
@@ -324,7 +344,7 @@ evio_net_send_nbls(NDIS_HANDLE ctx, PNET_BUFFER_LIST nbl, NDIS_PORT_NUMBER port,
         UCHAR frame[2048];
         PVOID data;
         ULONG len;
-        int rc = -1;
+        LONG tail, next;
 
         cur->Status = NDIS_STATUS_SUCCESS;
         if (cur->FirstNetBuffer != NULL) {
@@ -333,21 +353,48 @@ evio_net_send_nbls(NDIS_HANDLE ctx, PNET_BUFFER_LIST nbl, NDIS_PORT_NUMBER port,
                 data = NdisGetDataBuffer(cur->FirstNetBuffer, len, frame, 1, 0);
                 if (data == NULL)
                     data = frame;
-                rc = evio_net_hw_tx(a, (const UCHAR *)data, len);
+                tail = a->txq_tail;
+                next = (tail + 1) & 15;
+                if (next != a->txq_head) {
+                    RtlCopyMemory(a->txq[tail], data, len);
+                    a->txq_len[tail] = len;
+                    InterlockedExchange(&a->txq_tail, next);
+                } else {
+                    cur->Status = NDIS_STATUS_FAILURE;
+                }
             }
         }
-        if (rc <= 0)
-            cur->Status = NDIS_STATUS_FAILURE;
     }
     NdisMSendNetBufferListsComplete(a->MiniportAdapterHandle, nbl, 0);
+}
+
+static VOID evio_net_tx_drain(PEVIO_NET_ADAPTER a)
+{
+    while (a->txq_head != a->txq_tail) {
+        LONG head = a->txq_head;
+        evio_net_hw_tx(a, a->txq[head], a->txq_len[head]);
+        InterlockedExchange(&a->txq_head, (head + 1) & 15);
+    }
 }
 
 static VOID
 evio_net_return_send(NDIS_HANDLE ctx, PNET_BUFFER_LIST nbl, ULONG flags)
 {
     (void)ctx;
-    (void)nbl;
     (void)flags;
+    /* Receive NBLs indicated with flags 0 come back here; free MDL + storage + NBL. */
+    while (nbl != NULL) {
+        PNET_BUFFER_LIST next = nbl->Next;
+        PMDL mdl = nbl->FirstNetBuffer ? nbl->FirstNetBuffer->MdlChain : NULL;
+        nbl->Next = NULL;
+        if (mdl != NULL) {
+            PVOID va = MmGetMdlVirtualAddress(mdl);
+            NdisFreeMdl(mdl);
+            NdisFreeMemoryWithTag(va, 'tvnE');
+        }
+        NdisFreeNetBufferList(nbl);
+        nbl = next;
+    }
 }
 
 static VOID
@@ -359,6 +406,7 @@ evio_net_cancel_send(NDIS_HANDLE ctx, PVOID cancel_id)
 
 /* ---- miniport lifecycle ---- */
 
+
 static NDIS_STATUS
 evio_net_initialize(NDIS_HANDLE miniport, NDIS_HANDLE wrapper, PNDIS_MINIPORT_INIT_PARAMETERS init)
 {
@@ -366,7 +414,6 @@ evio_net_initialize(NDIS_HANDLE miniport, NDIS_HANDLE wrapper, PNDIS_MINIPORT_IN
     NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES it_reg;
     NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES it_gen;
     NET_BUFFER_LIST_POOL_PARAMETERS pool;
-    NDIS_TIMER_CHARACTERISTICS tc;
     NDIS_STATUS st;
     (void)wrapper;
     (void)init;
@@ -391,39 +438,6 @@ evio_net_initialize(NDIS_HANDLE miniport, NDIS_HANDLE wrapper, PNDIS_MINIPORT_IN
         return st;
     }
 
-    RtlZeroMemory(&it_gen, sizeof(it_gen));
-    it_gen.Header.Type = NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES;
-    it_gen.Header.Revision = NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_1;
-    it_gen.Header.Size = NDIS_SIZEOF_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_1;
-    it_gen.Flags = 0;
-    it_gen.MediaType = NdisMedium802_3;
-    it_gen.PhysicalMediumType = NdisPhysicalMedium802_3;
-    it_gen.MtuSize = 1500;
-    it_gen.MaxXmitLinkSpeed = 1000000000ULL;
-    it_gen.XmitLinkSpeed = 1000000000ULL;
-    it_gen.MaxRcvLinkSpeed = 1000000000ULL;
-    it_gen.RcvLinkSpeed = 1000000000ULL;
-    it_gen.MediaConnectState = MediaConnectStateConnected;
-    it_gen.MediaDuplexState = MediaDuplexStateFull;
-    it_gen.LookaheadSize = 1500;
-    it_gen.MacOptions = NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND;
-    it_gen.SupportedPacketFilters = NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_MULTICAST |
-                                     NDIS_PACKET_TYPE_BROADCAST | NDIS_PACKET_TYPE_ALL_MULTICAST |
-                                     NDIS_PACKET_TYPE_PROMISCUOUS;
-    it_gen.MaxMulticastListSize = 32;
-    it_gen.MacAddressLength = 6;
-    it_gen.AccessType = NET_IF_ACCESS_BROADCAST;
-    it_gen.DirectionType = NET_IF_DIRECTION_SENDRECEIVE;
-    it_gen.ConnectionType = NET_IF_CONNECTION_DEDICATED;
-    it_gen.IfType = IF_TYPE_ETHERNET_CSMACD;
-    it_gen.IfConnectorPresent = FALSE;
-    it_gen.SupportedStatistics = NDIS_STATISTICS_XMIT_OK_SUPPORTED | NDIS_STATISTICS_RCV_OK_SUPPORTED |
-        NDIS_STATISTICS_XMIT_ERROR_SUPPORTED | NDIS_STATISTICS_RCV_ERROR_SUPPORTED;
-    it_gen.AutoNegotiationFlags = 0xFFFFFFFF;
-    st = NdisMSetMiniportAttributes(miniport, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&it_gen);
-    if (st != NDIS_STATUS_SUCCESS)
-        return st;
-
     RtlZeroMemory(&pool, sizeof(pool));
     pool.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
     pool.Header.Revision = NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
@@ -442,27 +456,56 @@ evio_net_initialize(NDIS_HANDLE miniport, NDIS_HANDLE wrapper, PNDIS_MINIPORT_IN
         a->RecvNblPool = NULL;
         return NDIS_STATUS_FAILURE;
     }
+
+    RtlZeroMemory(&it_gen, sizeof(it_gen));
+    it_gen.Header.Type = NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES;
+    it_gen.Header.Revision = NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_1;
+    it_gen.Header.Size = NDIS_SIZEOF_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_1;
+    it_gen.Flags = 0;
+    it_gen.MediaType = NdisMedium802_3;
+    it_gen.PhysicalMediumType = NdisPhysicalMedium802_3;
+    it_gen.MtuSize = 1500;
+    it_gen.MaxXmitLinkSpeed = 1000000000ULL;
+    it_gen.XmitLinkSpeed = 1000000000ULL;
+    it_gen.MaxRcvLinkSpeed = 1000000000ULL;
+    it_gen.RcvLinkSpeed = 1000000000ULL;
+    it_gen.MediaConnectState = a->link_up ? MediaConnectStateConnected : MediaConnectStateDisconnected;
+    it_gen.MediaDuplexState = MediaDuplexStateFull;
+    it_gen.LookaheadSize = 1500;
+    it_gen.MacOptions = NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND;
+    it_gen.SupportedPacketFilters = NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_MULTICAST |
+                                     NDIS_PACKET_TYPE_BROADCAST | NDIS_PACKET_TYPE_ALL_MULTICAST |
+                                     NDIS_PACKET_TYPE_PROMISCUOUS;
+    it_gen.MaxMulticastListSize = 32;
+    it_gen.MacAddressLength = 6;
+    it_gen.AccessType = NET_IF_ACCESS_BROADCAST;
+    it_gen.DirectionType = NET_IF_DIRECTION_SENDRECEIVE;
+    it_gen.ConnectionType = NET_IF_CONNECTION_DEDICATED;
+    it_gen.IfType = IF_TYPE_ETHERNET_CSMACD;
+    it_gen.IfConnectorPresent = FALSE;
+    it_gen.SupportedStatistics = NDIS_STATISTICS_XMIT_OK_SUPPORTED | NDIS_STATISTICS_RCV_OK_SUPPORTED |
+        NDIS_STATISTICS_XMIT_ERROR_SUPPORTED | NDIS_STATISTICS_RCV_ERROR_SUPPORTED;
+    it_gen.AutoNegotiationFlags = 0xFFFFFFFF;
     RtlCopyMemory(it_gen.CurrentMacAddress, a->mac, 6);
     RtlCopyMemory(it_gen.PermanentMacAddress, a->mac, 6);
-    it_gen.MediaConnectState = a->link_up ? MediaConnectStateConnected : MediaConnectStateDisconnected;
-    (void)NdisMSetMiniportAttributes(miniport, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&it_gen);
+    st = NdisMSetMiniportAttributes(miniport, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&it_gen);
+    if (st != NDIS_STATUS_SUCCESS) {
+        NdisFreeNetBufferListPool(a->RecvNblPool);
+        a->RecvNblPool = NULL;
+        return st;
+    }
 
     {
-        RtlZeroMemory(&tc, sizeof(tc));
-        tc.Header.Type = NDIS_OBJECT_TYPE_TIMER_CHARACTERISTICS;
-        tc.Header.Revision = NDIS_TIMER_CHARACTERISTICS_REVISION_1;
-        tc.Header.Size = NDIS_SIZEOF_TIMER_CHARACTERISTICS_REVISION_1;
-        tc.AllocationTag = 'tvnE';
-        tc.TimerFunction = evio_net_ndis_timer;
-        tc.FunctionContext = a;
-        st = NdisAllocateTimerObject(miniport, &tc, &a->poll_timer);
-        if (st == NDIS_STATUS_SUCCESS) {
-            a->poll_timer_allocated = TRUE;
-            {
-                LARGE_INTEGER due;
-                due.QuadPart = -200000LL; /* 20 ms relative */
-                NdisSetTimerObject(a->poll_timer, due, 20, NULL);
-            }
+        HANDLE th = NULL;
+        OBJECT_ATTRIBUTES oa;
+        InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        a->stop_poll = 0;
+        st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, &oa, NULL, NULL,
+                                  (PKSTART_ROUTINE)evio_net_poll_thread, a);
+        if (NT_SUCCESS(st)) {
+            ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, NULL, KernelMode, &a->poll_thread, NULL);
+            ZwClose(th);
+            a->poll_thread_started = TRUE;
         }
     }
     return NDIS_STATUS_SUCCESS;
@@ -473,10 +516,12 @@ evio_net_halt(NDIS_HANDLE ctx, NDIS_HALT_ACTION action)
 {
     PEVIO_NET_ADAPTER a = (PEVIO_NET_ADAPTER)ctx;
     (void)action;
-    if (a->poll_timer_allocated) {
-        NdisCancelTimerObject(a->poll_timer);
-        NdisFreeTimerObject(a->poll_timer);
-        a->poll_timer_allocated = FALSE;
+    if (a->poll_thread_started) {
+        InterlockedExchange(&a->stop_poll, 1);
+        KeWaitForSingleObject(a->poll_thread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(a->poll_thread);
+        a->poll_thread = NULL;
+        a->poll_thread_started = FALSE;
     }
     if (a->RecvNblPool != NULL) {
         NdisFreeNetBufferListPool(a->RecvNblPool);
@@ -489,22 +534,15 @@ evio_net_halt(NDIS_HANDLE ctx, NDIS_HALT_ACTION action)
 static VOID
 evio_net_pause(NDIS_HANDLE ctx, PNDIS_MINIPORT_PAUSE_PARAMETERS params)
 {
-    PEVIO_NET_ADAPTER a = (PEVIO_NET_ADAPTER)ctx;
+    (void)ctx;
     (void)params;
-    if (a->poll_timer_allocated)
-        NdisCancelTimerObject(a->poll_timer);
 }
 
 static NDIS_STATUS
 evio_net_restart(NDIS_HANDLE ctx, PNDIS_MINIPORT_RESTART_PARAMETERS params)
 {
-    PEVIO_NET_ADAPTER a = (PEVIO_NET_ADAPTER)ctx;
+    (void)ctx;
     (void)params;
-    if (a->poll_timer_allocated) {
-        LARGE_INTEGER due;
-        due.QuadPart = -200000LL;
-        NdisSetTimerObject(a->poll_timer, due, 20, NULL);
-    }
     return NDIS_STATUS_SUCCESS;
 }
 
@@ -535,6 +573,13 @@ evio_net_oid_request(NDIS_HANDLE ctx, PNDIS_OID_REQUEST req)
 }
 
 static VOID
+evio_net_cancel_oid(NDIS_HANDLE ctx, PVOID req_id)
+{
+    (void)ctx;
+    (void)req_id;
+}
+
+static VOID
 evio_net_device_pnp(NDIS_HANDLE ctx, PNET_DEVICE_PNP_EVENT ev, ULONG port)
 {
     (void)ctx; (void)ev; (void)port;
@@ -543,10 +588,8 @@ evio_net_device_pnp(NDIS_HANDLE ctx, PNET_DEVICE_PNP_EVENT ev, ULONG port)
 static VOID
 evio_net_shutdown(NDIS_HANDLE ctx, NDIS_SHUTDOWN_ACTION action)
 {
-    PEVIO_NET_ADAPTER a = (PEVIO_NET_ADAPTER)ctx;
+    (void)ctx;
     (void)action;
-    if (a->poll_timer_allocated)
-        NdisCancelTimerObject(a->poll_timer);
 }
 
 static BOOLEAN
@@ -578,45 +621,17 @@ evio_net_driver_unload(PDRIVER_OBJECT drv)
 
 static NDIS_MINIPORT_DRIVER_CHARACTERISTICS evio_net_chars;
 
-static void evio_net_log_status(const char *what, NDIS_STATUS st)
-{
-    UNICODE_STRING up;
-    OBJECT_ATTRIBUTES oa;
-    IO_STATUS_BLOCK iosb;
-    HANDLE h;
-    char buf[160];
-    int n = 0;
-    size_t l = strlen(what), k;
-    if (l > 80) l = 80;
-    for (k = 0; k < l; k++) buf[n++] = what[k];
-    buf[n++] = ' '; buf[n++] = '0'; buf[n++] = 'x';
-    for (int i = 7; i >= 0; i--) {
-        unsigned d = ((unsigned)st >> (i * 4)) & 0xf;
-        buf[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
-    }
-    buf[n++] = '\n';
-    RtlInitUnicodeString(&up, L"\\SystemRoot\\evio-net-diag.txt");
-    InitializeObjectAttributes(&oa, &up, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    if (NT_SUCCESS(ZwOpenFile(&h, GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF | FILE_SYNCHRONOUS_IO_NONALERT))) {
-        ZwWriteFile(h, NULL, NULL, NULL, &iosb, buf, (ULONG)n, NULL, NULL);
-        ZwClose(h);
-    }
-}
-
 NTSTATUS
 DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING regpath)
 {
     NDIS_STATUS st;
-    evio_net_log_status("DriverEntry enter", STATUS_SUCCESS);
-    return (NTSTATUS)0xC0000ABC;
 
     RtlZeroMemory(&evio_net_chars, sizeof(evio_net_chars));
     evio_net_chars.Header.Type = NDIS_OBJECT_TYPE_MINIPORT_DRIVER_CHARACTERISTICS;
-    evio_net_chars.Header.Revision = NDIS_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_1;
-    evio_net_chars.Header.Size = NDIS_SIZEOF_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_1;
+    evio_net_chars.Header.Revision = NDIS_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2;
+    evio_net_chars.Header.Size = NDIS_SIZEOF_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2;
     evio_net_chars.MajorNdisVersion = 6;
-    evio_net_chars.MinorNdisVersion = 0;
+    evio_net_chars.MinorNdisVersion = 30;
     evio_net_chars.MajorDriverVersion = 1;
     evio_net_chars.MinorDriverVersion = 0;
     evio_net_chars.InitializeHandlerEx = evio_net_initialize;
@@ -632,9 +647,9 @@ DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING regpath)
     evio_net_chars.ResetHandlerEx = evio_net_reset;
     evio_net_chars.DevicePnPEventNotifyHandler = evio_net_device_pnp;
     evio_net_chars.ShutdownHandlerEx = evio_net_shutdown;
+    evio_net_chars.CancelOidRequestHandler = evio_net_cancel_oid;
 
     st = NdisMRegisterMiniportDriver(driver, regpath, NULL, &evio_net_chars, &evio_net_driver_handle);
-    evio_net_log_status("NdisMRegisterMiniportDriver", st);
     if (st != NDIS_STATUS_SUCCESS)
         return st;
     return STATUS_SUCCESS;

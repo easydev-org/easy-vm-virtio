@@ -35,9 +35,14 @@ typedef struct _EVIO_NET_ADAPTER {
     volatile LONG rx_bytes;
     volatile LONG tx_errors;
     volatile LONG rx_errors;
-    NDIS_HANDLE poll_timer;
-    BOOLEAN poll_timer_allocated;
-    volatile LONG poll_running;
+    ULONG packet_filter;
+    UCHAR txq[16][2048];
+    ULONG txq_len[16];
+    volatile LONG txq_head;
+    volatile LONG txq_tail;
+    PVOID poll_thread;
+    BOOLEAN poll_thread_started;
+    volatile LONG stop_poll;
 } EVIO_NET_ADAPTER, *PEVIO_NET_ADAPTER;
 
 NTSTATUS evio_net_hw_start(PEVIO_NET_ADAPTER a, NDIS_HANDLE adapter_handle);
