@@ -295,6 +295,9 @@ public:
     NTSTATUS StopDeviceAndReleasePostDisplayOwnership(_In_  D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                                       _Out_ DXGK_DISPLAY_INFORMATION*      pDisplayInfo);
 
+    // EVIO_GPU: switch the display to the mode the host requested through EVRP SET_DISPLAY.
+    VOID RequestModeChange(UINT32 width, UINT32 height);
+
     // Must be Non-Paged
     // Call to initialize as part of bugcheck
     NTSTATUS SystemDisplayEnable(_In_  D3DDDI_VIDEO_PRESENT_TARGET_ID       TargetId,

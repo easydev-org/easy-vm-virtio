@@ -1491,13 +1491,50 @@ w_proc_kill(void *ctx, uint64_t pid)
 
 static int sEvioGpuReady = 0;
 
-/* EVRP SET_DISPLAY: the evcore self-test leaves the GPU shut down; the EvioGpu WDDM display
- * miniport (evio_gpu.sys) owns the scanout on real Windows.  For a guest where evcore itself is
- * the only virtio-gpu user (no EvioGpu 0x1050 driver bound), SET_DISPLAY re-inits the GPU, resizes
- * the scanout and keeps it alive for the host to read. */
+/* Forward EVRP SET_DISPLAY to the evio-gpu WDDM miniport (evio-gpu.sys) through its control
+ * device \??\EvioGpuCtl: the miniport advertises the requested mode as the preferred DMM mode
+ * and pulses child-connect status, so the Windows display stack commits the mode through
+ * CommitVidPn and the miniport resizes the virtio-gpu scanout to the pinned mode.  Returns 0
+ * when the miniport accepted the request. */
+static int32_t
+w_evio_gpu_ctl_resize(uint32_t width, uint32_t height)
+{
+	UNICODE_STRING sym;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	NTSTATUS st;
+	uint32_t in[2];
+
+	RtlInitUnicodeString(&sym, L"\\??\\EvioGpuCtl");
+	InitializeObjectAttributes(&oa, &sym, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	st = ZwOpenFile(&h, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb,
+	    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+	if (!NT_SUCCESS(st))
+		return -19;
+	in[0] = width;
+	in[1] = height;
+	memset(&iosb, 0, sizeof(iosb));
+	/* CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x801, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0) */
+	st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
+	    (0x22 << 16) | (0x801 << 2), in, sizeof(in), in, sizeof(in));
+	ZwClose(h);
+	if (!NT_SUCCESS(st))
+		return -19;
+	ev_report("evio-gpu: DMM mode change requested -> %ux%u\n",
+	    (unsigned)width, (unsigned)height);
+	return 0;
+}
+
+/* EVRP SET_DISPLAY: when no evio-gpu WDDM miniport is bound (evcore itself is the only
+ * virtio-gpu user, e.g. a headless guest), re-init the GPU, resize the scanout and keep it alive
+ * for the host to read. */
 static int32_t w_set_display(void *ctx, uint32_t width, uint32_t height)
 {
 	(void)ctx;
+	/* evio-gpu WDDM miniport bound: go through the Windows display stack (DMM). */
+	if (w_evio_gpu_ctl_resize(width, height) == 0)
+		return 0;
 	if (!sEvioGpuReady) {
 		struct BarMap bars;
 		memset(&bars, 0, sizeof(bars));

@@ -110,6 +110,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::RecommendMonitorModes(_In_ CONST DXGKARG_RECOMMEN
     NTSTATUS st = AddSingleMonitorMode(pRecommendMonitorModes);
     if (!NT_SUCCESS(st))
         return st;
+    if (m_Hw && m_Hw->want_w && m_Hw->want_h)
+        return st;
     {
         D3DDDI_VIDEO_PRESENT_SOURCE_ID src = FindSourceForTarget(pRecommendMonitorModes->VideoPresentTargetId, TRUE);
         UINT maxW = m_CurrentModes[src].DispInfo.Width;
@@ -134,7 +136,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::RecommendMonitorModes(_In_ CONST DXGKARG_RECOMMEN
             pMode->VideoSignalInfo.PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
             pMode->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
             pMode->Origin = D3DKMDT_MCO_DRIVER;
-            pMode->Preference = D3DKMDT_MP_PREFERRED;
+            pMode->Preference = D3DKMDT_MP_NOTPREFERRED;
             pMode->ColorBasis = D3DKMDT_CB_SRGB;
             pMode->ColorCoeffDynamicRanges.FirstChannel = 8;
             pMode->ColorCoeffDynamicRanges.SecondChannel = 8;
@@ -651,6 +653,10 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
             if (mw != m_Hw->width || mh != m_Hw->height) {
                 int32_t rrc = evio_gpu_hw_resize(m_Hw, mw, mh);
                 BDD_LOG_ERROR3("evio-gpu resize %ux%u -> %d", mw, mh, rrc);
+                if (rrc == 0) {
+                    m_Hw->want_w = 0;
+                    m_Hw->want_h = 0;
+                }
             }
             {
                 CURRENT_BDD_MODE* cm = &m_CurrentModes[pCommitVidPn->AffectedVidPnSourceId];
@@ -921,10 +927,16 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMO
         // Populate mode info with values from current mode and hard-coded values
         // Always report 32 bpp format, this will be color converted during the present if the mode is < 32bpp
         pVidPnSourceModeInfo->Type = D3DKMDT_RMT_GRAPHICS;
-        pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cx = m_CurrentModes[SourceId].DispInfo.Width;
-        pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cy = m_CurrentModes[SourceId].DispInfo.Height;
+        if (m_Hw && m_Hw->want_w && m_Hw->want_h) {
+            pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cx = m_Hw->want_w;
+            pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cy = m_Hw->want_h;
+            pVidPnSourceModeInfo->Format.Graphics.Stride = 4 * m_Hw->want_w;
+        } else {
+            pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cx = m_CurrentModes[SourceId].DispInfo.Width;
+            pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cy = m_CurrentModes[SourceId].DispInfo.Height;
+            pVidPnSourceModeInfo->Format.Graphics.Stride = m_CurrentModes[SourceId].DispInfo.Pitch;
+        }
         pVidPnSourceModeInfo->Format.Graphics.VisibleRegionSize = pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize;
-        pVidPnSourceModeInfo->Format.Graphics.Stride = m_CurrentModes[SourceId].DispInfo.Pitch;
         pVidPnSourceModeInfo->Format.Graphics.PixelFormat = gBddPixelFormats[PelFmtIdx];
         pVidPnSourceModeInfo->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
         pVidPnSourceModeInfo->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -948,6 +960,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMO
 
     UINT WidthMax = m_CurrentModes[SourceId].DispInfo.Width;
     UINT HeightMax = m_CurrentModes[SourceId].DispInfo.Height;
+
+    /* When the host requested a mode through EVRP SET_DISPLAY, only the requested mode is
+     * advertised (it was added as the current mode above); DMM is then forced to pin it. */
+    if (m_Hw && m_Hw->want_w && m_Hw->want_h)
+        return STATUS_SUCCESS;
 
     // Add all predefined EvioGpu modes (the virtio-gpu scanout can be resized by the host at any
     // time, so every mode up to 3840x2160 is a valid source mode; the current mode was added
@@ -1026,8 +1043,17 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMO
 
     pVidPnTargetModeInfo->VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
     UNREFERENCED_PARAMETER(pVidPnPinnedSourceModeInfo);
-    pVidPnTargetModeInfo->VideoSignalInfo.TotalSize.cx = m_CurrentModes[SourceId].DispInfo.Width;
-    pVidPnTargetModeInfo->VideoSignalInfo.TotalSize.cy = m_CurrentModes[SourceId].DispInfo.Height;
+    // EVIO_GPU: the target (monitor signal) mode set must also contain the mode the host
+    // requested through EVRP SET_DISPLAY, otherwise DMM cannot match the preferred monitor mode
+    // to a target mode and silently keeps the old VidPn.
+    UINT TgtW = m_CurrentModes[SourceId].DispInfo.Width;
+    UINT TgtH = m_CurrentModes[SourceId].DispInfo.Height;
+    if (m_Hw && m_Hw->want_w && m_Hw->want_h) {
+        TgtW = m_Hw->want_w;
+        TgtH = m_Hw->want_h;
+    }
+    pVidPnTargetModeInfo->VideoSignalInfo.TotalSize.cx = TgtW;
+    pVidPnTargetModeInfo->VideoSignalInfo.TotalSize.cy = TgtH;
     pVidPnTargetModeInfo->VideoSignalInfo.ActiveSize = pVidPnTargetModeInfo->VideoSignalInfo.TotalSize;
     pVidPnTargetModeInfo->VideoSignalInfo.VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     pVidPnTargetModeInfo->VideoSignalInfo.VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
@@ -1058,6 +1084,37 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMO
     }
     else
     {
+        // EVIO_GPU: also advertise every other predefined target mode so DMM can pin any mode
+        // the host requests (the virtio-gpu scanout can be resized to all of them).
+        if (m_Hw && m_Hw->want_w && m_Hw->want_h) {
+            /* Requested mode already added as the preferred one; don't advertise the old one. */
+            return STATUS_SUCCESS;
+        }
+        for (UINT ModeIndex = 0; ModeIndex < C_SampleSourceModeMax; ++ModeIndex) {
+            UINT mw = C_SampleSourceMode[ModeIndex].ModeWidth;
+            UINT mh = C_SampleSourceMode[ModeIndex].ModeHeight;
+            if ((mw == TgtW && mh == TgtH) ||
+                (mw == m_CurrentModes[SourceId].DispInfo.Width &&
+                 mh == m_CurrentModes[SourceId].DispInfo.Height))
+                continue;
+            D3DKMDT_VIDPN_TARGET_MODE* pExtra = NULL;
+            if (!NT_SUCCESS(pVidPnTargetModeSetInterface->pfnCreateNewModeInfo(hVidPnTargetModeSet, &pExtra)))
+                continue;
+            pExtra->VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
+            pExtra->VideoSignalInfo.TotalSize.cx = mw;
+            pExtra->VideoSignalInfo.TotalSize.cy = mh;
+            pExtra->VideoSignalInfo.ActiveSize = pExtra->VideoSignalInfo.TotalSize;
+            pExtra->VideoSignalInfo.VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+            pExtra->VideoSignalInfo.VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+            pExtra->VideoSignalInfo.HSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+            pExtra->VideoSignalInfo.HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+            pExtra->VideoSignalInfo.PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+            pExtra->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+            pExtra->Preference = D3DKMDT_MP_NOTPREFERRED;
+            if (!NT_SUCCESS(pVidPnTargetModeSetInterface->pfnAddMode(hVidPnTargetModeSet, pExtra))) {
+                pVidPnTargetModeSetInterface->pfnReleaseModeInfo(hVidPnTargetModeSet, pExtra);
+            }
+        }
         // If AddMode succeeded with something other than STATUS_SUCCESS treat it as such anyway when propagating up
         return STATUS_SUCCESS;
     }
@@ -1079,10 +1136,19 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMEND
 
     D3DDDI_VIDEO_PRESENT_SOURCE_ID CorrespondingSourceId = FindSourceForTarget(pRecommendMonitorModes->VideoPresentTargetId, TRUE);
 
+    // EVIO_GPU: when the host requested a mode through EVRP SET_DISPLAY, advertise it as the
+    // preferred monitor mode so DMM commits it (CommitVidPn then resizes the virtio-gpu scanout).
+    UINT PrefW = m_CurrentModes[CorrespondingSourceId].DispInfo.Width;
+    UINT PrefH = m_CurrentModes[CorrespondingSourceId].DispInfo.Height;
+    if (m_Hw && m_Hw->want_w && m_Hw->want_h) {
+        PrefW = m_Hw->want_w;
+        PrefH = m_Hw->want_h;
+    }
+
     // Since we don't know the real monitor timing information, just use the current display mode (from the POST device) with unknown frequencies
     pMonitorSourceMode->VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
-    pMonitorSourceMode->VideoSignalInfo.TotalSize.cx = m_CurrentModes[CorrespondingSourceId].DispInfo.Width;
-    pMonitorSourceMode->VideoSignalInfo.TotalSize.cy = m_CurrentModes[CorrespondingSourceId].DispInfo.Height;
+    pMonitorSourceMode->VideoSignalInfo.TotalSize.cx = PrefW;
+    pMonitorSourceMode->VideoSignalInfo.TotalSize.cy = PrefH;
     pMonitorSourceMode->VideoSignalInfo.ActiveSize = pMonitorSourceMode->VideoSignalInfo.TotalSize;
     pMonitorSourceMode->VideoSignalInfo.VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     pMonitorSourceMode->VideoSignalInfo.VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;

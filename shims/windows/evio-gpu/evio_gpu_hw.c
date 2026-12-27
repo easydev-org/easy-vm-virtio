@@ -89,6 +89,105 @@ static VOID evio_gpu_pci_write(VOID* ctx, UINT16 off, UINT8 len, UINT32 v)
                                      &v, off, len, &wrote);
 }
 
+
+#include <ntddk.h>
+
+#define EVIO_GPU_CTL_DEVICE_NAME   L"\\Device\\EvioGpuCtl"
+#define EVIO_GPU_CTL_SYMLINK_NAME  L"\\??\\EvioGpuCtl"
+/* CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800|n, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+#define EVIO_GPU_IOCTL_INFO    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define EVIO_GPU_IOCTL_RESIZE  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _EVIO_GPU_MODE {
+    UINT32 width;
+    UINT32 height;
+} EVIO_GPU_MODE;
+
+static struct EvioGpuHw* gEvioGpuCtlHw;
+
+static NTSTATUS NTAPI evio_gpu_ctl_dispatch(PDEVICE_OBJECT dev, PIRP irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR info = 0;
+
+    if (sp->MajorFunction == IRP_MJ_CREATE || sp->MajorFunction == IRP_MJ_CLOSE ||
+        sp->MajorFunction == IRP_MJ_CLEANUP) {
+        status = STATUS_SUCCESS;
+    } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL) {
+        ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
+        ULONG inlen = sp->Parameters.DeviceIoControl.InputBufferLength;
+        ULONG outlen = sp->Parameters.DeviceIoControl.OutputBufferLength;
+        if (!gEvioGpuCtlHw) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else if (code == EVIO_GPU_IOCTL_INFO && outlen >= sizeof(EVIO_GPU_MODE) &&
+                   irp->AssociatedIrp.SystemBuffer) {
+            EVIO_GPU_MODE* m = (EVIO_GPU_MODE*)irp->AssociatedIrp.SystemBuffer;
+            m->width = gEvioGpuCtlHw->width;
+            m->height = gEvioGpuCtlHw->height;
+            info = sizeof(EVIO_GPU_MODE);
+            status = STATUS_SUCCESS;
+        } else if (code == EVIO_GPU_IOCTL_RESIZE && inlen >= sizeof(EVIO_GPU_MODE) &&
+                   irp->AssociatedIrp.SystemBuffer) {
+            EVIO_GPU_MODE* m = (EVIO_GPU_MODE*)irp->AssociatedIrp.SystemBuffer;
+            UINT32 w = m->width, h = m->height;
+            if (w == 0 || h == 0 || w > 4096 || h > 4096) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                gEvioGpuCtlHw->want_w = w;
+                gEvioGpuCtlHw->want_h = h;
+                if (gEvioGpuCtlHw->mode_req_cb)
+                    gEvioGpuCtlHw->mode_req_cb(gEvioGpuCtlHw->mode_req_ctx);
+                m->width = gEvioGpuCtlHw->width;
+                m->height = gEvioGpuCtlHw->height;
+                info = sizeof(EVIO_GPU_MODE);
+                status = STATUS_SUCCESS;
+            }
+        }
+    }
+    irp->IoStatus.Status = status;
+    irp->IoStatus.Information = info;
+    IofCompleteRequest(irp, IO_NO_INCREMENT);
+    return status;
+}
+
+/* The display miniport's DRIVER_OBJECT belongs to dxgkrnl (DxgkInitializeDisplayOnlyDriver
+ * installs its own dispatch table on it).  Overwriting MajorFunction there breaks the WDDM
+ * PnP/IRP dispatch and hangs boot, so the control device lives on a separate driver object
+ * created with IoCreateDriver. */
+static NTSTATUS NTAPI evio_gpu_ctl_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING regpath)
+{
+    UNICODE_STRING devname, symname;
+    PDEVICE_OBJECT dev = NULL;
+    NTSTATUS st;
+    (VOID)regpath;
+
+    RtlInitUnicodeString(&devname, EVIO_GPU_CTL_DEVICE_NAME);
+    RtlInitUnicodeString(&symname, EVIO_GPU_CTL_SYMLINK_NAME);
+    st = IoCreateDevice(driver, 0, &devname, FILE_DEVICE_UNKNOWN, 0, FALSE, &dev);
+    if (!NT_SUCCESS(st))
+        return st;
+    dev->Flags |= DO_BUFFERED_IO;
+    dev->Flags &= ~DO_DEVICE_INITIALIZING;
+    driver->MajorFunction[IRP_MJ_CREATE] = evio_gpu_ctl_dispatch;
+    driver->MajorFunction[IRP_MJ_CLOSE] = evio_gpu_ctl_dispatch;
+    driver->MajorFunction[IRP_MJ_CLEANUP] = evio_gpu_ctl_dispatch;
+    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = evio_gpu_ctl_dispatch;
+    st = IoCreateSymbolicLink(&symname, &devname);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS IoCreateDriver(PUNICODE_STRING DriverName, PDRIVER_INITIALIZE InitializationRoutine);
+
+VOID EvioGpuCreateControlDevice(PDRIVER_OBJECT driver)
+{
+    UNICODE_STRING drvname;
+    NTSTATUS st;
+    (VOID)driver;
+    RtlInitUnicodeString(&drvname, L"\\Driver\\EvioGpuCtl");
+    st = IoCreateDriver(&drvname, evio_gpu_ctl_driver_init);
+}
+
 struct EvioGpuHw* evio_gpu_hw_create(const DXGKRNL_INTERFACE* dxgk, HANDLE dev_handle)
 {
     struct EvioGpuHw* hw;
@@ -207,6 +306,7 @@ BOOLEAN evio_gpu_hw_start(struct EvioGpuHw* hw)
     hw->height = virtio_gpu_height();
     hw->stride = virtio_gpu_stride();
     hw->started = TRUE;
+    gEvioGpuCtlHw = hw;
     DbgPrint("evio-gpu: started %ux%u stride=%u fb=%p\n", hw->width, hw->height, hw->stride,
              virtio_gpu_framebuffer());
     return TRUE;
@@ -216,6 +316,8 @@ VOID evio_gpu_hw_stop(struct EvioGpuHw* hw)
 {
     if (!hw)
         return;
+    if (gEvioGpuCtlHw == hw)
+        gEvioGpuCtlHw = NULL;
     if (hw->started) {
         virtio_gpu_shutdown();
         hw->started = FALSE;

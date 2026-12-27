@@ -310,9 +310,10 @@ BDD_HWBLT::ExecutePresentDisplayOnly(
     ctx->Mdl              = NULL;
     ctx->DisplaySource    = this;
 
-    // Alternate between synch and asynch execution, for demonstrating 
-    // that a real hardware implementation can do either
-    m_SynchExecution = !m_SynchExecution;
+    // EVIO_GPU: always present synchronously.  The virtio-gpu scanout can be resized (and the
+    // old DMA framebuffer freed) from CommitVidPn at any time; an asynchronous present worker
+    // still writing to the old framebuffer would corrupt memory / bugcheck the guest.
+    m_SynchExecution = TRUE;
 
     ctx->SynchExecution   = m_SynchExecution;
 

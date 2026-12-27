@@ -68,6 +68,9 @@ DriverEntry(
         return Status;
     }
 
+    /* Control device so evcore's EVRP SET_DISPLAY can ask the miniport to switch the display
+     * mode through the normal Windows display stack (DMM). */
+    EvioGpuCreateControlDevice(pDriverObject);
 
     return Status;
 }

@@ -39,6 +39,14 @@ struct EvioGpuHw {
     UINT32 height;
     UINT32 stride;
     BOOLEAN started;
+    /* EVRP SET_DISPLAY desired mode (0 = none). The DMM mode list advertises this mode as the
+     * preferred one and the miniport asks the display stack to switch to it via a normal
+     * monitor-connect pulse; CommitVidPn then resizes the virtio-gpu scanout to the pinned mode. */
+    UINT32 want_w;
+    UINT32 want_h;
+    /* Called (PASSIVE) after the host requested a new preferred mode. */
+    VOID (*mode_req_cb)(VOID* ctx);
+    VOID* mode_req_ctx;
 };
 
 /* PCI config access through DxgkCbReadDeviceSpace / DxgkCbWriteDeviceSpace. */
@@ -81,6 +89,7 @@ UINT32 evio_gpu_mmio_r32(VOID* ctx, size_t a) { (VOID)ctx; return *(volatile UIN
 static inline
 VOID evio_gpu_mmio_w32(VOID* ctx, size_t a, UINT32 v) { (VOID)ctx; *(volatile UINT32*)a = v; }
 
+VOID EvioGpuCreateControlDevice(PDRIVER_OBJECT driver);
 struct EvioGpuHw* evio_gpu_hw_create(const DXGKRNL_INTERFACE* dxgk, HANDLE dev_handle);
 VOID evio_gpu_hw_destroy(struct EvioGpuHw* hw);
 BOOLEAN evio_gpu_hw_start(struct EvioGpuHw* hw);
