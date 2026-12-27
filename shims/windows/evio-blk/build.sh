@@ -28,7 +28,8 @@ x86_64-w64-mingw32-gcc -c guard_thunk.c -o guard_thunk.o -ffreestanding -mno-red
 # storport.lib also carries CRT/guard objects with relocations GNU ld cannot place.
 if [ ! -f libstorport.a ]; then
 	x86_64-w64-mingw32-nm "$KM_LIB/storport.lib" 2>/dev/null \
-		| awk "/ I __imp_/ {print \$3}" | sed "s/^__imp_//" | sort -u > /tmp/storport_exports.txt
+		| awk "/ I __imp_/ {print \$3}" | sed "s/^__imp_//" | sort -u \
+		| grep -v -x KeBugCheckEx > /tmp/storport_exports.txt
 	{ echo "LIBRARY storport.sys"; echo "EXPORTS"; sed "s/^/  /" /tmp/storport_exports.txt; } > storport.def
 	x86_64-w64-mingw32-dlltool -d storport.def -l libstorport.a
 fi

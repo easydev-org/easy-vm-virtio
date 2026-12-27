@@ -16,6 +16,30 @@
 static BOOLEAN evio_blk_ctl_created;
 
 
+/* Optional COM1 trace (0x3F8) for boot diagnostics; enable with -DEVIO_BLK_TRACE. */
+#ifdef EVIO_BLK_TRACE
+static void ev_blk_trace(const char *s)
+{
+    while (*s) {
+        int guard = 20000;
+        while ((__inbyte(0x3FD) & 0x20) == 0 && --guard > 0) { }
+        __outbyte(0x3F8, (unsigned char)*s++);
+    }
+}
+static void ev_blk_trace_hex(unsigned v, int digits)
+{
+    static const char hx[] = "0123456789abcdef";
+    char b[16];
+    int i;
+    for (i = 0; i < digits; i++) b[i] = hx[(v >> ((digits - 1 - i) * 4)) & 0xf];
+    b[digits] = 0;
+    ev_blk_trace(b);
+}
+#else
+static void ev_blk_trace(const char *s) { (void)s; }
+static void ev_blk_trace_hex(unsigned v, int digits) { (void)v; (void)digits; }
+#endif
+
 /* ---- SCSI command handling ---- */
 
 static void put_be32(UCHAR *p, uint32_t v)
@@ -59,8 +83,40 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
     PUCHAR cdb;
     UCHAR op;
 
+    ev_blk_trace("evio-blk srb fn=");
+    ev_blk_trace_hex((unsigned)ev_srb_function(srb), 2);
+    ev_blk_trace("\\r\\n");
     if (ev_srb_function(srb) != SRB_FUNCTION_EXECUTE_SCSI) {
-        if (ev_srb_function(srb) == SRB_FUNCTION_RESET_BUS || ev_srb_function(srb) == SRB_FUNCTION_RESET_DEVICE) {
+        UCHAR f = ev_srb_function(srb);
+        if (f == SRB_FUNCTION_PNP) {
+            PSCSI_PNP_REQUEST_BLOCK ps = (PSCSI_PNP_REQUEST_BLOCK)srb;
+            ev_blk_trace("evio-blk PNP sub=");
+            ev_blk_trace_hex((unsigned)ps->PnPSubFunction, 2);
+            ev_blk_trace(" action=");
+            ev_blk_trace_hex((unsigned)ps->PnPAction, 8);
+            ev_blk_trace(" dlen=");
+            ev_blk_trace_hex((unsigned)ps->DataTransferLength, 8);
+            ev_blk_trace("\\r\\n");
+            if (ps->PnPAction == StorQueryCapabilities && ps->DataBuffer && ps->DataTransferLength >= sizeof(STOR_DEVICE_CAPABILITIES)) {
+                STOR_DEVICE_CAPABILITIES *cap = (STOR_DEVICE_CAPABILITIES *)ps->DataBuffer;
+                memset(cap, 0, sizeof(*cap));
+                cap->Version = 0;
+                cap->Removable = 1;
+                cap->SurpriseRemovalOK = 1;
+                ps->DataTransferLength = sizeof(STOR_DEVICE_CAPABILITIES);
+            }
+            srb->SrbStatus = SRB_STATUS_SUCCESS;
+            StorPortNotification(RequestComplete, a->StorExt, srb);
+            ev_blk_trace("evio-blk PNP completed\\r\\n");
+            return TRUE;
+        }
+        if (f == SRB_FUNCTION_RESET_BUS || f == SRB_FUNCTION_RESET_DEVICE ||
+            f == SRB_FUNCTION_POWER ||
+            f == SRB_FUNCTION_QUIESCE_DEVICE || f == SRB_FUNCTION_REMOVE_DEVICE ||
+            f == SRB_FUNCTION_FLUSH || f == SRB_FUNCTION_SHUTDOWN ||
+            f == SRB_FUNCTION_FLUSH_QUEUE || f == SRB_FUNCTION_LOCK_QUEUE ||
+            f == SRB_FUNCTION_UNLOCK_QUEUE || f == SRB_FUNCTION_ABORT_COMMAND ||
+            f == SRB_FUNCTION_TERMINATE_IO || f == SRB_FUNCTION_RESET_LOGICAL_UNIT) {
             srb->SrbStatus = SRB_STATUS_SUCCESS;
             StorPortNotification(RequestComplete, a->StorExt, srb);
             return TRUE;
@@ -70,9 +126,18 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         return TRUE;
     }
 
+    ev_blk_trace("evio-blk startio fn=");
+    ev_blk_trace_hex((unsigned)ev_srb_function(srb), 2);
+    ev_blk_trace(" lun=");
+    ev_blk_trace_hex((unsigned)srb->Lun, 2);
+    ev_blk_trace("\\r\\n");
     if (srb->CdbLength == 0)
         srb->CdbLength = 10;
     cdb = srb->Cdb;
+    ev_blk_trace("evio-blk startio op=");
+    ev_blk_trace_hex((unsigned)cdb[0], 2);
+    ev_blk_trace(" ready=");
+    ev_blk_trace(a->ready ? "1\\r\\n" : "0\\r\\n");
     /* Full opcode: READ/WRITE(10) are 0x28/0x2A, READ16/WRITE16 0x88/0x8A, REPORT LUNS 0xA0.
      * Masking with 0x1f (group-code bits) mis-dispatched them to the wrong handlers. */
     op = (UCHAR)cdb[0];
@@ -312,29 +377,43 @@ static ULONG sBus, sSlot;
 static BOOLEAN evio_blk_hw_initialize(PVOID DeviceExtension)
 {
     PEVIO_BLK_ADAPTER a = (PEVIO_BLK_ADAPTER)DeviceExtension;
+    ev_blk_trace("evio-blk hw_initialize\\r\\n");
     if (!NT_SUCCESS(evio_blk_hw_start(a, DeviceExtension, sBus, sSlot)))
         return FALSE;
-    /* NOTE: the control device is created from DriverEntry once the port driver is up; creating
-     * it inside HwInitialize can deadlock boot. */
+    /* Create the control device (\\Device\\EvioBlkCtl) once the adapter is really initialised
+     * (HwInitialize runs at PASSIVE_LEVEL); it lives on its own driver object via IoCreateDriver. */
+    if (!evio_blk_ctl_created) {
+        evio_blk_ctl_created = 1;
+        evio_blk_ctl_create(NULL);
+    }
     return TRUE;
 }
 
 static BOOLEAN evio_blk_hw_startio(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 {
-    return evio_blk_startio((PEVIO_BLK_ADAPTER)DeviceExtension, Srb);
+    PEVIO_BLK_ADAPTER a = (PEVIO_BLK_ADAPTER)DeviceExtension;
+    ev_blk_trace("evio-blk startio\\r\\n");
+    /* StorPort can send SRB_FUNCTION_PNP through HwStartIo before HwInitialize runs (e.g. on
+     * first boot after installing a new boot-start driver). StorPortNotification(RequestComplete)
+     * needs a valid HwDeviceExtension, so bind it here before completing any SRB. */
+    if (a)
+        a->StorExt = DeviceExtension;
+    return evio_blk_startio(a, Srb);
 }
 
 static BOOLEAN evio_blk_hw_reset_bus(PVOID DeviceExtension, ULONG PathId)
 {
     (void)DeviceExtension; (void)PathId;
+    ev_blk_trace("evio-blk reset_bus\\r\\n");
     return TRUE;
 }
 
-static VOID evio_blk_hw_dma_started(PVOID DeviceExtension) { (void)DeviceExtension; }
+static VOID evio_blk_hw_dma_started(PVOID DeviceExtension) { (void)DeviceExtension; ev_blk_trace("evio-blk dma_started\\r\\n"); }
 
 static BOOLEAN evio_blk_hw_adapter_state(PVOID DeviceExtension, PVOID Context, BOOLEAN SaveState)
 {
     (void)DeviceExtension; (void)Context; (void)SaveState;
+    ev_blk_trace("evio-blk adapter_state\\r\\n");
     return TRUE;
 }
 
@@ -344,23 +423,31 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
     ULONG vid = 0;
     ULONG bus, slot;
     (void)HwContext; (void)BusInformation; (void)ArgumentString; (void)Reserved3;
+    ev_blk_trace("evio-blk find_adapter\\r\\n");
 
     bus = ConfigInfo->SystemIoBusNumber;
     slot = ConfigInfo->SlotNumber;
     sBus = bus;
     sSlot = slot;
-    vid = StorPortGetBusData(DeviceExtension, PCIConfiguration, bus, slot, NULL, 0);
-    /* StorPortGetBusData returns the vendor/device id in the low 32 bits when Buffer is NULL
-     * on some stacks; more portably read the first 4 bytes of config space. */
     {
         UCHAR c4[4] = {0, 0, 0, 0};
         StorPortGetBusData(DeviceExtension, PCIConfiguration, bus, slot, c4, 4);
         vid = (ULONG)c4[0] | ((ULONG)c4[1] << 8) | ((ULONG)c4[2] << 16) | ((ULONG)c4[3] << 24);
     }
+    ev_blk_trace("evio-blk find_adapter vid=");
+    ev_blk_trace_hex(vid, 8);
+    ev_blk_trace("\\r\\n");
     if ((vid & 0xffff) != EVIO_BLK_VENDOR_ID || ((vid >> 16) & 0xffff) != EVIO_BLK_DEVICE_ID)
         return SP_RETURN_NOT_FOUND;
 
     ConfigInfo->AdapterInterfaceType = PCIBus;
+    /* These fields are validated by StorPort after HwFindAdapter returns; leaving Master or
+     * ScatterGather FALSE makes StorPort tear the adapter down (StorRemoveDevice before
+     * HwInitialize) even when HwFindAdapter returned SP_RETURN_FOUND. */
+    ConfigInfo->Master = TRUE;
+    ConfigInfo->ScatterGather = TRUE;
+    ConfigInfo->CachesData = TRUE;
+    ConfigInfo->WmiDataProvider = FALSE;
     ConfigInfo->MaximumTransferLength = 0x100000; /* 1 MiB per SRB; core chunks in StartIo */
     ConfigInfo->NumberOfPhysicalBreaks = 0x20;
     ConfigInfo->AlignmentMask = 0;
@@ -372,6 +459,7 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
     ConfigInfo->MultipleRequestPerLu = FALSE;
     ConfigInfo->ReceiveEvent = FALSE;
     ConfigInfo->MaximumNumberOfTargets = 1;
+    ConfigInfo->MaximumNumberOfLogicalUnits = 1;
     ConfigInfo->NumberOfBuses = 1;
     ConfigInfo->InitiatorBusId[0] = 7;
     ConfigInfo->SrbType = SRB_TYPE_SCSI_REQUEST_BLOCK;
@@ -379,9 +467,10 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
     ConfigInfo->DeviceExtensionSize = sizeof(EVIO_BLK_ADAPTER);
     ConfigInfo->SpecificLuExtensionSize = 0;
     ConfigInfo->SrbExtensionSize = 0;
-    ConfigInfo->Dma64BitAddresses = 0;
+    ConfigInfo->Dma64BitAddresses = SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED;
     ConfigInfo->VirtualDevice = FALSE;
     ConfigInfo->SynchronizationModel = StorSynchronizeHalfDuplex;
+    ev_blk_trace("evio-blk find_adapter FOUND returning\\r\\n");
     return SP_RETURN_FOUND;
 }
 
@@ -390,6 +479,9 @@ static SCSI_ADAPTER_CONTROL_STATUS evio_blk_hw_adapter_control(PVOID DeviceExten
 {
     PEVIO_BLK_ADAPTER a = (PEVIO_BLK_ADAPTER)DeviceExtension;
     (void)Parameters;
+    ev_blk_trace("evio-blk adapter_control ct=");
+    ev_blk_trace_hex((unsigned)ControlType, 8);
+    ev_blk_trace("\\r\\n");
     switch (ControlType) {
     case ScsiStopAdapter:
         evio_blk_hw_stop(a);
@@ -417,6 +509,7 @@ static SCSI_ADAPTER_CONTROL_STATUS evio_blk_hw_adapter_control(PVOID DeviceExten
 
 static VOID evio_blk_hw_free_resources(PVOID DeviceExtension)
 {
+    ev_blk_trace("evio-blk free_resources\\r\\n");
     evio_blk_hw_stop((PEVIO_BLK_ADAPTER)DeviceExtension);
 }
 
@@ -448,10 +541,10 @@ NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     init.HwAdapterControl = evio_blk_hw_adapter_control;
     init.HwFreeAdapterResources = evio_blk_hw_free_resources;
 
+    ev_blk_trace("evio-blk DriverEntry\\r\\n");
     len = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
-    /* Create the control device (\\Device\\EvioBlkCtl) after StorPortInitialize so the port
-     * driver is already initialised; it lives on its own driver object via IoCreateDriver. */
-    if (NT_SUCCESS((NTSTATUS)len))
-        evio_blk_ctl_create(DriverObject);
+    ev_blk_trace("evio-blk StorPortInitialize ret=");
+    ev_blk_trace_hex((unsigned)len, 8);
+    ev_blk_trace("\r\n");
     return (NTSTATUS)len;
 }
