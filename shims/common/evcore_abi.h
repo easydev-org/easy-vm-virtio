@@ -133,6 +133,9 @@ extern uint64_t virtio_blk_features_inst(int32_t inst);
 extern int32_t virtio_blk_read_inst(int32_t inst, uint64_t sector, uint8_t *buf, size_t len);
 extern int32_t virtio_blk_write_inst(int32_t inst, uint64_t sector, const uint8_t *buf, size_t len);
 extern int32_t virtio_blk_flush_inst(int32_t inst);
+extern int32_t virtio_blk_read_vol_inst(int32_t inst, uint32_t vol, uint64_t sector, uint8_t *buf, size_t len);
+extern int32_t virtio_blk_write_vol_inst(int32_t inst, uint32_t vol, uint64_t sector, const uint8_t *buf, size_t len);
+extern int32_t virtio_blk_flush_vol_inst(int32_t inst, uint32_t vol);
 extern uint8_t virtio_blk_last_status_inst(int32_t inst);
 extern void virtio_blk_shutdown_inst(int32_t inst);
 

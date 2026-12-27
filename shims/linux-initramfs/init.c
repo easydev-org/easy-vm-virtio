@@ -546,6 +546,15 @@ static int cmdline_has(const char *cb, const char *key) {
     }
     return 0;
 }
+static volatile int g_vol_added = -1;
+static volatile int g_vol_removed = -1;
+static int32_t vol_cb(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add)
+{
+    (void)sectors; (void)read_only;
+    if (add) g_vol_added = (int)volume; else g_vol_removed = (int)volume;
+    return 0;
+}
+
 int main(void) {
     mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
     mount("proc", "/proc", "proc", 0, 0);
@@ -1004,6 +1013,100 @@ int main(void) {
         if (cfd >= 0) {
             char cb[512]; ssize_t cn = read(cfd, cb, sizeof(cb) - 1); close(cfd);
             if (cn > 0) { cb[cn] = 0; if (cmdline_has(cb, "rpc_evio=1")) rpc_evio = 1; }
+        }
+    }
+    {
+        int vfd = open("/proc/cmdline", O_RDONLY);
+        if (vfd >= 0) {
+            char cb[512]; ssize_t cn = read(vfd, cb, sizeof(cb) - 1); close(vfd);
+            if (cn > 0 && cmdline_has(cb, "vol_e2e=1")) {
+                struct BarMap bblk;
+                int binst;
+                /* 1. virtio-blk controller (0x1042) */
+                if (pci_open(0x1042) < 0) { console_write("SHIM: vol_e2e no blk\n"); goto done; }
+                {
+                    const char *b = strrchr(pci_dir, '/');
+                    if (b) pci_unbind(b + 1);
+                }
+                {
+                    uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                    h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                }
+                for (int i = 0; i < 6; i++) bblk.bases[i] = pci_bar_base[i];
+                binst = virtio_blk_alloc_inst();
+                if (binst < 0 || virtio_blk_init_pci_inst(binst, &HAL, &bblk) != 0) {
+                    console_write("SHIM: vol_e2e blk init fail\n"); goto done;
+                }
+                {
+                    uint8_t buf[64]; memset(buf, 0, sizeof(buf));
+                    int n = virtio_blk_read_vol_inst(binst, 0, 0, buf, 64);
+                    char l[128]; char *q = l;
+                    q = app(q, "SHIM: vol_e2e blk0 read="); q = fmt_u64(q, (unsigned long long)(n < 0 ? 0 : n));
+                    q = app(q, "\n"); *q = 0; console_write(l);
+                }
+                /* 2. evio-channel (0x106a): channel 1 EVRP stream + channel 0 control plane */
+                if (pci_open(0x106a) < 0) { console_write("SHIM: vol_e2e no evio-channel\n"); goto done; }
+                {
+                    const char *b = strrchr(pci_dir, '/');
+                    if (b) pci_unbind(b + 1);
+                }
+                {
+                    uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                    h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                }
+                struct BarMap bev;
+                for (int i = 0; i < 6; i++) bev.bases[i] = pci_bar_base[i];
+                if (evio_channel_init_pci(&HAL, &bev) != 0) { console_write("SHIM: vol_e2e evio init fail\n"); goto done; }
+                evio_channel_connect(1);
+                for (int i = 0; i < 2000; i++) {
+                    evio_channel_poll();
+                    if (evio_channel_state() == 2) break;
+                    usleep(1000);
+                }
+                if (evio_channel_state() != 2) { console_write("SHIM: vol_e2e evio connect fail\n"); goto done; }
+                evio_ctrl_set_hotplug(vol_cb, NULL);
+                {
+                    int32_t crc = evio_ctrl_init(NULL, NULL);
+                    char l[128]; char *q = l;
+                    q = app(q, "SHIM: vol_e2e ctrl init="); q = fmt_u64(q, (unsigned long long)(crc < 0 ? 0 : crc));
+                    q = app(q, " neg="); q = fmt_u64(q, (unsigned long long)evio_ctrl_negotiated());
+                    q = app(q, "\n"); *q = 0; console_write(l);
+                }
+                console_write("SHIM: vol_e2e READY\n");
+                {
+                    int read_done = 0;
+                    for (int i = 0; i < 30000; i++) {
+                        evio_channel_poll();
+                        if (!read_done && g_vol_added > 0) {
+                            uint8_t buf[64]; memset(buf, 0, sizeof(buf));
+                            int n = virtio_blk_read_vol_inst(binst, (uint32_t)g_vol_added, 0, buf, 64);
+                            char l[160]; char *q = l;
+                            q = app(q, "SHIM: vol_e2e volume="); q = fmt_u64(q, (unsigned long long)g_vol_added);
+                            q = app(q, " read="); q = fmt_u64(q, (unsigned long long)(n < 0 ? 0 : n));
+                            q = app(q, " data="); for (int k = 0; k < 26 && k < (n > 0 ? n : 0); k++) *q++ = (char)buf[k];
+                            q = app(q, "\n"); *q = 0; console_write(l);
+                            if (n >= 26 && memcmp(buf, "EVIO-VOLUME-EXTRA-PAYLOAD", 26) == 0)
+                                console_write("SHIM: VOL_E2E PASS\n");
+                            else
+                                console_write("SHIM: VOL_E2E FAIL (data)\n");
+                            read_done = 1;
+                        }
+                        if (read_done && g_vol_removed == g_vol_added) {
+                            uint8_t buf[64]; memset(buf, 0, sizeof(buf));
+                            int n = virtio_blk_read_vol_inst(binst, (uint32_t)g_vol_added, 0, buf, 64);
+                            char l[128]; char *q = l;
+                            q = app(q, "SHIM: vol_e2e removed="); q = fmt_u64(q, (unsigned long long)g_vol_removed);
+                            q = app(q, " read_after_remove="); q = fmt_u64(q, (unsigned long long)(n < 0 ? 0 : n));
+                            q = app(q, "\n"); *q = 0; console_write(l);
+                            console_write(n < 0 ? "SHIM: VOL_REMOVE_E2E PASS\n" : "SHIM: VOL_REMOVE_E2E FAIL\n");
+                            break;
+                        }
+                        usleep(1000);
+                    }
+                }
+                evio_channel_shutdown();
+                goto done;
+            }
         }
     }
     if (rpc_evio) {

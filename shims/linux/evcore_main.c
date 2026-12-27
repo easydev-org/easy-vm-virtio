@@ -848,23 +848,41 @@ static int evcore_thread(void *arg)
 
 #define EVIO_BLK_MAX_SGL 32
 
+#define EVIO_BLK_MAX_VOLS 8
+
+struct evio_blk_dev;
+
+/* One evio-blk volume: volume 0 is the default disk of the controller, volumes 1..N are
+ * hot-added via evio-channel VOLUME_ADD/REMOVE (Phase G). Each volume owns its gendisk and
+ * blk-mq tag set; requests carry the volume id in the virtio-blk request header `reserved`
+ * field (virtio_blk_{read,write,flush}_vol_inst). */
+struct evio_blk_vol {
+	struct evio_blk_dev *dev;
+	u32 id;
+	bool read_only;
+	struct blk_mq_tag_set tag_set;
+	struct gendisk *disk;
+};
+
 struct evio_blk_dev {
 	struct pci_dev *pdev;
 	void __iomem *bar_va[EVCORE_BARS];
 	int bars_requested;
 	struct HalTable hal;
 	struct evcore_hal_ctx hctx;
-	struct blk_mq_tag_set tag_set;
-	struct gendisk *disk;
+	struct evio_blk_vol *vols[EVIO_BLK_MAX_VOLS];
 	int inst;
 	int inited;
 };
+
+static struct evio_blk_dev *evio_blk_active;
 
 static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 				   const struct blk_mq_queue_data *bd)
 {
 	struct request *rq = bd->rq;
-	struct evio_blk_dev *d = hctx->queue->queuedata;
+	struct evio_blk_vol *v = hctx->queue->queuedata;
+	struct evio_blk_dev *d = v ? v->dev : NULL;
 	struct req_iterator iter;
 	struct bio_vec bv;
 	sector_t pos = blk_rq_pos(rq);
@@ -872,21 +890,25 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 	blk_status_t st = BLK_STS_OK;
 	int rc;
 
-	if (!d || !d->inited)
+	if (!d || !v || !d->inited)
 		return BLK_STS_IOERR;
+	if (v->read_only && req_op(rq) == REQ_OP_WRITE) {
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+		return BLK_STS_OK;
+	}
 	blk_mq_start_request(rq);
 	switch (req_op(rq)) {
 	case REQ_OP_READ:
 	case REQ_OP_WRITE:
 		rq_for_each_segment(bv, rq, iter) {
-			void *v = bvec_virt(&bv);
+			void *buf = bvec_virt(&bv);
 			if (req_op(rq) == REQ_OP_READ)
-				rc = virtio_blk_read_inst(d->inst, sector >> 9, v, bv.bv_len);
+				rc = virtio_blk_read_vol_inst(d->inst, v->id, sector >> 9, buf, bv.bv_len);
 			else
-				rc = virtio_blk_write_inst(d->inst, sector >> 9, v, bv.bv_len);
+				rc = virtio_blk_write_vol_inst(d->inst, v->id, sector >> 9, buf, bv.bv_len);
 			if (rc < 0) {
-				pr_err("evio-blk: op=%d sec=%llu len=%u rc=%d\n",
-				       req_op(rq), (unsigned long long)(sector >> 9),
+				pr_err("evio-blk: vol=%u op=%d sec=%llu len=%u rc=%d\n",
+				       v->id, req_op(rq), (unsigned long long)(sector >> 9),
 				       (unsigned)bv.bv_len, rc);
 				st = BLK_STS_IOERR;
 				break;
@@ -895,7 +917,7 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 		}
 		break;
 	case REQ_OP_FLUSH:
-		rc = virtio_blk_flush_inst(d->inst);
+		rc = virtio_blk_flush_vol_inst(d->inst, v->id);
 		if (rc < 0)
 			st = BLK_STS_IOERR;
 		break;
@@ -963,6 +985,121 @@ static void evio_blk_unmap_bars(struct evio_blk_dev *d)
 	d->bars_requested = 0;
 }
 
+/* Create one gendisk for evio volume `id` (0 = default, 1..N hot-added). */
+static struct evio_blk_vol *evio_blk_vol_create(struct evio_blk_dev *d, u32 id,
+						u64 sectors, bool read_only, u32 blk_size)
+{
+	struct evio_blk_vol *v;
+	int rc;
+
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return NULL;
+	v->dev = d;
+	v->id = id;
+	v->read_only = read_only;
+	memset(&v->tag_set, 0, sizeof(v->tag_set));
+	v->tag_set.ops = &evio_blk_mq_ops;
+	v->tag_set.nr_hw_queues = 1;
+	v->tag_set.queue_depth = 16;
+	v->tag_set.numa_node = NUMA_NO_NODE;
+	v->tag_set.flags = BLK_MQ_F_BLOCKING;
+	v->tag_set.driver_data = d;
+	rc = blk_mq_alloc_tag_set(&v->tag_set);
+	if (rc)
+		goto err_free;
+	v->disk = blk_mq_alloc_disk(&v->tag_set, NULL, v);
+	if (IS_ERR(v->disk)) {
+		v->disk = NULL;
+		goto err_tag;
+	}
+	v->disk->major = 0;
+	v->disk->first_minor = 0;
+	v->disk->minors = 0;
+	v->disk->fops = &evio_blk_fops;
+	v->disk->private_data = v;
+	if (id == 0)
+		snprintf(v->disk->disk_name, DISK_NAME_LEN, "evio-blk%d", d->inst);
+	else
+		snprintf(v->disk->disk_name, DISK_NAME_LEN, "evio-blk%u", d->inst * 16 + id);
+	if (blk_size >= 512) {
+		struct queue_limits lim = queue_limits_start_update(v->disk->queue);
+		lim.logical_block_size = blk_size;
+		lim.physical_block_size = blk_size;
+		if (blk_size > 512)
+			lim.io_min = blk_size;
+		rc = queue_limits_commit_update(v->disk->queue, &lim);
+		if (rc)
+			goto err_disk;
+	}
+	set_capacity(v->disk, sectors);
+	if (read_only)
+		set_disk_ro(v->disk, 1);
+	rc = add_disk(v->disk);
+	if (rc)
+		goto err_disk;
+	return v;
+err_disk:
+	put_disk(v->disk);
+	v->disk = NULL;
+err_tag:
+	blk_mq_free_tag_set(&v->tag_set);
+err_free:
+	kfree(v);
+	return NULL;
+}
+
+static void evio_blk_vol_destroy(struct evio_blk_vol *v)
+{
+	if (!v)
+		return;
+	if (v->disk) {
+		del_gendisk(v->disk);
+		put_disk(v->disk);
+		v->disk = NULL;
+	}
+	blk_mq_free_tag_set(&v->tag_set);
+	kfree(v);
+}
+
+/* Phase G: evio-channel control-plane callback for VOLUME_ADD / VOLUME_REMOVE. Adds or removes
+ * an extra volume gendisk on the stable virtio-blk controller (id 0 = default disk). */
+static int32_t evio_blk_ctrl_volume(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add)
+{
+	struct evio_blk_dev *d = evio_blk_active;
+	struct evio_blk_vol *v;
+	int i;
+
+	if (!d || !d->inited)
+		return -19;
+	if (volume == 0 || volume >= EVIO_BLK_MAX_VOLS)
+		return -22;
+	if (add) {
+		for (i = 0; i < EVIO_BLK_MAX_VOLS; i++)
+			if (d->vols[i] && d->vols[i]->id == volume)
+				return -17; /* EEXIST */
+		if (sectors == 0)
+			return -22;
+		v = evio_blk_vol_create(d, volume, sectors, read_only != 0,
+					virtio_blk_block_size_inst(d->inst));
+		if (!v)
+			return -12;
+		d->vols[volume] = v;
+		pr_info("evio-blk: VOLUME_ADD id=%u sectors=%llu ro=%u -> /dev/%s\n",
+			volume, (unsigned long long)sectors, (unsigned)read_only,
+			v->disk->disk_name);
+		return 0;
+	}
+	v = d->vols[volume];
+	if (!v)
+		return -2; /* ENOENT */
+	d->vols[volume] = NULL;
+	pr_info("evio-blk: VOLUME_REMOVE id=%u (/dev/%s)\n", volume,
+		v->disk ? v->disk->disk_name : "?");
+	evio_blk_vol_destroy(v);
+	return 0;
+}
+
 static int evio_blk_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct evio_blk_dev *d;
@@ -1025,59 +1162,19 @@ static int evio_blk_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		rc = -ENODEV;
 		goto err_blk;
 	}
-
-	memset(&d->tag_set, 0, sizeof(d->tag_set));
-	d->tag_set.ops = &evio_blk_mq_ops;
-	d->tag_set.nr_hw_queues = 1;
-	d->tag_set.queue_depth = 16;
-	d->tag_set.numa_node = NUMA_NO_NODE;
-	d->tag_set.flags = BLK_MQ_F_BLOCKING;
-	d->tag_set.driver_data = d;
-	d->tag_set.cmd_size = 0;
-	rc = blk_mq_alloc_tag_set(&d->tag_set);
-	if (rc)
-		goto err_blk;
-	d->disk = blk_mq_alloc_disk(&d->tag_set, NULL, d);
-	if (IS_ERR(d->disk)) {
-		rc = PTR_ERR(d->disk);
-		d->disk = NULL;
-		goto err_tag;
-	}
-	d->disk->major = 0;
-	d->disk->first_minor = 0;
-	d->disk->minors = 0;
-	d->disk->fops = &evio_blk_fops;
-	d->disk->private_data = d;
-	strscpy(d->disk->disk_name, "evio-blk", DISK_NAME_LEN);
-	/* give each instance a stable suffix */
-	snprintf(d->disk->disk_name, DISK_NAME_LEN, "evio-blk%d", inst);
-	{
-		struct queue_limits lim = queue_limits_start_update(d->disk->queue);
-		lim.logical_block_size = bs;
-		lim.physical_block_size = bs;
-		if (bs > 512)
-			lim.io_min = bs;
-		rc = queue_limits_commit_update(d->disk->queue, &lim);
-		if (rc)
-			goto err_disk;
-	}
-	set_capacity(d->disk, cap);
 	d->inited = 1;
-	rc = add_disk(d->disk);
-	if (rc) {
+	d->vols[0] = evio_blk_vol_create(d, 0, cap, false, bs);
+	if (!d->vols[0]) {
 		d->inited = 0;
-		goto err_disk;
+		rc = -ENOMEM;
+		goto err_blk;
 	}
+	evio_blk_active = d;
 	dev_set_drvdata(&pdev->dev, d);
 	dev_info(&pdev->dev, "virtio-blk /dev/%s cap=%llu bs=%u inst=%d\n",
-		 d->disk->disk_name, (unsigned long long)cap, bs, inst);
+		 d->vols[0]->disk->disk_name, (unsigned long long)cap, bs, inst);
 	return 0;
 
-err_disk:
-	put_disk(d->disk);
-	d->disk = NULL;
-err_tag:
-	blk_mq_free_tag_set(&d->tag_set);
 err_blk:
 	if (d->inst >= 0) {
 		virtio_blk_shutdown_inst(d->inst);
@@ -1096,16 +1193,19 @@ err_free:
 static void evio_blk_remove(struct pci_dev *pdev)
 {
 	struct evio_blk_dev *d = dev_get_drvdata(&pdev->dev);
+	int i;
 
 	if (!d)
 		return;
 	d->inited = 0;
-	if (d->disk) {
-		del_gendisk(d->disk);
-		put_disk(d->disk);
-		d->disk = NULL;
+	if (evio_blk_active == d)
+		evio_blk_active = NULL;
+	for (i = 0; i < EVIO_BLK_MAX_VOLS; i++) {
+		if (d->vols[i]) {
+			evio_blk_vol_destroy(d->vols[i]);
+			d->vols[i] = NULL;
+		}
 	}
-	blk_mq_free_tag_set(&d->tag_set);
 	if (d->inst >= 0) {
 		virtio_blk_shutdown_inst(d->inst);
 		d->inst = -1;
@@ -1545,6 +1645,7 @@ static int evio_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	{
 		int32_t crc = evio_ctrl_init(NULL, NULL);
+		evio_ctrl_set_hotplug(evio_blk_ctrl_volume, NULL);
 		dev_info(&pdev->dev, "evio-ctrl: init=%d negotiated=%d caps=%x\n",
 		    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 	}
