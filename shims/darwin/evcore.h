@@ -10,6 +10,10 @@
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/audio/IOAudioDevice.h>
+#include <IOKit/audio/IOAudioEngine.h>
+#include <IOKit/audio/IOAudioStream.h>
+#include <IOKit/audio/IOAudioTypes.h>
 
 struct EvHalCtx;
 struct HalTable;
@@ -179,6 +183,55 @@ private:
 	uint64_t *fBandHash;
 	uint8_t *fBandDirty;
 	uint32_t fBandCount;
+};
+
+
+/* virtio-snd: IOAudioDevice/IOAudioEngine bound to 1af4:1059. */
+class EvAudioEngine : public IOAudioEngine {
+	OSDeclareDefaultStructors(EvAudioEngine)
+public:
+	virtual bool init(OSDictionary *properties) APPLE_KEXT_OVERRIDE;
+	virtual bool initHardware(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void free() APPLE_KEXT_OVERRIDE;
+	virtual IOReturn performAudioEngineStart() APPLE_KEXT_OVERRIDE;
+	virtual IOReturn performAudioEngineStop() APPLE_KEXT_OVERRIDE;
+	virtual UInt32 getCurrentSampleFrame() APPLE_KEXT_OVERRIDE;
+	virtual IOReturn clipOutputSamples(const void *mixBuf, void *sampleBuf,
+	    UInt32 firstSampleFrame, UInt32 numSampleFrames,
+	    const IOAudioStreamFormat *streamFormat, IOAudioStream *audioStream) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn performFormatChange(IOAudioStream *audioStream,
+	    const IOAudioStreamFormat *newFormat,
+	    const IOAudioStreamFormatExtension *formatExtension,
+	    const IOAudioSampleRate *newSampleRate) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn performFormatChange(IOAudioStream *audioStream,
+	    const IOAudioStreamFormat *newFormat,
+	    const IOAudioSampleRate *newSampleRate) APPLE_KEXT_OVERRIDE;
+	void pollLoop();
+	volatile bool fStop;
+	volatile bool fRunning;
+	thread_t fThread;
+	IOAudioStream *fStream;
+	void *fSampleBuf;
+	UInt32 fSampleBufBytes;
+	UInt32 fSampleFrames;
+	UInt32 fPeriodFrames;
+	volatile UInt32 fCurrentFrame;
+	UInt32 fStreamId;
+	bool fStarted;
+};
+
+class EvAudioDevice : public IOAudioDevice {
+	OSDeclareDefaultStructors(EvAudioDevice)
+public:
+	virtual bool init(OSDictionary *properties) APPLE_KEXT_OVERRIDE;
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void free() APPLE_KEXT_OVERRIDE;
+	virtual bool initHardware(IOService *provider) APPLE_KEXT_OVERRIDE;
+	EvAudioEngine *fEngine;
+	EvHalCtx *fCtx;
+	UInt32 fStreamId;
+	bool fRunning;
 };
 
 #endif

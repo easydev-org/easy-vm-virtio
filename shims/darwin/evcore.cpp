@@ -2315,6 +2315,341 @@ static void ev_balloon_thread(void *arg, wait_result_t)
 }
 
 #undef super
+#define super IOAudioEngine
+OSDefineMetaClassAndStructors(EvAudioEngine, IOAudioEngine)
+
+bool EvAudioEngine::init(OSDictionary *properties)
+{
+	if (!super::init(properties))
+		return false;
+	fStop = false;
+	fRunning = false;
+	fThread = NULL;
+	fStream = NULL;
+	fSampleBuf = NULL;
+	fSampleBufBytes = 0;
+	fSampleFrames = 0;
+	fPeriodFrames = 0;
+	fCurrentFrame = 0;
+	fStreamId = 0;
+	fStarted = false;
+	return true;
+}
+
+static void evaudio_poll_thread(void *arg, wait_result_t)
+{
+	EvAudioEngine *e = (EvAudioEngine *)arg;
+	uint8_t *period = (uint8_t *)IOMalloc(32768);
+	if (!period)
+		thread_exit();
+	for (;;) {
+		if (!e || e->fStop) {
+			IOFree(period, 32768);
+			thread_exit();
+		}
+		if (e->fRunning && e->fSampleBuf && e->fPeriodFrames && e->fSampleBufBytes) {
+			UInt32 frames = e->fPeriodFrames;
+			UInt32 bytes = frames * 4; /* stereo S16 */
+			UInt32 off = e->fCurrentFrame * 4;
+			if (bytes > 32768)
+				bytes = 32768;
+			if (off + bytes <= e->fSampleBufBytes) {
+				memcpy(period, (uint8_t *)e->fSampleBuf + off, bytes);
+			} else {
+				UInt32 first = e->fSampleBufBytes - off;
+				memcpy(period, (uint8_t *)e->fSampleBuf + off, first);
+				memcpy(period + first, e->fSampleBuf, bytes - first);
+			}
+			IORecursiveLockLock(sCoreLock);
+			int rc = virtio_snd_pcm_write(e->fStreamId, period, bytes);
+			IORecursiveLockUnlock(sCoreLock);
+			if (rc >= 0) {
+				UInt32 nf = e->fCurrentFrame + frames;
+				bool wrapped = false;
+				if (e->fSampleFrames && nf >= e->fSampleFrames) {
+					nf -= e->fSampleFrames;
+					wrapped = true;
+				}
+				e->fCurrentFrame = nf;
+				if (wrapped)
+					e->takeTimeStamp(true, NULL);
+				IOSleep(10);
+				continue;
+			}
+		}
+		IOSleep(2);
+	}
+}
+
+bool EvAudioEngine::initHardware(IOService *provider)
+{
+	(void)provider;
+	if (!super::initHardware(provider))
+		return false;
+	IOAudioStreamFormat fmt;
+	memset(&fmt, 0, sizeof(fmt));
+	fmt.fNumChannels = 2;
+	fmt.fSampleFormat = kIOAudioStreamSampleFormatLinearPCM;
+	fmt.fNumericRepresentation = kIOAudioStreamNumericRepresentationSignedInt;
+	fmt.fBitDepth = 16;
+	fmt.fBitWidth = 16;
+	fmt.fAlignment = kIOAudioStreamAlignmentLowByte;
+	fmt.fByteOrder = kIOAudioStreamByteOrderLittleEndian;
+	fmt.fIsMixable = 1;
+	fmt.fDriverTag = 0;
+	IOAudioSampleRate rate;
+	rate.whole = 48000;
+	rate.fraction = 0;
+
+	IOAudioStream *stream = new IOAudioStream;
+	if (!stream)
+		return false;
+	if (!stream->initWithAudioEngine(this, kIOAudioStreamDirectionOutput, 1, "virtio-snd", NULL)) {
+		stream->release();
+		return false;
+	}
+	fStream = stream;
+	stream->addAvailableFormat(&fmt, &rate, &rate, NULL, 0);
+	if (fSampleBuf && fSampleBufBytes)
+		stream->setSampleBuffer(fSampleBuf, fSampleBufBytes);
+	stream->setFormat(&fmt, true);
+	if (addAudioStream(stream) != kIOReturnSuccess) {
+		stream->release();
+		fStream = NULL;
+		return false;
+	}
+	setNumSampleFramesPerBuffer(fSampleFrames);
+	setSampleRate(&rate);
+	setSampleLatency(fPeriodFrames);
+	setDescription("Easy Hypervisor virtio-snd");
+	fStop = false;
+	thread_t th = NULL;
+	if (kernel_thread_start(evaudio_poll_thread, this, &th) == KERN_SUCCESS) {
+		fThread = th;
+		thread_deallocate(th);
+	}
+	ev_report("virtio-snd engine: %u frames, %u Hz, 2 ch, 16-bit\n",
+	    (unsigned)fSampleFrames, 48000u);
+	return true;
+}
+
+void EvAudioEngine::free()
+{
+	fStop = true;
+	fRunning = false;
+	if (fStream) {
+		fStream->release();
+		fStream = NULL;
+	}
+	if (fSampleBuf) {
+		IOFree(fSampleBuf, fSampleBufBytes);
+		fSampleBuf = NULL;
+	}
+	super::free();
+}
+
+IOReturn EvAudioEngine::performAudioEngineStart()
+{
+	IORecursiveLockLock(sCoreLock);
+	(void)virtio_snd_pcm_setup(fStreamId, fSampleFrames * 4, fPeriodFrames * 4, 2, 5, 7);
+	(void)virtio_snd_pcm_start(fStreamId, 1);
+	IORecursiveLockUnlock(sCoreLock);
+	fCurrentFrame = 0;
+	fRunning = true;
+	fStarted = true;
+	return kIOReturnSuccess;
+}
+
+IOReturn EvAudioEngine::performAudioEngineStop()
+{
+	fRunning = false;
+	if (fStarted) {
+		IORecursiveLockLock(sCoreLock);
+		(void)virtio_snd_pcm_start(fStreamId, 0);
+		IORecursiveLockUnlock(sCoreLock);
+		fStarted = false;
+	}
+	return kIOReturnSuccess;
+}
+
+UInt32 EvAudioEngine::getCurrentSampleFrame()
+{
+	return fCurrentFrame;
+}
+
+IOReturn EvAudioEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf,
+    UInt32 firstSampleFrame, UInt32 numSampleFrames,
+    const IOAudioStreamFormat *streamFormat, IOAudioStream *audioStream)
+{
+	(void)streamFormat;
+	(void)audioStream;
+	const float *src = (const float *)mixBuf;
+	int16_t *dst = (int16_t *)sampleBuf;
+	UInt32 ch = 2;
+	UInt32 start = firstSampleFrame * ch;
+	UInt32 n = numSampleFrames * ch;
+	for (UInt32 i = 0; i < n; i++) {
+		float v = src[start + i];
+		if (v > 1.0f) v = 1.0f;
+		if (v < -1.0f) v = -1.0f;
+		dst[start + i] = (int16_t)(v * 32767.0f);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn EvAudioEngine::performFormatChange(IOAudioStream *audioStream,
+    const IOAudioStreamFormat *newFormat,
+    const IOAudioStreamFormatExtension *formatExtension,
+    const IOAudioSampleRate *newSampleRate)
+{
+	(void)audioStream; (void)newFormat; (void)formatExtension; (void)newSampleRate;
+	return kIOReturnSuccess;
+}
+
+IOReturn EvAudioEngine::performFormatChange(IOAudioStream *audioStream,
+    const IOAudioStreamFormat *newFormat, const IOAudioSampleRate *newSampleRate)
+{
+	(void)audioStream; (void)newFormat; (void)newSampleRate;
+	return kIOReturnSuccess;
+}
+
+#undef super
+#define super IOAudioDevice
+OSDefineMetaClassAndStructors(EvAudioDevice, IOAudioDevice)
+
+bool EvAudioDevice::init(OSDictionary *properties)
+{
+	if (!super::init(properties))
+		return false;
+	fEngine = NULL;
+	fCtx = NULL;
+	fStreamId = 0;
+	fRunning = false;
+	return true;
+}
+
+bool EvAudioDevice::start(IOService *provider)
+{
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+	if (!pci)
+		return false;
+	if (!pci->open(this)) {
+		if (!pci->open(this, kIOServiceSeize, 0))
+			return false;
+	}
+	fCtx = (EvHalCtx *)IOMalloc(sizeof(EvHalCtx));
+	if (!fCtx) {
+		pci->close(this);
+		return false;
+	}
+	memset(fCtx, 0, sizeof(*fCtx));
+	fCtx->pci = pci;
+	pci->retain();
+	fCtx->lock = IORecursiveLockAlloc();
+	ev_hal_init_ctx(fCtx);
+	struct BarMap bars;
+	memset(&bars, 0, sizeof(bars));
+	if (ev_dev_on(fCtx, &bars, 0x1059) != 0) {
+		pci->close(this);
+		pci->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
+		fCtx = NULL;
+		return false;
+	}
+	IORecursiveLockLock(sCoreLock);
+	IOPCIDevice *saved = ev_pci_push(pci);
+	int32_t rc = virtio_snd_init_pci(&fCtx->hal, &bars);
+	if (rc == 0) {
+		uint32_t streams = 0;
+		uint8_t dir = 0;
+		uint32_t feats = 0, chmin = 0, chmax = 0;
+		uint64_t formats = 0, rates = 0;
+		virtio_snd_counts(NULL, &streams, NULL, NULL);
+		for (uint32_t i = 0; i < streams && i < 8; i++) {
+			dir = 0;
+			if (virtio_snd_pcm_info(i, &dir, &feats, &formats, &rates,
+			    (uint8_t *)&chmin, (uint8_t *)&chmax) == 0 && dir == 0) {
+				fStreamId = i;
+				break;
+			}
+		}
+		if (fStreamId == 0 && streams > 0 && dir != 0)
+			rc = -1;
+	}
+	ev_pci_pop(saved);
+	IORecursiveLockUnlock(sCoreLock);
+	if (rc != 0) {
+		ev_report("snd id=1059 init=%d -> IOAudioDevice FAIL\n", (int)rc);
+		return false;
+	}
+	if (!super::start(provider))
+		return false;
+	fRunning = true;
+	ev_report("snd id=1059 stream=%u -> virtio-snd registered as IOAudioDevice\n",
+	    (unsigned)fStreamId);
+	return true;
+}
+
+void EvAudioDevice::stop(IOService *provider)
+{
+	fRunning = false;
+	super::stop(provider);
+}
+
+void EvAudioDevice::free()
+{
+	if (fCtx) {
+		if (fCtx->pci) fCtx->pci->release();
+		for (int i = 0; i < 6; i++)
+			if (fCtx->maps[i]) fCtx->maps[i]->release();
+		IOFree(fCtx, sizeof(EvHalCtx));
+		fCtx = NULL;
+	}
+	super::free();
+}
+
+bool EvAudioDevice::initHardware(IOService *provider)
+{
+	(void)provider;
+	setDeviceName("Easy Hypervisor virtio-snd");
+	setDeviceShortName("virtio-snd");
+	setManufacturerName("Easy Hypervisor");
+	setDeviceModelName("evio-snd");
+	setDeviceTransportType(kIOAudioDeviceTransportTypeVirtual);
+	setDeviceCanBeDefault(kIOAudioDeviceCanBeDefaultOutput);
+
+	EvAudioEngine *engine = new EvAudioEngine;
+	if (!engine)
+		return false;
+	if (!engine->init(NULL)) {
+		engine->release();
+		return false;
+	}
+	const UInt32 frames = 4096;
+	const UInt32 period = 1024;
+	engine->fSampleFrames = frames;
+	engine->fPeriodFrames = period;
+	engine->fSampleBufBytes = frames * 4;
+	engine->fSampleBuf = IOMalloc(engine->fSampleBufBytes);
+	if (!engine->fSampleBuf) {
+		engine->release();
+		return false;
+	}
+	memset(engine->fSampleBuf, 0, engine->fSampleBufBytes);
+	engine->fStreamId = fStreamId;
+
+	fEngine = engine;
+	IOReturn arc = activateAudioEngine(engine);
+	if (arc != kIOReturnSuccess) {
+		ev_report("snd: activateAudioEngine failed 0x%x\n", (unsigned)arc);
+		engine->release();
+		fEngine = NULL;
+		return false;
+	}
+	return true;
+}
+
+#undef super
 #define super IOService
 
 bool Evcore::start(IOService *provider)
