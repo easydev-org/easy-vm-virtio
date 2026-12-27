@@ -31,6 +31,9 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/hidsystem/IOHIKeyboard.h>
+#include <IOKit/hidsystem/IOHIDShared.h>
+#include <IOKit/hidsystem/IOHIDParameter.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <sys/vnode.h>
@@ -50,6 +53,8 @@ extern "C" {
 #include <string.h>
 
 #include "evcore.h"
+#include "ev_input_map.h"
+#include "PDHIDKeyboardMap.h"
 #include <IOKit/graphics/PDDisplayModes.h>
 
 extern "C" {
@@ -1027,6 +1032,11 @@ static void evcore_rpc_thread(void *arg, wait_result_t)
 }
 
 #endif
+static bool sBalKeep;
+static IOService *sEvService;
+static void ev_input_poll_thread(void *arg, wait_result_t);
+static void ev_balloon_thread(void *arg, wait_result_t);
+
 static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 {
 	struct BarMap bars;
@@ -1086,12 +1096,42 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 			did, (unsigned long long)r.feats, r.num_pages, r.inf_rc,
 			r.actual_after_inf, r.def_rc, r.actual_after_def,
 			r.pass ? "PASS" : "FAIL");
+		/* Re-init after the selftest shut the device down and register a native
+		 * balloon thread following config num_pages. */
+		if (virtio_balloon_init_pci(hal, &bars) == 0) {
+			sBalKeep = true;
+			thread_t th = NULL;
+			if (kernel_thread_start(ev_balloon_thread, NULL, &th) == KERN_SUCCESS) {
+				thread_deallocate(th);
+				ev_report("virtio-balloon registered as native balloon device\n");
+			} else {
+				virtio_balloon_shutdown();
+			}
+		}
 	} else if (type == 18) {
 		struct EvInputTest r;
 		ev_input_selftest(hal, &bars, &r);
 		ev_report("input id=%04x name=\"%s\" has_key=%d feats=0x%llx -> INPUT_TEST %s\n",
 			did, r.name, r.has_key, (unsigned long long)r.feats,
 			r.pass ? "PASS" : "FAIL");
+		if (virtio_input_init_pci(hal, &bars) == 0) {
+			EvKeyboard *kbd = new EvKeyboard;
+			IOService *parent = sEvService ? sEvService : (IOService *)c->pci;
+			if (kbd && kbd->init(NULL)) {
+				if (kbd->attach(parent)) {
+					kbd->start(parent);
+					kbd->registerService();
+					sBalKeep = true;
+					thread_t th = NULL;
+					if (kernel_thread_start(ev_input_poll_thread, kbd, &th) == KERN_SUCCESS)
+						thread_deallocate(th);
+				} else {
+					kbd->release();
+				}
+			} else if (kbd) {
+				kbd->release();
+			}
+		}
 	} else if (type == 16) {
 		struct EvGpuTest r;
 		ev_gpu_selftest(hal, &bars, &r);
@@ -2077,6 +2117,204 @@ void EvGpu::getBoundingRect(IOGBounds **bounds)
 }
 
 #undef super
+#define super IOHIKeyboard
+OSDefineMetaClassAndStructors(EvKeyboard, IOHIKeyboard)
+
+bool EvKeyboard::init(OSDictionary *dict)
+{
+	if (!super::init(dict))
+		return false;
+	fStop = false;
+	fThread = NULL;
+	fRunning = false;
+	return true;
+}
+
+bool EvKeyboard::start(IOService *provider)
+{
+	if (!super::start(provider))
+		return false;
+	setProperty("Transport", "virtio");
+	fStop = false;
+	fThread = NULL;
+	fRunning = true;
+	ev_report("virtio-input registered as native IOHIKeyboard\n");
+	return true;
+}
+
+extern "C" {
+void _Z22PDHIDPushKeyboardEventhb(unsigned char usage, bool down);
+void _Z26PDHIDPublishKeyboardDevicev(void);
+}
+
+void EvKeyboard::stop(IOService *provider)
+{
+	fStop = true;
+	fRunning = false;
+	super::stop(provider);
+}
+
+const unsigned char *EvKeyboard::defaultKeymapOfLength(UInt32 *length)
+{
+	*length = sizeof(gPDHIDUSAKeyMap);
+	return gPDHIDUSAKeyMap;
+}
+
+UInt32 EvKeyboard::maxKeyCodes() { return NX_NUMKEYCODES; }
+UInt32 EvKeyboard::deviceType() { return NX_EVS_DEVICE_TYPE_KEYBOARD; }
+UInt32 EvKeyboard::interfaceID() { return NX_EVS_DEVICE_INTERFACE_ADB; }
+IOHIDKind EvKeyboard::hidKind() { return kHIKeyboardDevice; }
+
+void EvKeyboard::injectKey(unsigned adb, bool down)
+{
+	AbsoluteTime now;
+	clock_get_uptime(&now);
+	dispatchKeyboardEvent(adb, down, now);
+	/* Also feed PureDarwin's raw HID keyboard queue (/dev/usb_hid_kbd) and the
+	 * kernel console path: map the ADB keycode back to a USB HID usage. */
+	static const unsigned char usbToAdb[256] = {
+		0xff,0xff,0xff,0xff,0x00,0x0b,0x08,0x02,0x0e,0x03,0x05,0x04,0x22,0x26,0x28,0x25,
+		0x2e,0x2d,0x1f,0x23,0x0c,0x0f,0x01,0x11,0x20,0x09,0x0d,0x07,0x10,0x06,0x12,0x13,
+		0x14,0x15,0x17,0x16,0x1a,0x1c,0x19,0x1d,0x24,0x35,0x33,0x30,0x31,0x1b,0x18,0x21,
+		0x1e,0x2a,0x2a,0x29,0x27,0x32,0x2b,0x2f,0x2c,0x39,0x7a,0x78,0x63,0x76,0x60,0x61,
+		0x62,0x64,0x65,0x6d,0x67,0x6f,0x69,0x6b,0x71,0x72,0x73,0x74,0x75,0x77,0x79,0x7c,
+		0x7b,0x7d,0x7e,0x47,0x4b,0x43,0x4e,0x45,0x4c,0x53,0x54,0x55,0x56,0x57,0x58,0x59,
+		0x5b,0x5c,0x52,0x41,0x0a,0x6e,0x7f,0x51,0x69,0x6b,0x71,0x6a,0x40,0x4f,0x50,0x5a,
+	};
+	unsigned usage = 0;
+	if (adb < 0x70) {
+		for (unsigned u = 0; u < 0x70; u++) {
+			if (usbToAdb[u] == adb) { usage = u; break; }
+		}
+	} else if (adb >= 0x3b && adb <= 0x3e) {
+		usage = 0xE0 + (adb - 0x3b);
+	}
+	if (usage) {
+		_Z26PDHIDPublishKeyboardDevicev();
+		_Z22PDHIDPushKeyboardEventhb((unsigned char)usage, down);
+	}
+}
+
+extern "C" void thread_exit(void);
+
+static void ev_input_poll_thread(void *arg, wait_result_t)
+{
+	EvKeyboard *kbd = (EvKeyboard *)arg;
+	for (;;) {
+		if (!kbd || kbd->fStop) {
+			thread_exit();
+			return;
+		}
+		IORecursiveLockLock(sCoreLock);
+		for (int i = 0; i < 16; i++) {
+			uint8_t ev[8];
+			int r = virtio_input_read(ev);
+			if (r != 1)
+				break;
+			UInt16 ty = (UInt16)(ev[0] | (ev[1] << 8));
+			UInt16 code = (UInt16)(ev[2] | (ev[3] << 8));
+			UInt32 val = (UInt32)(ev[4] | (ev[5] << 8) | (ev[6] << 16) | ((UInt32)ev[7] << 24));
+			if (ty != 1)
+				continue;
+			bool down = val != 0;
+			unsigned adb = code < 256 ? gEvLinuxToADB[code] : 0xff;
+			if (adb == 0xff)
+				continue;
+			kbd->injectKey(adb, down);
+		}
+		IORecursiveLockUnlock(sCoreLock);
+		IOSleep(2);
+	}
+}
+
+/* Native virtio-balloon: a kernel thread follows the device config num_pages and
+ * hands 4 KiB physical pages (PFNs) to the host via inflate/deflate. */
+struct EvBalPage {
+	IOBufferMemoryDescriptor *desc;
+	IOPhysicalAddress phys;
+};
+static EvBalPage *sBalPages;
+static int sBalNPages;
+static volatile bool sBalStop;
+
+static void ev_balloon_thread(void *arg, wait_result_t)
+{
+	(void)arg;
+	const int maxpages = 8192;
+	sBalPages = (EvBalPage *)IOMalloc(sizeof(EvBalPage) * maxpages);
+	if (!sBalPages) {
+		thread_exit();
+		return;
+	}
+	memset(sBalPages, 0, sizeof(EvBalPage) * maxpages);
+	sBalNPages = 0;
+	sBalStop = false;
+	for (;;) {
+		if (sBalStop)
+			break;
+		IORecursiveLockLock(sCoreLock);
+		(void)virtio_balloon_config_actual();
+		uint32_t target = virtio_balloon_num_pages();
+		uint32_t actual = virtio_balloon_actual();
+		IORecursiveLockUnlock(sCoreLock);
+		while (actual < target && sBalNPages < maxpages) {
+			IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+				kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+				(mach_vm_size_t)PAGE_SIZE, 0xFFFFFFFFULL);
+			if (!desc)
+				break;
+			IOPhysicalAddress phys = desc->getPhysicalAddress();
+			if (!phys) {
+				desc->release();
+				break;
+			}
+			uint32_t pfn = (uint32_t)(phys >> PAGE_SHIFT);
+			IORecursiveLockLock(sCoreLock);
+			int rc = virtio_balloon_inflate(&pfn, 1);
+			IORecursiveLockUnlock(sCoreLock);
+			if (rc != 1) {
+				desc->release();
+				break;
+			}
+			sBalPages[sBalNPages].desc = desc;
+			sBalPages[sBalNPages].phys = phys;
+			sBalNPages++;
+			actual++;
+		}
+		while (actual > target && sBalNPages > 0) {
+			EvBalPage *p = &sBalPages[sBalNPages - 1];
+			uint32_t pfn = (uint32_t)(p->phys >> PAGE_SHIFT);
+			IORecursiveLockLock(sCoreLock);
+			int rc = virtio_balloon_deflate(&pfn, 1);
+			IORecursiveLockUnlock(sCoreLock);
+			if (rc != 1)
+				break;
+			if (p->desc)
+				p->desc->release();
+			p->desc = NULL;
+			sBalNPages--;
+			actual--;
+		}
+		IOSleep(100);
+	}
+	for (int i = sBalNPages - 1; i >= 0; i--) {
+		EvBalPage *p = &sBalPages[i];
+		uint32_t pfn = (uint32_t)(p->phys >> PAGE_SHIFT);
+		IORecursiveLockLock(sCoreLock);
+		(void)virtio_balloon_deflate(&pfn, 1);
+		IORecursiveLockUnlock(sCoreLock);
+		if (p->desc)
+			p->desc->release();
+	}
+	sBalNPages = 0;
+	if (sBalPages) {
+		IOFree(sBalPages, sizeof(EvBalPage) * maxpages);
+		sBalPages = NULL;
+	}
+	thread_exit();
+}
+
+#undef super
 #define super IOService
 
 bool Evcore::start(IOService *provider)
@@ -2115,6 +2353,7 @@ bool Evcore::start(IOService *provider)
 	 * evio-shmem function must not overwrite sSerialPci or start a second RPC
 	 * poll thread: both would race on the single evio-channel device state. */
 	c->lock = IORecursiveLockAlloc();
+	sEvService = this;
 	ev_hal_init_ctx(c);
 	hal = &c->hal;
 	if (id == 0x106a) {
@@ -2151,7 +2390,7 @@ bool Evcore::start(IOService *provider)
 #endif
 	ev_com1_write("EVCORE_REPORT_END\r\n", 19);
 
-	if (!sRpcActive) {
+	if (!sRpcActive && !sBalKeep) {
 		for (int i = 0; i < 6; i++) {
 			if (c->maps[i])
 				c->maps[i]->release();

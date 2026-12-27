@@ -99,6 +99,25 @@ private:
 	bool fEnabled;
 };
 
+/* virtio-input: native IOHIKeyboard subclass bound to 1af4:1052. */
+class EvKeyboard : public IOHIKeyboard {
+	OSDeclareDefaultStructors(EvKeyboard)
+public:
+	virtual bool init(OSDictionary *dict) APPLE_KEXT_OVERRIDE;
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	void injectKey(unsigned adb, bool down);
+	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual const unsigned char *defaultKeymapOfLength(UInt32 *length) APPLE_KEXT_OVERRIDE;
+	virtual UInt32 maxKeyCodes() APPLE_KEXT_OVERRIDE;
+	virtual UInt32 deviceType() APPLE_KEXT_OVERRIDE;
+	virtual UInt32 interfaceID() APPLE_KEXT_OVERRIDE;
+	virtual IOHIDKind hidKind() APPLE_KEXT_OVERRIDE;
+	void pollLoop();
+	volatile bool fStop;
+	thread_t fThread;
+	bool fRunning;
+};
+
 struct EvGpuMode { uint16_t width, height; };
 
 /* virtio-gpu: 2D linear framebuffer bound to 1af4:1050. */
