@@ -1874,7 +1874,21 @@ static int ev_try_evio_rpc(void)
 					/* Negotiate the evio control plane BEFORE starting the RPC poll
 					 * thread: evio_ctrl_init() polls the channel itself and the Rust
 					 * core state is not reentrant. */
-					int32_t crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
+					int32_t crc = -1;
+					for (int attempt = 0; attempt < 10 && crc != 0; attempt++) {
+						if (attempt > 0) {
+							/* Re-open the control channel before retrying: a failed
+							 * attempt leaves the state machine with CONNECT sent. */
+							evio_channel_connect(1);
+							for (int i = 0; i < 200; i++) {
+								evio_channel_poll();
+								if (evio_channel_state() == 2)
+									break;
+								h_delay_us(&c, 1000);
+							}
+						}
+						crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
+					}
 					evio_ctrl_set_hotplug(w_ctrl_volume, NULL);
 					ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
 					    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
