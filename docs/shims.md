@@ -111,6 +111,12 @@ channel 0 HELLO/CAPS 协商 + VOLUME_ADD/REMOVE、PORT_ADD/REMOVE 热插拔；`e
   `/dev/audio/hmulti/evcore/0` 原生注册。
 - Darwin：合并后的 `evcore.kext` 编译通过（`macho2kext evcore: binds=3207 relocs=3206`）；修复
   合并残留的 `char todo[160]` 重复声明（commit `d9c6764`）。
+- Redox：合并后 `evcore09` 实测 BLK/RNG/BALLOON/NET/INPUT/GPU/SND PASS；easy-hypervisor 下
+  EVIO_CHANNEL/EVIO_SHMEM PASS 且 EVRP `/healthz` `/info` `/exec` `/put` `/get` 全 PASS（commit `745fe97`）。
+- PureDarwin：合并后新 `evcore.kext` 注入 ext4 根盘实测 BLK/RNG/BALLOON/NET/SERIAL_TEST PASS
+  （`evcore: blk id=1042 ... BLK_TEST PASS`、`serial id=1043 init=0 port=1 -> SERIAL_TEST PASS`）。
+  该盘上的 INPUT/GPU/SND 在挂载后卡在 `start device id=1050/1052/1059`（旧 kext 同样复现，
+  非合并回归；完整全设备回归需要 kc-builder 重建 boot KC，见上文）。
 - Windows：合并后 `virtio_core_x86_64.a` + `evcore_x86_64.sys` + `evio-blk.sys` / `evio-gpu.sys` /
   `evio-net.sys` / `evio-rng.sys` / `evio-snd.sys` / `evio-balloon.sys` / `evio-input.sys` 全部编译通过。
 
@@ -225,12 +231,18 @@ Redox 的驱动是用户态进程，`shims/redox` 是一个链接共享 Rust cor
 cd shims/redox && REDOXLIBS=/path/to/redoxlibs ./build.sh   # -> ./evcore
 ```
 
-验证（最新 Redox server 镜像 + virtio-blk/net/serial/rng/balloon/input/gpu(2D)/snd/evio-channel/evio-shmem 设备，
-root 运行 `evcore selftest <dev>`）：`BLK_TEST PASS`、`RNG_TEST PASS`、`BALLOON_TEST PASS`、
-`NET_TEST PASS`、`SERIAL_TEST PASS`、`INPUT_TEST PASS`、
+验证（Redox OS 0.9 FileOS 镜像 + 同一份 `evcore09` 二进制，root 运行 `evcore selftest <dev>`）。
+合并后实测（2026-12-28，使用 redox-support 配套 relibc sysroot 重新链接 `evcore09`）：
+`BLK_TEST PASS`、`RNG_TEST PASS`、`BALLOON_TEST PASS`、`NET_TEST PASS`、`INPUT_TEST PASS`、
 `GPU_TEST PASS`（`virtio_gpu_framebuffer_init_noscanout` 避免抢占 Redox 自己的显示）、
-`SND_TEST PASS`、`EVIO_CHANNEL_TEST PASS`、`EVIO_SHMEM_TEST PASS`；EVRP 经 evio-channel
-（`/scheme/evcore/evrp`）。
+`SND_TEST PASS`；easy-hypervisor 下 `EVIO_CHANNEL_TEST PASS`（`feats=0x100000000 state=2
+send=17 recv=17 data="evcore-evio-hello"`）、`EVIO_SHMEM_TEST PASS`（`base=0xcf000000
+size=16777216 notify=0`）；EVRP 经 easy-hypervisor `[virtio.evio-channel] listen="evrp:"` 实测
+`/healthz`、`/info`（`fileos-redox-1`）、`/exec`、`/put`、`/get` 全部 PASS（`EVRP server running
+on evio-channel`）。`SERIAL_TEST` 在 QEMU 命名端口未连接时返回 FAIL（core 等待 host 发送
+PORT_OPEN；Redox 经 evio-channel 提供 EVRP，不再依赖 virtio-serial）。
+注意：`evcore`（`main.rs`，新版 relibc + 独立 scheme 服务）需要较新的 Redox 内核；Redox 0.9
+镜像使用 `evcore09`（`main09.rs`，已补 INPUT/GPU/SND 自测，commit `745fe97`）。
 
 ### Haiku 内核驱动 shim（`shims/haiku`）
 
