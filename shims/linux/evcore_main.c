@@ -67,6 +67,29 @@ struct evcore_dev {
 	struct mutex lock;
 };
 
+/* Phase I: virtio-gpu framebuffer with dirty-band flush (16-row bands, adjacent dirty
+ * bands coalesced into row ranges sent via virtio_gpu_flush_rect). */
+#define EVIO_GPU_BAND_H 16
+#define EVIO_GPU_MAX_PORTS 1
+
+struct evio_gpu_dev {
+	/* Must be first: evcore_fill_hal()/h_pci_read_config() expect an evcore_dev
+	 * at hal.ctx. */
+	struct evcore_dev base;
+	void __iomem *bar_va[EVCORE_BARS];
+	int bars_requested;
+	struct HalTable hal;
+	struct task_struct *thread;
+	volatile int stop;
+	int running;
+	uint32_t width, height, stride, band_count;
+	uint64_t *band_hash;
+	uint8_t *band_dirty;
+	struct mutex lock;
+	uint32_t flushes;
+	uint32_t dirty_bands;
+};
+
 /* Per-device HAL context used for the block/net drivers (they do not write to evcore_dev). */
 struct evcore_hal_ctx {
 	struct pci_dev *pdev;
@@ -1885,6 +1908,210 @@ static void evshm_remove(struct pci_dev *pdev)
 	kfree(sc);
 }
 
+/* ---- real virtio-gpu framebuffer + dirty-band flush (Phase I) ---- */
+
+static u64 evio_gpu_band_hash(const u8 *p, size_t n)
+{
+	u64 h = 1469598103934665603ULL;
+	size_t i;
+
+	for (i = 0; i + 8 <= n; i += 8) {
+		u64 v;
+
+		memcpy(&v, p + i, 8);
+		h = (h ^ v) * 1099511628211ULL;
+	}
+	for (; i < n; i++)
+		h = (h ^ p[i]) * 1099511628211ULL;
+	return h;
+}
+
+static u32 evio_gpu_flush_dirty(struct evio_gpu_dev *g)
+{
+	u8 *fb;
+	u32 b, dirty = 0;
+
+	if (!g->running || !g->band_hash || !g->band_dirty)
+		return 0;
+	fb = virtio_gpu_framebuffer();
+	if (!fb)
+		return 0;
+	for (b = 0; b < g->band_count; b++) {
+		u32 y0 = b * EVIO_GPU_BAND_H;
+		u32 y1 = y0 + EVIO_GPU_BAND_H;
+		u64 h;
+
+		if (y1 > g->height)
+			y1 = g->height;
+		h = evio_gpu_band_hash(fb + (size_t)y0 * g->stride,
+				       (size_t)(y1 - y0) * g->stride);
+		if (h != g->band_hash[b]) {
+			g->band_hash[b] = h;
+			g->band_dirty[b] = 1;
+			dirty++;
+		} else {
+			g->band_dirty[b] = 0;
+		}
+	}
+	if (!dirty)
+		return 0;
+	mutex_lock(&g->lock);
+	for (b = 0; b < g->band_count; ) {
+		u32 b0, y0, y1;
+
+		if (!g->band_dirty[b]) {
+			b++;
+			continue;
+		}
+		b0 = b;
+		while (b < g->band_count && g->band_dirty[b])
+			b++;
+		y0 = b0 * EVIO_GPU_BAND_H;
+		y1 = b * EVIO_GPU_BAND_H;
+		if (y1 > g->height)
+			y1 = g->height;
+		(void)virtio_gpu_flush_rect(0, y0, g->width, y1 - y0);
+	}
+	mutex_unlock(&g->lock);
+	g->flushes++;
+	g->dirty_bands += dirty;
+	return dirty;
+}
+
+static int evio_gpu_thread(void *arg)
+{
+	struct evio_gpu_dev *g = arg;
+
+	msleep(20);
+	while (!kthread_should_stop() && !g->stop) {
+		evio_gpu_flush_dirty(g);
+		msleep(16);
+	}
+	return 0;
+}
+
+static int evio_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct evio_gpu_dev *g;
+	struct BarMap bars;
+	void __iomem *bar_va[EVCORE_BARS];
+	u32 x = 0, y = 0, w = 0, h = 0;
+	int i, rc, bars_requested;
+
+	(void)id;
+	if (pdev->vendor != 0x1af4 || pdev->device != 0x1050)
+		return -ENODEV;
+	g = kzalloc(sizeof(*g), GFP_KERNEL);
+	if (!g)
+		return -ENOMEM;
+	mutex_init(&g->lock);
+	rc = pci_enable_device(pdev);
+	if (rc) {
+		dev_err(&pdev->dev, "evio-gpu: pci_enable_device: %d\n", rc);
+		goto err_free;
+	}
+	pci_set_master(pdev);
+	dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
+	dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(64));
+	memset(bar_va, 0, sizeof(bar_va));
+	bars_requested = evio_map_bars(pdev, bar_va, &bars);
+	if (bars_requested < 0) {
+		rc = bars_requested;
+		goto err_unmap;
+	}
+	for (i = 0; i < EVCORE_BARS; i++)
+		g->bar_va[i] = bar_va[i];
+	g->bars_requested = bars_requested;
+	g->base.pdev = pdev;
+	for (i = 0; i < EVCORE_BARS; i++)
+		g->base.bar_va[i] = bar_va[i];
+	g->base.bars_requested = bars_requested;
+	evcore_fill_hal(&g->base);
+	g->hal = g->base.hal;
+	rc = virtio_gpu_init_pci(&g->hal, &bars);
+	if (rc != 0) {
+		dev_err(&pdev->dev, "virtio_gpu_init_pci failed rc=%d\n", rc);
+		goto err_unmap;
+	}
+	(void)virtio_gpu_display_info(&x, &y, &w, &h);
+	if (!w || !h) {
+		w = 1024;
+		h = 768;
+	}
+	rc = virtio_gpu_framebuffer_init(w, h);
+	if (rc != 0) {
+		dev_err(&pdev->dev, "virtio_gpu_framebuffer_init %ux%u failed rc=%d\n",
+			w, h, rc);
+		virtio_gpu_shutdown();
+		goto err_unmap;
+	}
+	g->width = virtio_gpu_width();
+	g->height = virtio_gpu_height();
+	g->stride = virtio_gpu_stride();
+	if (!g->width || !g->height || !g->stride) {
+		virtio_gpu_shutdown();
+		rc = -ENODEV;
+		goto err_unmap;
+	}
+	g->band_count = (g->height + EVIO_GPU_BAND_H - 1) / EVIO_GPU_BAND_H;
+	g->band_hash = kzalloc(g->band_count * sizeof(u64), GFP_KERNEL);
+	g->band_dirty = kzalloc(g->band_count, GFP_KERNEL);
+	if (!g->band_hash || !g->band_dirty) {
+		rc = -ENOMEM;
+		goto err_fb;
+	}
+	virtio_gpu_clear(0x20, 0x30, 0x40, 0xff);
+	g->running = 1;
+	g->thread = kthread_create_on_node(evio_gpu_thread, g, NUMA_NO_NODE,
+					   "evcore-gpu");
+	if (IS_ERR(g->thread)) {
+		rc = PTR_ERR(g->thread);
+		g->running = 0;
+		goto err_fb;
+	}
+	wake_up_process(g->thread);
+	dev_set_drvdata(&pdev->dev, g);
+	dev_info(&pdev->dev,
+		 "evio-gpu: framebuffer %ux%u stride=%u bands=%u\n",
+		 g->width, g->height, g->stride, g->band_count);
+	return 0;
+
+err_fb:
+	kfree(g->band_hash);
+	kfree(g->band_dirty);
+	virtio_gpu_shutdown();
+err_unmap:
+	evio_unmap_bars(pdev, bar_va, bars_requested < 0 ? 0 : bars_requested);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+err_free:
+	kfree(g);
+	return rc ? rc : -ENODEV;
+}
+
+static void evio_gpu_remove(struct pci_dev *pdev)
+{
+	struct evio_gpu_dev *g = dev_get_drvdata(&pdev->dev);
+
+	if (!g)
+		return;
+	if (g->thread) {
+		g->stop = 1;
+		kthread_stop(g->thread);
+		g->thread = NULL;
+	}
+	g->running = 0;
+	virtio_gpu_shutdown();
+	dev_info(&pdev->dev, "evio-gpu: stopped flushes=%u dirty_bands=%u\n",
+		 g->flushes, g->dirty_bands);
+	kfree(g->band_hash);
+	kfree(g->band_dirty);
+	evio_unmap_bars(pdev, g->bar_va, g->bars_requested);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+	kfree(g);
+}
+
 /* ---- PCI driver ---- */
 
 static int evcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -2084,6 +2311,20 @@ static struct pci_driver evio_net_pci_driver = {
 	.driver_managed_dma = true,
 };
 
+static const struct pci_device_id evio_gpu_pci_ids[] = {
+	{ PCI_DEVICE(0x1af4, 0x1050) },
+	{ 0 }
+};
+MODULE_DEVICE_TABLE(pci, evio_gpu_pci_ids);
+
+static struct pci_driver evio_gpu_pci_driver = {
+	.name = "evcore-gpu",
+	.id_table = evio_gpu_pci_ids,
+	.probe = evio_gpu_probe,
+	.remove = evio_gpu_remove,
+	.driver_managed_dma = true,
+};
+
 static const struct pci_device_id evio_pci_ids[] = {
 	{ PCI_DEVICE(0x1af4, 0x106a) },
 	{ 0 }
@@ -2143,6 +2384,10 @@ static int __init evcore_init(void)
 	rc = pci_register_driver(&evio_net_pci_driver);
 	if (rc)
 		pr_warn("evcore: evcore-net registration failed %d\n", rc);
+	evcore_release_inbox(0x1050);
+	rc = pci_register_driver(&evio_gpu_pci_driver);
+	if (rc)
+		pr_warn("evcore: evcore-gpu registration failed %d\n", rc);
 	evcore_release_inbox(0x106a);
 	rc = pci_register_driver(&evio_pci_driver);
 	if (rc)
@@ -2158,6 +2403,7 @@ static void __exit evcore_exit(void)
 {
 	pci_unregister_driver(&evshm_pci_driver);
 	pci_unregister_driver(&evio_pci_driver);
+	pci_unregister_driver(&evio_gpu_pci_driver);
 	pci_unregister_driver(&evio_net_pci_driver);
 	pci_unregister_driver(&evio_blk_pci_driver);
 	pci_unregister_driver(&evcore_pci_driver);

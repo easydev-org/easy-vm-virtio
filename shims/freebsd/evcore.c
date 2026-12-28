@@ -90,6 +90,25 @@ struct evio_net_port {
 	int running;
 };
 
+/* Phase I: GPU dirty-rect tracking. The virtio-gpu framebuffer is scanned in 16-row
+ * bands; only bands whose content changed since the last flush are sent with
+ * virtio_gpu_flush_rect, coalescing adjacent dirty bands into one rect. */
+#define EVIO_GPU_BAND_H 16
+
+struct evio_gpu_state {
+	struct evcore_softc *sc;
+	struct proc *kproc;
+	volatile int stop;
+	volatile int done;
+	int running;
+	uint32_t width, height, stride, band_count;
+	uint64_t *band_hash;
+	uint8_t *band_dirty;
+	struct mtx mtx;
+	uint32_t flushes;
+	uint32_t dirty_bands;
+};
+
 struct evcore_softc {
 	device_t dev;
 	struct resource *bars[EVCORE_BARS];
@@ -103,6 +122,7 @@ struct evcore_softc {
 	int net_mode;
 	int input_mode;
 	int gpu_mode;
+	struct evio_gpu_state gpu;
 	int snd_mode;
 	int evio_mode;
 	int evio_evrp;
@@ -1576,6 +1596,183 @@ evcore_unmap_bars(struct evcore_softc *sc)
 	}
 }
 
+/* ---- real virtio-gpu framebuffer + dirty-band flush (Phase I) ---- */
+
+static uint64_t
+evio_gpu_band_hash(const uint8_t *p, size_t n)
+{
+	uint64_t h = 1469598103934665603ULL;
+	size_t i;
+
+	for (i = 0; i + 8 <= n; i += 8) {
+		uint64_t v;
+
+		memcpy(&v, p + i, 8);
+		h = (h ^ v) * 1099511628211ULL;
+	}
+	for (; i < n; i++)
+		h = (h ^ p[i]) * 1099511628211ULL;
+	return (h);
+}
+
+/* Scan every 16-row band of the framebuffer; coalesce adjacent dirty bands into
+ * row ranges and send each range with virtio_gpu_flush_rect. Returns the number of
+ * dirty bands found (0 when nothing changed). */
+static uint32_t
+evio_gpu_flush_dirty(struct evio_gpu_state *g)
+{
+	uint8_t *fb;
+	uint32_t b, dirty = 0;
+
+	if (!g->running || g->band_hash == NULL || g->band_dirty == NULL)
+		return (0);
+	fb = virtio_gpu_framebuffer();
+	if (fb == NULL)
+		return (0);
+	for (b = 0; b < g->band_count; b++) {
+		uint32_t y0 = b * EVIO_GPU_BAND_H;
+		uint32_t y1 = y0 + EVIO_GPU_BAND_H;
+		uint64_t h;
+
+		if (y1 > g->height)
+			y1 = g->height;
+		h = evio_gpu_band_hash(fb + (size_t)y0 * g->stride,
+		    (size_t)(y1 - y0) * g->stride);
+		if (h != g->band_hash[b]) {
+			g->band_hash[b] = h;
+			g->band_dirty[b] = 1;
+			dirty++;
+		} else {
+			g->band_dirty[b] = 0;
+		}
+	}
+	if (dirty == 0)
+		return (0);
+	mtx_lock(&g->mtx);
+	for (b = 0; b < g->band_count; ) {
+		uint32_t b0, y0, y1;
+
+		if (!g->band_dirty[b]) {
+			b++;
+			continue;
+		}
+		b0 = b;
+		while (b < g->band_count && g->band_dirty[b])
+			b++;
+		y0 = b0 * EVIO_GPU_BAND_H;
+		y1 = b * EVIO_GPU_BAND_H;
+		if (y1 > g->height)
+			y1 = g->height;
+		(void)virtio_gpu_flush_rect(0, y0, g->width, y1 - y0);
+	}
+	mtx_unlock(&g->mtx);
+	g->flushes++;
+	g->dirty_bands += dirty;
+	return (dirty);
+}
+
+static void
+evio_gpu_flush_thread(void *arg)
+{
+	struct evio_gpu_state *g = arg;
+	uint32_t total = 0;
+
+	pause_sbt("evio-gpu", SBT_1MS * 20, 0, C_HARDCLOCK);
+	while (!g->stop) {
+		total += evio_gpu_flush_dirty(g);
+		pause_sbt("evio-gpu", SBT_1MS * 16, 0, C_HARDCLOCK);
+	}
+	g->done = 1;
+	kproc_exit(0);
+}
+
+static int
+evio_gpu_attach(struct evcore_softc *sc, struct BarMap *bars)
+{
+	struct evio_gpu_state *g = &sc->gpu;
+	uint32_t x = 0, y = 0, w = 0, h = 0;
+	int rc;
+
+	memset(g, 0, sizeof(*g));
+	g->sc = sc;
+	g->running = 0;
+	rc = virtio_gpu_init_pci(&sc->hal, bars);
+	if (rc != 0) {
+		device_printf(sc->dev, "virtio_gpu_init_pci failed rc=%d\n", rc);
+		return (ENXIO);
+	}
+	(void)virtio_gpu_display_info(&x, &y, &w, &h);
+	if (w == 0 || h == 0) {
+		w = 1024;
+		h = 768;
+	}
+	/* Create the scanout framebuffer at the host display size. */
+	rc = virtio_gpu_framebuffer_init(w, h);
+	if (rc != 0) {
+		device_printf(sc->dev, "virtio_gpu_framebuffer_init %ux%u failed rc=%d\n",
+		    w, h, rc);
+		virtio_gpu_shutdown();
+		return (ENXIO);
+	}
+	g->width = virtio_gpu_width();
+	g->height = virtio_gpu_height();
+	g->stride = virtio_gpu_stride();
+	if (g->width == 0 || g->height == 0 || g->stride == 0) {
+		virtio_gpu_shutdown();
+		return (ENXIO);
+	}
+	g->band_count = (g->height + EVIO_GPU_BAND_H - 1) / EVIO_GPU_BAND_H;
+	g->band_hash = malloc(g->band_count * sizeof(uint64_t), M_DEVBUF,
+	    M_WAITOK | M_ZERO);
+	g->band_dirty = malloc(g->band_count, M_DEVBUF, M_WAITOK | M_ZERO);
+	mtx_init(&g->mtx, "evio-gpu", NULL, MTX_DEF);
+	/* Paint the initial screen so the host scanout is not stale/black. */
+	virtio_gpu_clear(0x20, 0x30, 0x40, 0xff);
+	g->running = 1;
+	g->stop = 0;
+	g->done = 0;
+	if (kproc_create(evio_gpu_flush_thread, g, &g->kproc, 0, 4, "evio-gpu") != 0) {
+		device_printf(sc->dev, "kproc_create(evio-gpu) failed\n");
+		g->running = 0;
+		mtx_destroy(&g->mtx);
+		free(g->band_hash, M_DEVBUF);
+		free(g->band_dirty, M_DEVBUF);
+		g->band_hash = NULL;
+		g->band_dirty = NULL;
+		virtio_gpu_shutdown();
+		return (ENXIO);
+	}
+	device_printf(sc->dev, "evio-gpu: framebuffer %ux%u stride=%u bands=%u\n",
+	    g->width, g->height, g->stride, g->band_count);
+	return (0);
+}
+
+static void
+evio_gpu_detach(struct evcore_softc *sc)
+{
+	struct evio_gpu_state *g = &sc->gpu;
+	int i;
+
+	if (!g->running)
+		return;
+	g->stop = 1;
+	for (i = 0; i < 200 && !g->done && g->kproc != NULL; i++)
+		pause_sbt("evio-gpuw", SBT_1MS, 0, C_HARDCLOCK);
+	g->running = 0;
+	mtx_destroy(&g->mtx);
+	if (g->band_hash != NULL) {
+		free(g->band_hash, M_DEVBUF);
+		g->band_hash = NULL;
+	}
+	if (g->band_dirty != NULL) {
+		free(g->band_dirty, M_DEVBUF);
+		g->band_dirty = NULL;
+	}
+	virtio_gpu_shutdown();
+	device_printf(sc->dev, "evio-gpu: stopped flushes=%u dirty_bands=%u\n",
+	    g->flushes, g->dirty_bands);
+}
+
 static int
 evcore_attach(device_t dev)
 {
@@ -1755,18 +1952,11 @@ evcore_attach(device_t dev)
 		return (0);
 	}
 	if (pci_get_device(dev) == 0x1050) {
-		struct EvioGpuTest t;
-
-		ev_gpu_selftest(&sc->hal, &bars, &t);
-		if (t.init_rc != 0) {
-			device_printf(dev, "virtio_gpu_init_pci failed rc=%d\n", t.init_rc);
+		error = evio_gpu_attach(sc, &bars);
+		if (error != 0) {
 			evcore_unmap_bars(sc);
-			return (ENXIO);
+			return (error);
 		}
-		device_printf(dev, "gpu disp=%ux%u fb=%ux%u flush=%d\n",
-		    t.disp_w, t.disp_h, t.width, t.height, t.flush_rc);
-		device_printf(dev, t.pass ? "GPU_TEST PASS\n" : "GPU_TEST FAIL\n");
-		evcore_unmap_bars(sc);
 		sc->gpu_mode = 1;
 		return (0);
 	}
@@ -1869,13 +2059,18 @@ evcore_detach(device_t dev)
 		sc->net_mode = 0;
 		return (0);
 	}
+	if (sc->gpu_mode) {
+		evio_gpu_detach(sc);
+		evcore_unmap_bars(sc);
+		sc->gpu_mode = 0;
+		return (0);
+	}
 	if (sc->rng_mode || sc->balloon_mode ||
-	    sc->input_mode || sc->gpu_mode || sc->snd_mode || sc->evio_mode) {
+	    sc->input_mode || sc->snd_mode || sc->evio_mode) {
 		sc->rng_mode = 0;
 		sc->balloon_mode = 0;
 		sc->net_mode = 0;
 		sc->input_mode = 0;
-		sc->gpu_mode = 0;
 		sc->snd_mode = 0;
 		if (sc->evio_evrp) {
 			sc->evio_evrp = 0;

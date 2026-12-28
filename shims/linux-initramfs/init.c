@@ -842,6 +842,119 @@ int main(void) {
                     console_write(t.pass ? "SHIM: GPU_TEST PASS\n" : "SHIM: GPU_TEST FAIL\n");
                     goto done;
                 }
+                if (strstr(cb, "gpu_dirty=1")) {
+                    /* Phase I: real framebuffer + dirty-band (16-row) flush via flush_rect. */
+                    if (pci_open(0x1050) < 0) { console_write("SHIM: no virtio-gpu pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    {
+                        struct BarMap bg;
+                        uint32_t x = 0, y = 0, w = 0, h = 0, bcount, b, dirty, dirty2, dirty3;
+                        uint64_t *bhash;
+                        uint8_t *bdirty;
+                        uint8_t *fb;
+                        for (int i = 0; i < 6; i++) bg.bases[i] = pci_bar_base[i];
+                        if (virtio_gpu_init_pci(&HAL, &bg) != 0) { console_write("SHIM: gpu_dirty init fail\n"); goto done; }
+                        { int32_t drc = virtio_gpu_display_info(&x, &y, &w, &h);
+                          int32_t frc;
+                          char l[160]; char *q = l;
+                          q = app(q, "SHIM: gpu_dirty disp_rc="); q = fmt_u64(q, (unsigned long long)(drc < 0 ? 0 : drc));
+                          q = app(q, " w="); q = fmt_u64(q, (unsigned long long)w);
+                          q = app(q, " h="); q = fmt_u64(q, (unsigned long long)h);
+                          q = app(q, "\n"); *q = 0; console_write(l);
+                          /* The initramfs HAL needs physically contiguous anon pages, so
+                           * keep the test framebuffer small (2 pages). */
+                          w = 64; h = 32;
+                          frc = virtio_gpu_framebuffer_init(w, h);
+                          if (frc != 0) { console_write("SHIM: gpu_dirty fb fail\n"); goto done; }
+                        }
+                        w = virtio_gpu_width(); h = virtio_gpu_height();
+                        fb = virtio_gpu_framebuffer();
+                        bcount = (h + 15) / 16;
+                        bhash = calloc(bcount, sizeof(uint64_t));
+                        bdirty = calloc(bcount, 1);
+                        /* Scan 1: freshly cleared framebuffer -> every band differs from hash 0. */
+                        virtio_gpu_clear(0x10, 0x20, 0x30, 0xff);
+                        dirty = 0;
+                        for (b = 0; b < bcount; b++) {
+                            uint32_t y0 = b * 16, y1 = y0 + 16;
+                            uint64_t hh = 1469598103934665603ULL;
+                            const uint8_t *q;
+                            size_t n, i;
+                            if (y1 > h) y1 = h;
+                            q = fb + (size_t)y0 * virtio_gpu_stride();
+                            n = (size_t)(y1 - y0) * virtio_gpu_stride();
+                            for (i = 0; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, q + i, 8); hh = (hh ^ v) * 1099511628211ULL; }
+                            for (; i < n; i++) hh = (hh ^ q[i]) * 1099511628211ULL;
+                            if (hh != bhash[b]) { bhash[b] = hh; bdirty[b] = 1; dirty++; } else bdirty[b] = 0;
+                        }
+                        /* Coalesce + flush dirty bands. */
+                        {
+                            uint32_t flushes = 0;
+                            int rc = 0;
+                            for (b = 0; b < bcount; ) {
+                                uint32_t b0, y0, y1;
+                                if (!bdirty[b]) { b++; continue; }
+                                b0 = b;
+                                while (b < bcount && bdirty[b]) b++;
+                                y0 = b0 * 16; y1 = b * 16; if (y1 > h) y1 = h;
+                                rc = virtio_gpu_flush_rect(0, y0, w, y1 - y0);
+                                flushes++;
+                            }
+                            dirty2 = 0;
+                            for (b = 0; b < bcount; b++) {
+                                uint32_t y0 = b * 16, y1 = y0 + 16;
+                                uint64_t hh = 1469598103934665603ULL;
+                                const uint8_t *q;
+                                size_t n, i;
+                                if (y1 > h) y1 = h;
+                                q = fb + (size_t)y0 * virtio_gpu_stride();
+                                n = (size_t)(y1 - y0) * virtio_gpu_stride();
+                                for (i = 0; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, q + i, 8); hh = (hh ^ v) * 1099511628211ULL; }
+                                for (; i < n; i++) hh = (hh ^ q[i]) * 1099511628211ULL;
+                                if (hh != bhash[b]) { bhash[b] = hh; bdirty[b] = 1; dirty2++; } else bdirty[b] = 0;
+                            }
+                            /* Small update in band 2 only (rows 32..40). */
+                            virtio_gpu_fill_rect(8, 8, 16, 8, 0xff, 0x00, 0x00, 0xff);
+                            dirty3 = 0;
+                            for (b = 0; b < bcount; b++) {
+                                uint32_t y0 = b * 16, y1 = y0 + 16;
+                                uint64_t hh = 1469598103934665603ULL;
+                                const uint8_t *q;
+                                size_t n, i;
+                                if (y1 > h) y1 = h;
+                                q = fb + (size_t)y0 * virtio_gpu_stride();
+                                n = (size_t)(y1 - y0) * virtio_gpu_stride();
+                                for (i = 0; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, q + i, 8); hh = (hh ^ v) * 1099511628211ULL; }
+                                for (; i < n; i++) hh = (hh ^ q[i]) * 1099511628211ULL;
+                                if (hh != bhash[b]) { bhash[b] = hh; bdirty[b] = 1; dirty3++; } else bdirty[b] = 0;
+                            }
+                            {
+                                char *p = line;
+                                p = app(p, "SHIM: gpu_dirty fb="); p = fmt_u64(p, (unsigned long long)w);
+                                p = app(p, "x"); p = fmt_u64(p, (unsigned long long)h);
+                                p = app(p, " bands="); p = fmt_u64(p, (unsigned long long)bcount);
+                                p = app(p, " dirty1="); p = fmt_u64(p, (unsigned long long)dirty);
+                                p = app(p, " flush_rc="); p = fmt_u64(p, (unsigned long long)(rc < 0 ? 0 : rc));
+                                p = app(p, " flushes="); p = fmt_u64(p, (unsigned long long)flushes);
+                                p = app(p, " dirty2="); p = fmt_u64(p, (unsigned long long)dirty2);
+                                p = app(p, " dirty3="); p = fmt_u64(p, (unsigned long long)dirty3);
+                                p = app(p, "\n"); *p = 0;
+                                console_write(line);
+                            }
+                            console_write((dirty == bcount && rc == 0 && dirty2 == 0 && dirty3 == 1)
+                                ? "SHIM: GPU_DIRTY PASS\n" : "SHIM: GPU_DIRTY FAIL\n");
+                        }
+                        virtio_gpu_shutdown();
+                    }
+                    goto done;
+                }
                 if (strstr(cb, "snd=1")) {
                     if (pci_open(0x1059) < 0) { console_write("SHIM: no virtio-snd pci device\n"); goto done; }
                     {
