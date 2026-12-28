@@ -1871,6 +1871,13 @@ static int ev_try_evio_rpc(void)
 					(const uint8_t *)"fileos-windows-1") == 0) {
 					HANDLE th = NULL;
 					sEvioRpc = 1;
+					/* Negotiate the evio control plane BEFORE starting the RPC poll
+					 * thread: evio_ctrl_init() polls the channel itself and the Rust
+					 * core state is not reentrant. */
+					int32_t crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
+					evio_ctrl_set_hotplug(w_ctrl_volume, NULL);
+					ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
+					    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 					if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
 						NULL, NULL, ev_rpc_thread, NULL))) {
 						ZwClose(th);
@@ -1878,10 +1885,6 @@ static int ev_try_evio_rpc(void)
 						sEvKeepBars = 1;
 						ev_diag("EVRP_OVER_EVIO started\n");
 						ev_report("rpc server running on evio-channel\n");
-						int32_t crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
-				evio_ctrl_set_hotplug(w_ctrl_volume, NULL);
-						ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
-						    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 						return 1;
 					}
 					sEvioRpc = 0;
