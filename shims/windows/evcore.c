@@ -1623,6 +1623,41 @@ static int32_t w_ctrl_volume(uint32_t volume, uint64_t sectors, uint8_t read_onl
 	return 0;
 }
 
+/* Phase H: forward PORT_ADD/REMOVE to the evio-net NDIS miniport control device
+ * \??\EvioNetCtl (IOCTLs 0x00224400 add / 0x00224404 remove / 0x00224408 list; struct
+ * {u32 port; u8 mac[6]; u8 pad[2]}). Returns 0 when evio-net accepted it, -19 when no
+ * evio-net driver is bound. */
+static int32_t w_ctrl_port(uint32_t port, const uint8_t *mac, uint8_t add)
+{
+	UNICODE_STRING sym;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	NTSTATUS st;
+	uint64_t req[2];
+
+	RtlInitUnicodeString(&sym, L"\\??\\EvioNetCtl");
+	InitializeObjectAttributes(&oa, &sym, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	st = ZwOpenFile(&h, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb,
+	    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+	if (!NT_SUCCESS(st))
+		return -19;
+	req[0] = 0;
+	req[1] = 0;
+	((uint32_t *)&req[0])[0] = port;
+	if (mac && add)
+		memcpy((uint8_t *)&req[0] + 4, mac, 6);
+	memset(&iosb, 0, sizeof(iosb));
+	/* CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x910 add / 0x911 remove, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+	st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
+	    (0x22 << 16) | ((add ? 0x910 : 0x911) << 2), req, sizeof(req), req, sizeof(req));
+	ZwClose(h);
+	if (!NT_SUCCESS(st))
+		return -19;
+	ev_report("evio-net: PORT_%s id=%u\n", add ? "ADD" : "REMOVE", (unsigned)port);
+	return 0;
+}
+
 static struct FileOpsTable sEvrpOps = {
 	NULL,
 	w_read_file, w_write_file, w_stat_file, w_list_dir, w_delete_file,
@@ -1772,7 +1807,7 @@ static void run_device(struct HalCtx *c, u16 did)
 					sEvioRpc = 0;
 				}
 				int32_t crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
-				evio_ctrl_set_hotplug(w_ctrl_volume, NULL);
+				evio_ctrl_set_hotplug(w_ctrl_volume, w_ctrl_port);
 				ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
 				    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 			}
@@ -1889,7 +1924,7 @@ static int ev_try_evio_rpc(void)
 						}
 						crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
 					}
-					evio_ctrl_set_hotplug(w_ctrl_volume, NULL);
+					evio_ctrl_set_hotplug(w_ctrl_volume, w_ctrl_port);
 					ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
 					    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 					if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,

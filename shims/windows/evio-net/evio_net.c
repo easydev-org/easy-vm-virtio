@@ -70,6 +70,7 @@ static NDIS_STATUS
 evio_net_query(PEVIO_NET_ADAPTER a, PNDIS_OID_REQUEST req)
 {
     NDIS_OID oid = req->DATA.QUERY_INFORMATION.Oid;
+    PEVIO_NET_PORT port = req->PortNumber ? evio_net_port_by_id(a, req->PortNumber) : NULL;
     PVOID buf = req->DATA.QUERY_INFORMATION.InformationBuffer;
     UINT cap = req->DATA.QUERY_INFORMATION.InformationBufferLength;
     UINT out = 0;
@@ -118,7 +119,7 @@ evio_net_query(PEVIO_NET_ADAPTER a, PNDIS_OID_REQUEST req)
         v32 = 1500;
         goto u32;
     case OID_GEN_CURRENT_PACKET_FILTER:
-        v32 = a->packet_filter;
+        v32 = port ? (ULONG)port->packet_filter : a->packet_filter;
         goto u32;
     case OID_GEN_DRIVER_VERSION:
         v16 = 0x0100; /* NDIS 6.0 */
@@ -130,7 +131,10 @@ evio_net_query(PEVIO_NET_ADAPTER a, PNDIS_OID_REQUEST req)
         v32 = NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND;
         goto u32;
     case OID_GEN_MEDIA_CONNECT_STATUS:
-        v32 = a->link_up ? NdisMediaStateConnected : NdisMediaStateDisconnected;
+        if (port)
+            v32 = port->active ? NdisMediaStateConnected : NdisMediaStateDisconnected;
+        else
+            v32 = a->link_up ? NdisMediaStateConnected : NdisMediaStateDisconnected;
         goto u32;
     case OID_GEN_VENDOR_DRIVER_VERSION:
         v32 = 0x00010000;
@@ -150,10 +154,15 @@ evio_net_query(PEVIO_NET_ADAPTER a, PNDIS_OID_REQUEST req)
             NDIS_STATISTICS_DIRECTED_BYTES_XMIT_SUPPORTED | NDIS_STATISTICS_DIRECTED_FRAMES_XMIT_SUPPORTED |
             NDIS_STATISTICS_DIRECTED_BYTES_RCV_SUPPORTED | NDIS_STATISTICS_DIRECTED_FRAMES_RCV_SUPPORTED |
             NDIS_STATISTICS_RCV_NO_BUFFER_SUPPORTED;
-        si.ifHCOutOctets = (ULONG64)a->tx_bytes;
-        si.ifHCOutUcastPkts = (ULONG64)a->tx_frames;
-        si.ifHCInOctets = (ULONG64)a->rx_bytes;
-        si.ifHCInUcastPkts = (ULONG64)a->rx_frames;
+        if (port) {
+            si.ifHCInOctets = (ULONG64)port->rx_bytes;
+            si.ifHCInUcastPkts = (ULONG64)port->rx_frames;
+        } else {
+            si.ifHCOutOctets = (ULONG64)a->tx_bytes;
+            si.ifHCOutUcastPkts = (ULONG64)a->tx_frames;
+            si.ifHCInOctets = (ULONG64)a->rx_bytes;
+            si.ifHCInUcastPkts = (ULONG64)a->rx_frames;
+        }
         si.ifOutErrors = (ULONG64)a->tx_errors;
         si.ifInErrors = (ULONG64)a->rx_errors;
         if (cap < sizeof(si)) { req->DATA.QUERY_INFORMATION.BytesNeeded = sizeof(si); return NDIS_STATUS_BUFFER_TOO_SHORT; }
@@ -183,7 +192,7 @@ evio_net_query(PEVIO_NET_ADAPTER a, PNDIS_OID_REQUEST req)
     case OID_802_3_PERMANENT_ADDRESS:
     case OID_802_3_CURRENT_ADDRESS:
         if (cap < 6) { req->DATA.QUERY_INFORMATION.BytesNeeded = 6; return NDIS_STATUS_BUFFER_TOO_SHORT; }
-        RtlCopyMemory(buf, a->mac, 6);
+        RtlCopyMemory(buf, port ? port->mac : a->mac, 6);
         out = 6;
         break;
     case OID_802_3_MAXIMUM_LIST_SIZE:
@@ -239,12 +248,16 @@ static NDIS_STATUS
 evio_net_set(PEVIO_NET_ADAPTER a, PNDIS_OID_REQUEST req)
 {
     NDIS_OID oid = req->DATA.SET_INFORMATION.Oid;
+    PEVIO_NET_PORT port = req->PortNumber ? evio_net_port_by_id(a, req->PortNumber) : NULL;
     switch (oid) {
     case OID_GEN_CURRENT_PACKET_FILTER: {
         ULONG f = 0;
         if (req->DATA.SET_INFORMATION.InformationBufferLength >= sizeof(ULONG))
             RtlCopyMemory(&f, req->DATA.SET_INFORMATION.InformationBuffer, sizeof(ULONG));
-        a->packet_filter = f;
+        if (port)
+            port->packet_filter = f;
+        else
+            a->packet_filter = f;
         req->DATA.SET_INFORMATION.BytesRead = req->DATA.SET_INFORMATION.InformationBufferLength;
         return NDIS_STATUS_SUCCESS;
     }
@@ -286,26 +299,41 @@ static VOID evio_net_poll_once(PEVIO_NET_ADAPTER a)
         n = evio_net_hw_rx(a, frame, sizeof(frame));
         if (n <= 0)
             break;
-        if (n < 14 || a->packet_filter == 0)
+        if (n < 14)
             continue;
-        buf = NULL;
-        if (NdisAllocateMemoryWithTag((PVOID *)&buf, 2048, 'tvnE') != NDIS_STATUS_SUCCESS || buf == NULL)
-            break;
-        RtlCopyMemory(buf, frame, (size_t)n);
-        mdl = NdisAllocateMdl(a->MiniportAdapterHandle, buf, (ULONG)n);
-        if (mdl == NULL) {
-            NdisFreeMemoryWithTag(buf, 'tvnE');
-            break;
+        {
+            PEVIO_NET_PORT p = evio_net_port_by_rx_mac(a, frame, (ULONG)n);
+            NDIS_PORT_NUMBER pn = NDIS_DEFAULT_PORT_NUMBER;
+            ULONG filter = a->packet_filter;
+            if (p != NULL) {
+                pn = p->chars.PortNumber;
+                filter = (ULONG)p->packet_filter;
+            }
+            if (filter == 0)
+                continue;
+            buf = NULL;
+            if (NdisAllocateMemoryWithTag((PVOID *)&buf, 2048, 'tvnE') != NDIS_STATUS_SUCCESS || buf == NULL)
+                break;
+            RtlCopyMemory(buf, frame, (size_t)n);
+            mdl = NdisAllocateMdl(a->MiniportAdapterHandle, buf, (ULONG)n);
+            if (mdl == NULL) {
+                NdisFreeMemoryWithTag(buf, 'tvnE');
+                break;
+            }
+            nbl = NdisAllocateNetBufferAndNetBufferList(a->RecvNblPool, 0, 0, mdl, 0, (SIZE_T)n);
+            if (nbl == NULL) {
+                NdisFreeMdl(mdl);
+                NdisFreeMemoryWithTag(buf, 'tvnE');
+                break;
+            }
+            nbl->SourceHandle = a->MiniportAdapterHandle;
+            nbl->Status = NDIS_STATUS_SUCCESS;
+            if (p != NULL) {
+                InterlockedIncrement(&p->rx_frames);
+                InterlockedAdd(&p->rx_bytes, n);
+            }
+            NdisMIndicateReceiveNetBufferLists(a->MiniportAdapterHandle, nbl, pn, 1, 0);
         }
-        nbl = NdisAllocateNetBufferAndNetBufferList(a->RecvNblPool, 0, 0, mdl, 0, (SIZE_T)n);
-        if (nbl == NULL) {
-            NdisFreeMdl(mdl);
-            NdisFreeMemoryWithTag(buf, 'tvnE');
-            break;
-        }
-        nbl->SourceHandle = a->MiniportAdapterHandle;
-        nbl->Status = NDIS_STATUS_SUCCESS;
-        NdisMIndicateReceiveNetBufferLists(a->MiniportAdapterHandle, nbl, NDIS_DEFAULT_PORT_NUMBER, 1, 0);
     }
 }
 
@@ -523,6 +551,7 @@ evio_net_halt(NDIS_HANDLE ctx, NDIS_HALT_ACTION action)
         a->poll_thread = NULL;
         a->poll_thread_started = FALSE;
     }
+    evio_net_port_free_all(a);
     if (a->RecvNblPool != NULL) {
         NdisFreeNetBufferListPool(a->RecvNblPool);
         a->RecvNblPool = NULL;

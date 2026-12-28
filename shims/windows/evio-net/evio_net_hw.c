@@ -23,13 +23,17 @@ static void evio_net_cfg_refresh(PEVIO_NET_ADAPTER a)
         RtlZeroMemory(a->cfg + got, 256 - got);
 }
 
+/* NdisMGetBusData has no offset argument: it refreshes the whole 256-byte config space,
+ * which is ~64 ECAM (MMCONFIG) MMIO exits in the guest kernel HAL. The Rust virtio-net core
+ * re-probes the PCI capability list on every TX/RX (transport() -> VirtioPci::probe), so
+ * refreshing per read caused thousands of VM exits per frame. The config space is static
+ * for the adapter lifetime; writes are mirrored into the snapshot below. */
 static uint32_t h_pci_read_config(void *ctx, uint16_t off, uint8_t len)
 {
     PEVIO_NET_ADAPTER a = (PEVIO_NET_ADAPTER)ctx;
     uint32_t val = 0;
     if (len > 4) len = 4;
     if (off + len > 256) return 0;
-    evio_net_cfg_refresh(a);
     RtlCopyMemory(&val, &a->cfg[off], len);
     return val;
 }
@@ -39,6 +43,8 @@ static void h_pci_write_config(void *ctx, uint16_t off, uint8_t len, uint32_t va
     PEVIO_NET_ADAPTER a = (PEVIO_NET_ADAPTER)ctx;
     if (len > 4) len = 4;
     NdisMSetBusData(a->MiniportAdapterHandle, PCI_WHICHSPACE_CONFIG, off, &val, len);
+    if (off + len <= 256)
+        RtlCopyMemory(&a->cfg[off], &val, len);
 }
 
 static int h_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
@@ -77,7 +83,30 @@ static uint64_t h_now_us(void *ctx)
     return (uint64_t)c.QuadPart / 10;
 }
 
-static void h_delay_us(void *ctx, uint32_t us) { (void)ctx; KeStallExecutionProcessor(us); }
+/* Busy-wait on the performance counter (TSC) instead of KeStallExecutionProcessor, whose
+ * HAL implementation polls the HPET main counter (one MMIO exit per read). */
+static void h_delay_us(void *ctx, uint32_t us)
+{
+    LARGE_INTEGER freq, a, b;
+    uint64_t ticks;
+    (void)ctx;
+    if (us == 0)
+        return;
+    freq.QuadPart = 0;
+    a = KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0) {
+        KeStallExecutionProcessor(us);
+        return;
+    }
+    ticks = (uint64_t)freq.QuadPart * (uint64_t)us / 1000000ULL;
+    if (ticks == 0)
+        ticks = 1;
+    for (;;) {
+        b = KeQueryPerformanceCounter(NULL);
+        if ((uint64_t)(b.QuadPart - a.QuadPart) >= ticks)
+            break;
+    }
+}
 static size_t h_page_size(void *ctx) { (void)ctx; return PAGE_SIZE; }
 static void h_log(void *ctx, uint8_t level, const uint8_t *msg, size_t len)
 {
@@ -147,6 +176,8 @@ static void map_bars(PEVIO_NET_ADAPTER a)
     }
 }
 
+static PEVIO_NET_ADAPTER g_evio_net_adapter;
+
 NTSTATUS evio_net_hw_start(PEVIO_NET_ADAPTER a, NDIS_HANDLE adapter_handle)
 {
     uint16_t cmd = 0;
@@ -193,12 +224,16 @@ NTSTATUS evio_net_hw_start(PEVIO_NET_ADAPTER a, NDIS_HANDLE adapter_handle)
     virtio_net_mac_inst(a->net_inst, a->mac);
     a->link_up = virtio_net_link_up_inst(a->net_inst) != 0;
     a->ready = 1;
+    g_evio_net_adapter = a;
+    evio_net_ctl_create(NULL);
     return STATUS_SUCCESS;
 }
 
 VOID evio_net_hw_stop(PEVIO_NET_ADAPTER a)
 {
     int i;
+    if (g_evio_net_adapter == a)
+        g_evio_net_adapter = NULL;
     if (a->net_inst >= 0) {
         virtio_net_shutdown_inst(a->net_inst);
         virtio_net_free_inst(a->net_inst);
@@ -239,4 +274,298 @@ int evio_net_hw_rx(PEVIO_NET_ADAPTER a, UCHAR *buf, ULONG cap)
         InterlockedIncrement(&a->rx_errors);
     }
     return rc;
+}
+
+
+/* ---- Phase H: evio-net PORT_ADD / PORT_REMOVE hotplug via NDIS ports ----
+ *
+ * The PCI function is a single stable virtio-net controller; hot-added ports are
+ * OS-native NDIS ports on that miniport (allocated with NdisMAllocatePort and
+ * activated/deactivated with NdisMNetPnPEvent). evcore.sys forwards the evio-channel
+ * PORT_ADD/PORT_REMOVE control frames to \??\EvioNetCtl:
+ *   IOCTL add    = CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x910, METHOD_BUFFERED, FILE_ANY_ACCESS)
+ *   IOCTL remove = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x911, ...)
+ *   IOCTL list   = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x912, ...)
+ */
+
+#define EVIO_NET_CTL_DEVICE_NAME   L"\\Device\\EvioNetCtl"
+#define EVIO_NET_CTL_SYMLINK_NAME  L"\\??\\EvioNetCtl"
+#define EVIO_NET_IOCTL_ADD     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x910, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define EVIO_NET_IOCTL_REMOVE  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x911, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define EVIO_NET_IOCTL_LIST    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x912, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _EVIO_NET_PORT_REQ {
+    UINT32 port;
+    UINT8 mac[6];
+    UINT8 pad[2];
+} EVIO_NET_PORT_REQ;
+
+typedef struct _EVIO_NET_PORT_LIST {
+    UINT32 count;
+    UINT32 ports[EVIO_NET_MAX_PORTS];
+    UINT8 macs[EVIO_NET_MAX_PORTS][8];
+    UINT32 ndis[EVIO_NET_MAX_PORTS];
+} EVIO_NET_PORT_LIST;
+
+NTSTATUS IoCreateDriver(PUNICODE_STRING DriverName, PDRIVER_INITIALIZE InitializationRoutine);
+
+static KMUTEX g_evio_net_port_mtx;
+static int g_evio_net_port_mtx_init;
+static int g_evio_net_ctl_created;
+
+static void evio_net_port_lock_init(void)
+{
+    if (!g_evio_net_port_mtx_init) {
+        KeInitializeMutex(&g_evio_net_port_mtx, 0);
+        g_evio_net_port_mtx_init = 1;
+    }
+}
+
+static void evio_net_port_lock(void)
+{
+    evio_net_port_lock_init();
+    KeWaitForSingleObject(&g_evio_net_port_mtx, Executive, KernelMode, FALSE, NULL);
+}
+
+static void evio_net_port_unlock(void)
+{
+    KeReleaseMutex(&g_evio_net_port_mtx, FALSE);
+}
+
+PEVIO_NET_ADAPTER evio_net_hw_active(void) { return g_evio_net_adapter; }
+
+PEVIO_NET_PORT evio_net_port_by_id(PEVIO_NET_ADAPTER a, UINT32 id)
+{
+    if (!a || id == 0 || id >= EVIO_NET_MAX_PORTS)
+        return NULL;
+    if (!a->ports[id].present)
+        return NULL;
+    return &a->ports[id];
+}
+
+/* Pick the hot-added port whose MAC matches the destination address of a received
+ * frame; NULL means the frame belongs to the default port (0). */
+PEVIO_NET_PORT evio_net_port_by_rx_mac(PEVIO_NET_ADAPTER a, const UCHAR *frame, ULONG len)
+{
+    UINT32 i;
+    if (!a || len < 6)
+        return NULL;
+    for (i = 1; i < EVIO_NET_MAX_PORTS; i++) {
+        PEVIO_NET_PORT p = &a->ports[i];
+        if (p->present && p->active && RtlEqualMemory(p->mac, frame, 6))
+            return p;
+    }
+    return NULL;
+}
+
+static int evio_net_ndis_activate(PEVIO_NET_ADAPTER a, PEVIO_NET_PORT p, UINT8 activate)
+{
+    NET_PNP_EVENT_NOTIFICATION n;
+    NDIS_PORT port;
+    NDIS_PORT_NUMBER num;
+    NDIS_STATUS st;
+
+    RtlZeroMemory(&n, sizeof(n));
+    n.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+    n.Header.Revision = NET_PNP_EVENT_NOTIFICATION_REVISION_1;
+    n.Header.Size = NDIS_SIZEOF_NET_PNP_EVENT_NOTIFICATION_REVISION_1;
+    n.PortNumber = 0;
+    if (activate) {
+        RtlZeroMemory(&port, sizeof(port));
+        port.Next = NULL;
+        port.PortCharacteristics = p->chars;
+        n.NetPnPEvent.NetEvent = NetEventPortActivation;
+        n.NetPnPEvent.Buffer = &port;
+        n.NetPnPEvent.BufferLength = sizeof(port);
+    } else {
+        num = p->chars.PortNumber;
+        n.NetPnPEvent.NetEvent = NetEventPortDeactivation;
+        n.NetPnPEvent.Buffer = &num;
+        n.NetPnPEvent.BufferLength = sizeof(num);
+    }
+    st = NdisMNetPnPEvent(a->MiniportAdapterHandle, &n);
+    return st == NDIS_STATUS_SUCCESS ? 0 : -5;
+}
+
+INT32 evio_net_port_add(PEVIO_NET_ADAPTER a, UINT32 id, const UCHAR *mac)
+{
+    PEVIO_NET_PORT p;
+    NDIS_PORT_CHARACTERISTICS c;
+    NDIS_STATUS st;
+    INT32 rc = 0;
+
+    if (!a || !a->ready)
+        return -19;
+    if (id == 0 || id >= EVIO_NET_MAX_PORTS || mac == NULL)
+        return -22;
+    if ((mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0)
+        return -22;
+    evio_net_port_lock();
+    p = &a->ports[id];
+    if (p->present) {
+        evio_net_port_unlock();
+        return -17;
+    }
+    RtlZeroMemory(&c, sizeof(c));
+    c.Header.Type = NDIS_OBJECT_TYPE_PORT_CHARACTERISTICS;
+    c.Header.Revision = NDIS_PORT_CHARACTERISTICS_REVISION_1;
+    c.Header.Size = NDIS_SIZEOF_PORT_CHARACTERISTICS_REVISION_1;
+    c.PortNumber = 0; /* NDIS assigns */
+    c.Flags = NDIS_PORT_CHAR_USE_DEFAULT_AUTH_SETTINGS;
+    c.Type = NdisPortTypeUndefined;
+    c.MediaConnectState = MediaConnectStateConnected;
+    c.XmitLinkSpeed = 1000000000ULL;
+    c.RcvLinkSpeed = 1000000000ULL;
+    c.Direction = NET_IF_DIRECTION_SENDRECEIVE;
+    c.SendControlState = NdisPortControlStateControlled;
+    c.RcvControlState = NdisPortControlStateControlled;
+    c.SendAuthorizationState = NdisPortAuthorized;
+    c.RcvAuthorizationState = NdisPortAuthorized;
+    st = NdisMAllocatePort(a->MiniportAdapterHandle, &c);
+    if (st != NDIS_STATUS_SUCCESS) {
+        evio_net_port_unlock();
+        return -12;
+    }
+    RtlZeroMemory(p, sizeof(*p));
+    p->id = id;
+    RtlCopyMemory(p->mac, mac, 6);
+    p->chars = c;
+    p->present = 1;
+    p->active = 0;
+    p->packet_filter = a->packet_filter ? a->packet_filter : 0;
+    /* Activation is a PnP notification: must not hold our mutex across NDIS callbacks
+     * that may re-enter the miniport (OID/send). */
+    evio_net_port_unlock();
+    rc = evio_net_ndis_activate(a, p, 1);
+    evio_net_port_lock();
+    if (rc == 0) {
+        p->active = 1;
+    } else {
+        NdisMFreePort(a->MiniportAdapterHandle, p->chars.PortNumber);
+        RtlZeroMemory(p, sizeof(*p));
+    }
+    evio_net_port_unlock();
+    return rc;
+}
+
+INT32 evio_net_port_remove(PEVIO_NET_ADAPTER a, UINT32 id)
+{
+    PEVIO_NET_PORT p;
+    INT32 rc = 0;
+
+    if (!a || !a->ready)
+        return -19;
+    if (id == 0 || id >= EVIO_NET_MAX_PORTS)
+        return -22;
+    evio_net_port_lock();
+    p = &a->ports[id];
+    if (!p->present) {
+        evio_net_port_unlock();
+        return -2;
+    }
+    p->active = 0;
+    evio_net_port_unlock();
+    if (p->chars.PortNumber != 0)
+        evio_net_ndis_activate(a, p, 0);
+    NdisMFreePort(a->MiniportAdapterHandle, p->chars.PortNumber);
+    evio_net_port_lock();
+    RtlZeroMemory(p, sizeof(*p));
+    evio_net_port_unlock();
+    return rc;
+}
+
+VOID evio_net_port_free_all(PEVIO_NET_ADAPTER a)
+{
+    UINT32 i;
+    if (!a)
+        return;
+    for (i = 1; i < EVIO_NET_MAX_PORTS; i++) {
+        if (a->ports[i].present)
+            evio_net_port_remove(a, i);
+    }
+}
+
+static NTSTATUS NTAPI evio_net_ctl_dispatch(PDEVICE_OBJECT dev, PIRP irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR info = 0;
+    (void)dev;
+
+    if (sp->MajorFunction == IRP_MJ_CREATE || sp->MajorFunction == IRP_MJ_CLOSE ||
+        sp->MajorFunction == IRP_MJ_CLEANUP) {
+        status = STATUS_SUCCESS;
+    } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL) {
+        ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
+        ULONG inlen = sp->Parameters.DeviceIoControl.InputBufferLength;
+        ULONG outlen = sp->Parameters.DeviceIoControl.OutputBufferLength;
+        PVOID buf = irp->AssociatedIrp.SystemBuffer;
+        PEVIO_NET_ADAPTER a = g_evio_net_adapter;
+        if (!a) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else if (code == EVIO_NET_IOCTL_ADD && inlen >= sizeof(EVIO_NET_PORT_REQ) && buf) {
+            EVIO_NET_PORT_REQ *r = (EVIO_NET_PORT_REQ *)buf;
+            INT32 rc = evio_net_port_add(a, r->port, r->mac);
+            status = rc == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+            info = sizeof(EVIO_NET_PORT_REQ);
+        } else if (code == EVIO_NET_IOCTL_REMOVE && inlen >= sizeof(EVIO_NET_PORT_REQ) && buf) {
+            EVIO_NET_PORT_REQ *r = (EVIO_NET_PORT_REQ *)buf;
+            INT32 rc = evio_net_port_remove(a, r->port);
+            status = rc == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+            info = sizeof(EVIO_NET_PORT_REQ);
+        } else if (code == EVIO_NET_IOCTL_LIST && outlen >= sizeof(EVIO_NET_PORT_LIST) && buf) {
+            EVIO_NET_PORT_LIST *l = (EVIO_NET_PORT_LIST *)buf;
+            UINT32 i;
+            RtlZeroMemory(l, sizeof(*l));
+            evio_net_port_lock();
+            for (i = 1; i < EVIO_NET_MAX_PORTS; i++) {
+                if (a->ports[i].present) {
+                    UINT32 n = l->count++;
+                    l->ports[n] = a->ports[i].id;
+                    RtlCopyMemory(l->macs[n], a->ports[i].mac, 6);
+                    l->ndis[n] = a->ports[i].chars.PortNumber;
+                }
+            }
+            evio_net_port_unlock();
+            info = sizeof(EVIO_NET_PORT_LIST);
+            status = STATUS_SUCCESS;
+        }
+    }
+    irp->IoStatus.Status = status;
+    irp->IoStatus.Information = info;
+    IofCompleteRequest(irp, IO_NO_INCREMENT);
+    return status;
+}
+
+static NTSTATUS NTAPI evio_net_ctl_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING regpath)
+{
+    UNICODE_STRING devname, symname;
+    PDEVICE_OBJECT dev = NULL;
+    NTSTATUS st;
+    (void)regpath;
+
+    RtlInitUnicodeString(&devname, EVIO_NET_CTL_DEVICE_NAME);
+    RtlInitUnicodeString(&symname, EVIO_NET_CTL_SYMLINK_NAME);
+    st = IoCreateDevice(driver, 0, &devname, FILE_DEVICE_UNKNOWN, 0, FALSE, &dev);
+    if (!NT_SUCCESS(st))
+        return st;
+    dev->Flags |= DO_BUFFERED_IO;
+    dev->Flags &= ~DO_DEVICE_INITIALIZING;
+    driver->MajorFunction[IRP_MJ_CREATE] = evio_net_ctl_dispatch;
+    driver->MajorFunction[IRP_MJ_CLOSE] = evio_net_ctl_dispatch;
+    driver->MajorFunction[IRP_MJ_CLEANUP] = evio_net_ctl_dispatch;
+    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = evio_net_ctl_dispatch;
+    st = IoCreateSymbolicLink(&symname, &devname);
+    return STATUS_SUCCESS;
+}
+
+VOID evio_net_ctl_create(PVOID driver_obj)
+{
+    UNICODE_STRING drvname;
+    (void)driver_obj;
+    if (g_evio_net_ctl_created)
+        return;
+    g_evio_net_ctl_created = 1;
+    RtlInitUnicodeString(&drvname, L"\\Driver\\EvioNetCtl");
+    (VOID)IoCreateDriver(&drvname, evio_net_ctl_driver_init);
 }
