@@ -969,6 +969,14 @@ w_write_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off, const ui
 	LARGE_INTEGER offv;
 	offv.QuadPart = (LONGLONG)off;
 	st = ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)data, (ULONG)len, &offv, NULL);
+	if (NT_SUCCESS(st)) {
+		/* Force the write through the cache to disk: /put is used to stage boot scripts and
+		 * drivers, and a later hard stop of the VM must not lose the file content. Use a
+		 * separate IO_STATUS_BLOCK so the write byte count is preserved. */
+		IO_STATUS_BLOCK fiosb;
+		memset(&fiosb, 0, sizeof(fiosb));
+		(void)ZwFlushBuffersFile(h, &fiosb);
+	}
 	ZwClose(h);
 	if (!NT_SUCCESS(st))
 		return -5;
