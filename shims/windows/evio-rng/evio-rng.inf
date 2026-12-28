@@ -1,0 +1,56 @@
+; Windows WDM PnP driver INF for evio-rng.sys (Easy Hypervisor evio-rng).
+;
+; A WDM function driver for the virtio-rng PCI function (1af4:1044 modern,
+; 1af4:1005 transitional), driving the shared Rust virtio-rng core.
+
+[Version]
+Signature="$Windows NT$"
+Class=System
+ClassGUID={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderString%
+CatalogFile=evio-rng.cat
+DriverVer=12/27/2026, 1.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+EvioRng.Files = 12
+
+[SourceDisksNames]
+0=%EvioRngDisk%
+
+[SourceDisksFiles]
+evio-rng.sys=0
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%EvioRngDeviceName% = EvioRng_Inst, PCI\VEN_1AF4&DEV_1044&SUBSYS_10441AF4&REV_01
+%EvioRngDeviceName% = EvioRng_Inst, PCI\VEN_1AF4&DEV_1044&SUBSYS_11001AF4&REV_01
+%EvioRngDeviceName% = EvioRng_Inst, PCI\VEN_1AF4&DEV_1044
+%EvioRngDeviceName% = EvioRng_Inst, PCI\VEN_1AF4&DEV_1005
+
+[EvioRng_Inst]
+CopyFiles = EvioRng.Files
+
+[EvioRng_Inst.Services]
+AddService = evio-rng,0x00000002,EvioRng_Service_Inst
+
+[EvioRng_Service_Inst]
+ServiceType = %SERVICE_KERNEL_DRIVER%
+StartType = %SERVICE_DEMAND_START%
+ErrorControl = %SERVICE_ERROR_NORMAL%
+ServiceBinary = %12%\evio-rng.sys
+
+[EvioRng.Files]
+evio-rng.sys
+
+[Strings]
+ProviderString="EasyDev"
+ManufacturerName="EasyDev"
+EvioRngDisk="Easy Hypervisor evio-rng"
+EvioRngDeviceName="Easy Hypervisor evio-rng Random Number Generator"
+
+SERVICE_DEMAND_START = 0x00000003
+SERVICE_KERNEL_DRIVER = 0x00000001
+SERVICE_ERROR_NORMAL = 0x00000001

@@ -1,0 +1,5 @@
+/evio-input.ld.sys
+/evio-input.sys
+/evio_input.obj
+/gnu_stubs.obj
+/guard_thunk.o

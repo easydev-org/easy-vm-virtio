@@ -1,0 +1,55 @@
+; Windows WDM PnP driver INF for evio-snd.sys (Easy Hypervisor evio-snd).
+;
+; A WDM function driver for the virtio-snd PCI function (1af4:1059 modern,
+; 0x1040 + VIRTIO_ID_SND=25), driving the shared Rust virtio-snd core.
+
+[Version]
+Signature="$Windows NT$"
+Class=MEDIA
+ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderString%
+CatalogFile=evio-snd.cat
+DriverVer=12/27/2026, 1.0.1.0
+PnpLockdown=1
+
+[DestinationDirs]
+EvioSnd.Files = 12
+
+[SourceDisksNames]
+0=%EvioSndDisk%
+
+[SourceDisksFiles]
+evio-snd.sys=0
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%EvioSndDeviceName% = EvioSnd_Inst, PCI\VEN_1AF4&DEV_1059&SUBSYS_10591AF4&REV_01
+%EvioSndDeviceName% = EvioSnd_Inst, PCI\VEN_1AF4&DEV_1059&SUBSYS_11001AF4&REV_01
+%EvioSndDeviceName% = EvioSnd_Inst, PCI\VEN_1AF4&DEV_1059
+
+[EvioSnd_Inst]
+CopyFiles = EvioSnd.Files
+
+[EvioSnd_Inst.Services]
+AddService = evio-snd,0x00000002,EvioSnd_Service_Inst
+
+[EvioSnd_Service_Inst]
+ServiceType = %SERVICE_KERNEL_DRIVER%
+StartType = %SERVICE_DEMAND_START%
+ErrorControl = %SERVICE_ERROR_NORMAL%
+ServiceBinary = %12%\evio-snd.sys
+
+[EvioSnd.Files]
+evio-snd.sys
+
+[Strings]
+ProviderString="EasyDev"
+ManufacturerName="EasyDev"
+EvioSndDisk="Easy Hypervisor evio-snd"
+EvioSndDeviceName="Easy Hypervisor evio-snd Audio Device"
+
+SERVICE_DEMAND_START = 0x00000003
+SERVICE_KERNEL_DRIVER = 0x00000001
+SERVICE_ERROR_NORMAL = 0x00000001

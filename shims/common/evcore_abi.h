@@ -136,6 +136,18 @@ extern int32_t virtio_blk_flush_inst(int32_t inst);
 extern uint8_t virtio_blk_last_status_inst(int32_t inst);
 extern void virtio_blk_shutdown_inst(int32_t inst);
 
+extern int32_t virtio_input_alloc_inst(void);
+extern void virtio_input_free_inst(int32_t inst);
+extern int32_t virtio_input_init_pci_inst(int32_t inst, const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_input_init_mmio_inst(int32_t inst, const struct HalTable *hal, size_t base);
+extern uint64_t virtio_input_features_inst(int32_t inst);
+extern int32_t virtio_input_name_inst(int32_t inst, uint8_t *out, size_t cap);
+extern int32_t virtio_input_devids_inst(int32_t inst, void *out);
+extern int32_t virtio_input_evbits_inst(int32_t inst, uint8_t ty, uint8_t *out);
+extern int32_t virtio_input_absinfo_inst(int32_t inst, uint8_t axis, uint32_t *out);
+extern int32_t virtio_input_read_inst(int32_t inst, uint8_t *out);
+extern int32_t virtio_input_wait_inst(int32_t inst, uint8_t *out, uint32_t timeout_us);
+extern void virtio_input_shutdown_inst(int32_t inst);
 extern int32_t virtio_input_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern int32_t virtio_input_init(const struct HalTable *hal, size_t base);
 extern uint64_t virtio_input_features(void);
