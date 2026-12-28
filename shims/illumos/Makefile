@@ -11,14 +11,14 @@ KMOD := evcore
 NETMOD := evio_net
 CC ?= /opt/gcc-14/bin/gcc
 LD ?= /usr/bin/ld
-CFLAGS := -I../common -mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float \
+CFLAGS := -I../common -Iinclude -mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float \
           -fno-asynchronous-unwind-tables -fno-pic -fno-stack-protector -fno-builtin \
           -D_KERNEL -O2 -Wall
 
 all: $(KMOD) $(NETMOD)
 
 $(KMOD): evcore.o virtio_core_kmod.o
-	$(LD) -ztype=kmod -o $@ evcore.o virtio_core_kmod.o
+	$(LD) -ztype=kmod -N drv/audio -o $@ evcore.o virtio_core_kmod.o
 
 $(NETMOD): evio_net.o virtio_core_kmod.o
 	$(LD) -ztype=kmod -N misc/gld -N misc/mac -N drv/ip -o $@ evio_net.o virtio_core_kmod.o
