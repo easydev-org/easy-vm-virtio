@@ -2868,6 +2868,11 @@ static struct evcore_softc evio_blk_sc;
 static struct evcore_softc evio_net_sc;
 static struct evcore_softc evinput_sc;
 static struct evcore_softc evballoon_sc;
+static struct evcore_softc evrng_sc;
+static struct evcore_softc evgpu_sc;
+static struct evcore_softc evsnd_sc;
+static struct evcore_softc evevio_sc;
+static struct evcore_softc evshm_sc;
 static int evio_blk_have, evio_net_have;
 
 /* Disable MSI-X left enabled by the in-kernel virtio driver before taking over. */
@@ -3033,9 +3038,17 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 					continue;
 				if (evcore_find_one(test_ids[i], &pa)) {
 					struct evcore_softc *isp;
+					switch (test_ids[i]) {
+					case 0x1052: isp = &evinput_sc; break;
+					case 0x1045: isp = &evballoon_sc; break;
+					case 0x1044: isp = &evrng_sc; break;
+					case 0x1050: isp = &evgpu_sc; break;
+					case 0x1059: isp = &evsnd_sc; break;
+					case 0x106a: isp = &evevio_sc; break;
+					case 0x106b: isp = &evshm_sc; break;
+					default: isp = &evcore_sc; break;
+					}
 					evcore_pci_quiesce(&pa);
-					isp = test_ids[i] == 0x1052 ? &evinput_sc :
-					    (test_ids[i] == 0x1045 ? &evballoon_sc : &evcore_sc);
 					evcore_attach(isp, &pa);
 					if (test_ids[i] == 0x1052 && isp->input_mode)
 						evcore_input_attach(isp);
@@ -3057,6 +3070,10 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			return (ENOENT);
 		if (evcore_sc.snd_mode)
 			evcore_snd_detach(&evcore_sc);
+		if (evsnd_sc.snd_mode) {
+			evcore_snd_detach(&evsnd_sc);
+			evsnd_sc.attached = 0;
+		}
 		if (evio_blk_have) {
 			evio_blk_detach(&evio_blk_sc);
 			evio_blk_have = 0;
@@ -3107,6 +3124,15 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			if (evcore_sc.rng_mode) {
 				rnd_detach_source(&evcore_sc.rnd_source);
 				virtio_rng_shutdown();
+			}
+			if (evrng_sc.rng_mode) {
+				rnd_detach_source(&evrng_sc.rnd_source);
+				virtio_rng_shutdown();
+				evrng_sc.rng_mode = 0;
+			}
+			if (evgpu_sc.gpu_mode) {
+				evgpu_sc.gpu_mode = 0;
+				evgpu_sc.attached = 0;
 			}
 			evcore_sc.attached = 0;
 			evcore_sc.blk_mode = 0;
