@@ -686,6 +686,12 @@ fn dispatch_inner(
         rpc::kind::KILL => {
             let pid = d.u64()?;
             let rc = ops.proc_kill(pid);
+            // A host-side EXEC timeout sends KILL after abandoning the job. Release the job
+            // slot so repeated timeouts do not exhaust the static job table (the next EXEC
+            // would otherwise fail with -ENOMEM / -12).
+            if let Some(idx) = jobs.iter().position(|j| j.used && j.pid == pid) {
+                jobs[idx] = Job::empty();
+            }
             e.i32(rc)?;
             Some(e.len())
         }

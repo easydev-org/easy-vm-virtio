@@ -1387,6 +1387,14 @@ w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	int slot = -1;
 	for (int i = 0; i < EVPROC_MAX; i++)
 		if (!wprocs[i].used) { slot = i; break; }
+	if (slot < 0) {
+		/* All slots are allocated: reclaim one whose job already finished (the guest
+		 * worker reported DONE but the host never polled its exit state, e.g. after a
+		 * host-side timeout). Without this the table leaks and EXEC fails with -12
+		 * after EVPROC_MAX jobs. */
+		for (int i = 0; i < EVPROC_MAX; i++)
+			if (wprocs[i].used && wprocs[i].done) { slot = i; break; }
+	}
 	if (slot < 0)
 		return -12;
 	WPROC *job = &wprocs[slot];
@@ -1472,6 +1480,10 @@ w_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outlen
 		*errlen = n;
 		*exited = (uint8_t)job->done;
 		*code = job->code;
+		/* The exited state is consumed by the host's JOB/EXEC_STATUS poll; free the slot
+		 * so long-lived guests do not exhaust the static job table. */
+		if (job->done)
+			job->used = 0;
 	}
 	ExReleaseFastMutex(&wprocs_lock);
 	return job ? 0 : -3;
