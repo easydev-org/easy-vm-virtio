@@ -2317,13 +2317,13 @@ evcore_attach(device_t dev)
 				evdev_support_event(sc->evdev, EV_SYN);
 				evdev_support_event(sc->evdev, EV_KEY);
 				if (virtio_input_evbits(EV_KEY, evb) == 0) {
-					for (i = 0; i < 128 * 8; i++)
+					for (i = 0; i < 128 * 8 && i < KEY_CNT; i++)
 						if (evb[i / 8] & (1 << (i % 8)))
 							evdev_support_key(sc->evdev, i);
 				}
 				if (virtio_input_evbits(EV_REL, evb) == 0) {
 					int any = 0;
-					for (i = 0; i < 128 * 8; i++)
+					for (i = 0; i < 128 * 8 && i < REL_CNT; i++)
 						if (evb[i / 8] & (1 << (i % 8))) {
 							evdev_support_event(sc->evdev, EV_REL);
 							evdev_support_rel(sc->evdev, i);
