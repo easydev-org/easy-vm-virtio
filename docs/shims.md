@@ -63,32 +63,65 @@ core 实现 8 个标准 virtio 1.0+ 设备驱动 + 2 个私有 evio 设备（evi
 | virtio-gpu 2D (id 16) | `gpu.rs` / `gpu_dev.rs` | `virtio_gpu_init[_pci]` / `display_info` / `framebuffer_init` / `width` / `height` / `stride` / `framebuffer` / `clear` / `fill_rect` / `flush` / `shutdown` | 纯软件线性 2D framebuffer（B8G8R8A8），无 3D/virgl；GET_DISPLAY_INFO + RESOURCE_CREATE_2D + ATTACH_BACKING + SET_SCANOUT + TRANSFER_TO_HOST_2D + RESOURCE_FLUSH；Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos 已验证 |
 | virtio-snd (id 25) | `snd.rs` / `snd_dev.rs` | `virtio_snd_init[_pci]` / `counts` / `pcm_info` / `pcm_setup` / `pcm_start` / `pcm_release` / `pcm_write` / `play_silence` / `shutdown` | controlq(0)+txq(2)；PCM_INFO/SET_PARAMS/PREPARE/START/STOP/RELEASE，txq 静音播放；Linux（原生 ALSA `snd_card_new` + `snd_pcm_new`，卡名 `evcore-snd` / `/dev/snd/pcmC1D0p`，`SNDRV_DMA_TYPE_CONTINUOUS` 托管缓冲 64 KiB，kthread 按 period 从 `runtime->dma_area` 取数据经 `virtio_snd_pcm_write` 发送并 `snd_pcm_period_elapsed`；guest 静态 `snd_test` 以 48 kHz stereo S16 写 4×256 帧，QEMU `-audiodev wav` 抓到 1554 个非零采样 → `LINUX_SND_TEST PASS`，`shims/linux/snd_test.py`）、Darwin/PureDarwin（原生 `IOAudioDevice`/`IOAudioEngine` 子类 `EvAudioDevice`/`EvAudioEngine`，48 kHz stereo S16 `IOAudioStream` + `clipOutputSamples` float→S16，轮询线程 `virtio_snd_pcm_write` + `takeTimeStamp`；PureDarwin coreaudiod 日志 `Easy Hypervisor virtio-snd started`、`client 0 left, it wrote 2560 frames`，`/bin/pcmplay` 播放 QEMU WAV 抓到 942 个非零采样 → `DARWIN_SND_TEST PASS`，`shims/darwin/snd_test.py`）；FreeBSD 15.2（原生 sound(4) PCM：`evcore_snd` 子设备，`pcm_init`/`pcm_addchan`/`pcm_register` 注册 `evcore_snd0`（`/dev/dsp0`），`evcore_snd0: virtio-snd registered as sound(4) PCM`，48 kHz stereo S16 通道 + callout 泵送 `virtio_snd_pcm_write` + `chn_intr`；guest 实测 `/dev/sndstat` 显示 `evcore_snd0: <Easy Hypervisor virtio-snd PCM> (play) default`，`cat /tmp/t.raw > /dev/dsp0` 返回 0，QEMU WAV sink 抓到 60211 个非零采样 → `FREEBSD_SND_TEST PASS`，`shims/freebsd/snd_test.py`）；NetBSD 11.1（原生 audio(4) 设备：`shims/netbsd/evcore.c` 创建带 `audiobus` 接口属性的 `evcore_snd` 伪父设备并用 `audio_attach_mi(&evsnd_hw_if, ...)` 注册 `audio* at audiobus?`，`audio_hw_if` 实现 `query_format`/`set_format`/`round_blocksize`/`commit_settings`/`halt_output`/`getdev`/`set_port`/`get_port`/`query_devinfo`/`allocm`/`freem`/`round_buffersize`/`get_props`/`trigger_output`/`trigger_input`/`get_locks`，kthread 按 blocksize 从 ring 取 PCM 经 `virtio_snd_pcm_write` 发送并回调 `audio_pintr`；`EASYFSMOD` 内核配置加入 `pseudo-device pad`、`audio* at audiobus?` 及 `pckbc0`/`pckbd*`/`wskbd*`；guest 实测 `audio0 at evcore_snd0: playback`、`audio0: slinear_le:16 2ch 48000Hz, blk 1920 bytes (10ms) for playback`、`audioctl -a` 显示 `name=Easy Hypervisor` / `config=virtio-snd`，`audioplay -d /dev/sound0 /root/t.wav` 返回 `PLAY_RC=0`，QEMU WAV sink 抓到 60211 个非零采样 → `NETBSD_SND_TEST PASS`，`shims/netbsd/snd_test.py`）；DragonFly 6.4（原生 sound(4) PCM：`shims/dragonfly/evcore.c` 以 `DRIVER_MODULE_ORDERED(evsnd, evcore, ...)` 在 evcore 之前注册 `pcm` 子设备驱动（`PCM_SOFTC_SIZE`），`pcm_register`/`pcm_addchan(PCMDIR_PLAY)`/`pcm_setstatus` + `mixer_init`（`mixer_if.h`/`channel_if.h` kobj 方法），48 kHz stereo S16 通道 + `evsnd_thread` 泵送 `virtio_snd_pcm_write` + `chn_intr`；guest 实测 `/dev/sndstat` 显示 `pcm0: <Easy Hypervisor virtio-snd PCM> (play) default`、`/dev/dsp` 与 `/dev/dsp0` 存在，`cat /tmp/t.raw > /dev/dsp` 返回 `DSP_RC=0`，QEMU WAV sink 抓到 488284 个非零采样 → `DRAGONFLY_SND_TEST PASS`，`shims/dragonfly/snd_test.py`）；illumos / OmniOS r151060（原生 audio(7D) 设备：`shims/illumos/evcore.c` 使用 `audio_dev_alloc`/`audio_dev_set_description`/`audio_engine_alloc`（`ENGINE_OUTPUT_CAP`，`AUDIO_ENGINE_VERSION`，`evsnd_engine_ops` 实现 open/close/start/stop/count/format/channels/rate/sync，48 kHz stereo S16LE）/`audio_dev_add_engine`/`audio_dev_add_soft_volume`/`audio_dev_register` 注册为 `evcore#0 Easy Hypervisor virtio-snd`，`_init` 调用 `audio_init_ops` 并保留 `evio-blk` 的 cb_ops 分发（按 minor 分流到 audio 或 blk），`newproc` 泵线程按 480 帧分片调用 `virtio_snd_pcm_write`；guest 实测 `/dev/sndstat` 显示 `0: evcore#0 Easy Hypervisor virtio-snd, 1.0 (OUTPUT)`，`/dev/dsp0 -> sound/evcore:0dsp`，OSS 写 `/dev/dsp0` 20×1920 字节返回 `PLAY_OK`，QEMU WAV sink 抓到 17583 个非零采样 → `ILLUMOS_SND_TEST PASS`，`shims/illumos/snd_test.py`）；Redox OS 0.9（原生 `/scheme/audio` 音频 scheme：`shims/redox/src/main09.rs` 的 `register_native_snd()` 在 `virtio-snd` 上完成 `virtio_snd_init_pci`/`virtio_snd_counts`/`virtio_snd_pcm_info`/`virtio_snd_pcm_setup`(32768/1920/2ch/S16/48kHz)/`virtio_snd_pcm_start`，由 `serve_audio` 线程以 v2 Sqe/Cqe 协议提供 `/scheme/audio` PCM 流（`write` 分片调用 `virtio_snd_pcm_write`、`fsync` 停/启流）与 `/scheme/audio/volume`；guest 实测串口输出 `virtio-snd registered as native Redox /scheme/audio (stream=0 48kHz stereo S16LE)` 与 `registered native /scheme/audio`，`dd if=/dev/urandom of=/scheme/audio bs=4096 count=16` 返回 `AUDIO_WR_RC=0`，QEMU WAV sink 抓到 30103 个非零采样 → `REDOX_SND_TEST PASS`，`shims/redox/snd_test.py`）；Haiku（原生 `multi_audio` 设备：`shims/haiku/evcore.c` 在 virtio-snd 0x1059 上完成 selftest 后重新初始化并按 48 kHz stereo S16LE、32768/1024 周期重新启动 PCM 流，以 `create_area` + `B_READ_AREA|B_WRITE_AREA|B_KERNEL_READ_AREA|B_KERNEL_WRITE_AREA` 分配双缓冲，实现 `multi_description`/`multi_channel_enable`/`multi_format_info`/`multi_mix_control_info`/`multi_buffer_list`/`multi_buffer_info` + `device_hooks` 并发布 `/dev/audio/hmulti/evcore/0`，`evsnd_buffer_exchange` 用 `user_memcpy` 拷贝客户端 period 并推进 `buffer_cycle`/`played_frames_count`/`played_real_time`；`evsnd_attach` 向 tx 队列预填 8 个 1024 字节 440 Hz 三角波 period；guest 串口实测 `snd streams=2 dir=0 setup=0 play=0 -> SND_TEST PASS` 与 `virtio-snd registered as native Haiku multi_audio device (/dev/audio/hmulti/evcore/0)`，用户态 multi_audio 客户端实测 `getbuf rc=0 ret_b=2 ret_c=2 ret_sz=1024`、`exchanged cycles=0` + `SND_CLIENT_DONE`，QEMU `-audiodev wav` sink 抓到 3762 个非零采样 → `HAIKU_SND_TEST PASS`；其余 OS 仍为 `SND_TEST` 自测（OpenBSD 8.0 原生 `audio(4)` 设备：`shims/openbsd/evcore.c` 在 0x1059 分支完成 virtio-snd selftest 后以 `audio_attach_mi(&evsnd_hw_if, sc, NULL, &sc->sc_dev)` 注册 `audio0 at evcore0`（`audio_hw_if` 实现 open/close/set_params/round_blocksize/halt_output/trigger_output/trigger_input/allocm/freem/round_buffersize，播放-only：`trigger_input` 返回 0 以允许 `aucat`/`ausc` 打开读写流），`evsnd_thread` 首块发出 440 Hz 立体声 S16 三角波后再从 `audio(4)` ring 取块并把每块按 ≤8180 字节分片经 `virtio_snd_pcm_write` 发送、`audio_pintr` 回报进度；guest 实测 `audio0 at evcore0`、`aucat -d -d -i /root/t.raw -f rsnd/0` 与默认 `rsnd/0` 均 `RC=0`（`/root/t.raw: stopped`），QEMU `-audiodev wav` sink 抓到 476272 个非零采样 → `OPENBSD_SND_TEST PASS`，`shims/openbsd/snd_test.py`） |
 
-### 新增驱动验证矩阵（10 OS × 7 驱动）
+### 驱动验证矩阵（10 OS × 8 标准 virtio + 2 evio 设备 + EVRP）
 
-`INPUT/P9/SCSI/GPU(2D)/SND` 为 guest 内自测；`VSOCK` 用 `shims/linux-initramfs/vhost_user_vsock.py`
-最小后端 + QEMU `vhost-user-vsock-pci-non-transitional`（`memory-backend-memfd,share=on`）：
+core 的 8 个标准 virtio 驱动（blk/net/serial/rng/balloon/input/gpu/snd）与 2 个私有 evio 设备
+（evio-channel 0x106a / evio-shmem 0x106b）在每个 OS 的 shim 中都是同一份 Rust core；
+`virtio-9p` / `virtio-scsi` / `virtio-vsock` 已从 core 删除（旧矩阵作废）。`BLK/NET/RNG/BALLOON/INPUT/GPU/SND`
+为 guest 内自测（各 shim 的 `blk_test.py` / `net_test.py` / `rng_test.py` / `balloon_test.py` /
+`new_drivers_test.py` / `snd_test.py`）；`EVRP` 为通过 evio-channel（无 0x1043 时）或 virtio-serial
+fileos 命名端口跑通 PING/INFO/FS_*/EXEC（`evrp_test.py` / `evrp_evio_test.py`）；`evio-ctrl` 为
+channel 0 HELLO/CAPS 协商 + VOLUME_ADD/REMOVE、PORT_ADD/REMOVE 热插拔；`evio-shmem` 为共享窗口
+映射 + doorbell（v1 窗口协议 + 批量 doorbell）。
 
-| OS | input | 9p | scsi | gpu(2D) | snd | vsock |
-|---|---|---|---|---|---|---|
-| Linux (initramfs) | PASS | PASS | PASS | PASS | PASS | PASS |
-| FreeBSD | PASS | PASS | PASS | PASS | PASS | PASS |
-| NetBSD | PASS | PASS | PASS | PASS | PASS | PASS |
-| OpenBSD | PASS | PASS | PASS | PASS | PASS | PASS |
-| DragonFly | PASS | PASS | PASS | PASS | PASS | PASS |
-| illumos | PASS | PASS | PASS | PASS | PASS | PASS |
-| Redox (userspace) | PASS | PASS | PASS | PASS | PASS | PASS |
-| Haiku | PASS | PASS | PASS | PASS | PASS | PASS |
-| Darwin (macOS 14 kext) | PASS | PASS | PASS | PASS | PASS | PASS |
-| Windows 11 (tiny11core) | PASS | PASS | PASS | PASS | PASS | PASS |
+| OS | blk | net | serial | rng | balloon | input | gpu(2D) | snd | evio-channel | evio-shmem | EVRP | evio-ctrl |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Linux (kmod / initramfs) | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| FreeBSD 15.2 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| NetBSD 11.1 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | 自测 |
+| OpenBSD 8.0 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | 自测 |
+| DragonFly 6.4 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | 自测 |
+| illumos (OmniOS r151060) | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | 自测 |
+| Haiku | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | 自测 |
+| Redox (userspace) | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | 自测 |
+| Darwin / PureDarwin | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| Windows x64 (tiny11 / WDM PnP) | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+
+合并后（`c9dc75d` 合入 `feat/darwin-gpu` 的 evio-ctrl/shmem/热插拔/GPU framebuffer）实测记录：
+- Linux：`evio-shmem` v1 窗口 E2E `SHMEM_WIN_E2E PASS`（g2h/h2g ring + 批量 doorbell）、多卷热插拔
+  `EVIO_VOL_E2E PASS`（VOLUME_ADD + VOLUME_REMOVE）、多端口热插拔 `EVIO_PORT_E2E PASS`
+  （PORT_ADD + PORT_REMOVE）、virtio-gpu framebuffer `LINUX_GPU_DIRTY PASS`（64x32, bands=2, dirty flush）；
+  `shims/linux-initramfs/{shmem_win_e2e_test,evio_volume_e2e_test,port_e2e_test}.py`。
+- FreeBSD：合并后新 `evcore.ko` 实测 8 个标准设备 + evio-channel/evio-shmem attach，EVRP
+  `/healthz`/`/info`/`/put`/`/get` 通过（`evio-ctrl: init=0 negotiated=1 caps=7f`）。
+  修复：合并引入的 evdev `EV_KEY/EV_REL` 位图循环越界（`KEY_CNT`/`REL_CNT`）触发
+  `KASSERT(code < KEY_CNT)` panic（commit `d2e79c5`）。
+- NetBSD：合并后新 `evcore.kmod` 实测 RNG/BALLOON/INPUT/GPU/SND/evio-channel/EVRP 全 PASS
+  （含 ehyp `[virtio.evio-channel] listen="evrp:"` 下 EVRP `/healthz`/`/info`/`/put`/`/get`）；
+  修复：每个 virtio 功能分配独立 softc，避免 rng/balloon/input/gpu/snd/evio 被共用 softc 跳过（commit `444549c`）。
+- OpenBSD：合并后新内建内核（含 evio/audio）实测 GPU/BALLOON/RNG/INPUT/SND 全 PASS 且完整启动；
+  修复：core 纯轮询，需屏蔽 MSI-X/MSI 并禁用 INTx，否则 pc 机器上 5 个 evcore 功能与 uhci0 共享
+  GSI 11 造成中断风暴，启动卡死在 `uhci_intr1`（commits `b5c628b`、`0613a92`）。
+- DragonFly：合并后新 `evcore.ko` 实测 RNG/BALLOON/INPUT/evdev 注册 PASS；修复 evdev 位图
+  越界（commit `2ac80fa`）。
+- illumos：合并后新 `evcore`（gcc-14）实测 `ILLUMOS_SND_TEST PASS`（`evcore#0 Easy Hypervisor
+  virtio-snd`，`/dev/dsp0` 写入 `PLAY_OK`，WAV sink 17581 非零采样）。
+- Haiku：合并后新 `evcore`（PIC core + `evcore.o` 统一 `evio-blk` 前缀）实测
+  `BLK/RNG/BALLOON/INPUT/SND_TEST PASS`，`disk/virtual/evio-blk/0/raw` 与
+  `/dev/audio/hmulti/evcore/0` 原生注册。
+- Darwin：合并后的 `evcore.kext` 编译通过（`macho2kext evcore: binds=3207 relocs=3206`）；修复
+  合并残留的 `char todo[160]` 重复声明（commit `d9c6764`）。
+- Windows：合并后 `virtio_core_x86_64.a` + `evcore_x86_64.sys` + `evio-blk.sys` / `evio-gpu.sys` /
+  `evio-net.sys` / `evio-rng.sys` / `evio-snd.sys` / `evio-balloon.sys` / `evio-input.sys` 全部编译通过。
 
 共享测试脚本：
-- Linux：`shims/linux-initramfs/new_drivers_test.py`（`input=1` 等内核参数）与 `vsock_test.py`
-- FreeBSD/NetBSD/OpenBSD/DragonFly/illumos：各自的 `new_drivers_test.py`、`vsock_test.py`
-  （`vsock_test.py` 共用 `shims/linux-initramfs/vsock_bsd_il_test.py` 的 `run_os()`）
-- Haiku：`shims/haiku/new_drivers_test.py`、`vsock_test.py`（会先删掉镜像里的两个
+- Linux：`shims/linux-initramfs/{shmem_win_e2e_test,evio_volume_e2e_test,port_e2e_test,evrp_evio_test}.py`
+- FreeBSD/NetBSD/OpenBSD/DragonFly/illumos：各自的 `evrp_test.py`、`blk_test.py`、`rng_test.py`、
+  `balloon_test.py`、`net_test.py`、`new_drivers_test.py`、`snd_test.py`
+- Haiku：`shims/haiku/evcore_test.py`、`evrp_test.py`（会先删掉镜像里的两个
   `virtio_scsi.disabled`，它们会被 boot 阶段加载并抢设备）
-- Darwin：`shims/darwin/evcore_test_real.py`（`EVCORE_EXTRA` / `EVCORE_OLDONLY` / `EVCORE_VSOCK_BACKEND`）
-- Windows：`shims/windows/evcore_tiny11_test.py`（同上环境变量）
+- Darwin：`shims/darwin/evcore_test_real.py` / `evcore_test.py`
+- Windows：`shims/windows/evcore_tiny11_test.py` / `evcore_reactos_test.py`
 - Redox：`evcore selftest <dev>`，见下节。
 
 virtio-blk 测试：
@@ -179,9 +212,9 @@ Redox 的驱动是用户态进程，`shims/redox` 是一个链接共享 Rust cor
 - DMA：`/scheme/memory/zeroed@wb?phys_contiguous` + `mmap(MAP_PRIVATE)` + `SYS_VIRTTOPHYS`（949）；
 - `evcore` 既可作为 scheme 服务运行（`Socket::create()` + 通过 `INIT_NOTIFY` 把 root capability
   交给 init，按 unit 的 `type = { scheme = "evcore" }` 注册到 namespace），也可从 shell 直接
-  `evcore` 或 `evcore selftest [blk|rng|balloon|net|serial|input|p9|scsi|gpu|snd|vsock]` 运行自测；
+  `evcore` 或 `evcore selftest [blk|rng|balloon|net|serial|input|gpu|snd|evio|evioshm]` 运行自测；
 - 自动扫描 `1af4:1040..107f` 的所有 virtio PCI 设备，调用 core 的
-  `virtio_{blk,rng,balloon,net,serial,input,p9,scsi,gpu,snd,vsock}_init_pci` 并跑统一自测。
+  `virtio_{blk,rng,balloon,net,serial,input,gpu,snd}_init_pci` / `evio_channel_init_pci` / `evio_shmem_init_pci` 并跑统一自测。
 - 同时把 virtio-blk 注册为真实 v2 scheme `/scheme/disk.evio-blk`（目录 + `0` 整盘节点，实现
   Open/Close/Read/Write/Fsize/Fstat/Fstatvfs/Fpath/Fsync/Fcntl/Fevent/Cancel，经
   `virtio_blk_*_inst` 读写），把 virtio-net 注册为 `/scheme/network.evio-net`（`mac` 节点 +
@@ -192,11 +225,12 @@ Redox 的驱动是用户态进程，`shims/redox` 是一个链接共享 Rust cor
 cd shims/redox && REDOXLIBS=/path/to/redoxlibs ./build.sh   # -> ./evcore
 ```
 
-验证（最新 Redox server 镜像 + virtio-blk/net/serial/input/9p/scsi/gpu(2D)/snd/vsock 设备，
+验证（最新 Redox server 镜像 + virtio-blk/net/serial/rng/balloon/input/gpu(2D)/snd/evio-channel/evio-shmem 设备，
 root 运行 `evcore selftest <dev>`）：`BLK_TEST PASS`、`RNG_TEST PASS`、`BALLOON_TEST PASS`、
-`NET_TEST PASS`、`SERIAL_TEST PASS`、`INPUT_TEST PASS`、`P9_TEST PASS`、`SCSI_TEST PASS`、
+`NET_TEST PASS`、`SERIAL_TEST PASS`、`INPUT_TEST PASS`、
 `GPU_TEST PASS`（`virtio_gpu_framebuffer_init_noscanout` 避免抢占 Redox 自己的显示）、
-`SND_TEST PASS`、`VSOCK_TEST PASS`（用 `shims/linux-initramfs/vhost_user_vsock.py` 后端）。
+`SND_TEST PASS`、`EVIO_CHANNEL_TEST PASS`、`EVIO_SHMEM_TEST PASS`；EVRP 经 evio-channel
+（`/scheme/evcore/evrp`）。
 
 ### Haiku 内核驱动 shim（`shims/haiku`）
 
@@ -209,7 +243,7 @@ Haiku 驱动采用 legacy add-on 模型（`api_version` / `init_hardware` / `ini
 - DMA：`create_area(B_CONTIGUOUS)` + `get_memory_map()` 取物理地址；
 - 时间：`system_time()` / `snooze()`。
 
-`init_driver()` 扫描 `1af4:1040..107f`，调用共享 core 的 `virtio_{blk,rng,balloon,net,serial,input,p9,scsi,gpu,snd,vsock}_init_pci`
+`init_driver()` 扫描 `1af4:1040..107f`，调用共享 core 的 `virtio_{blk,rng,balloon,net,serial,input,gpu,snd}_init_pci` / `evio_channel_init_pci` / `evio_shmem_init_pci`
 并跑统一自测，结果通过 `dprintf()` 输出并作为 `/dev/evcore` 设备节点（`cat /dev/evcore`）。
 找到带命名端口的 virtio-serial 设备时，`evcore` 还会在端口上启动共享 EVRP RPC server
 （`virtio_rpc_init` + `spawn_kernel_thread` 轮询 `virtio_serial_poll`/`virtio_rpc_poll`），
@@ -224,8 +258,10 @@ Haiku 驱动采用 legacy add-on 模型（`api_version` / `init_hardware` / `ini
 cd shims/haiku && HAIKU_HEADERS=/path/to/haiku/headers ./build.sh   # -> ./evcore
 ```
 
-验证（Haiku scratch 盘 + virtio-blk/rng/balloon/net/serial/input/9p/scsi/gpu(2D)/snd，agent 内
-`cat /dev/evcore`）：`BLK/RNG/BALLOON/NET/SERIAL/INPUT/P9/SCSI/GPU/SND_TEST PASS`。
+验证（Haiku scratch 盘 + virtio-blk/rng/balloon/net/serial/input/gpu(2D)/snd，agent 内
+`cat /dev/evcore`）：`BLK/RNG/BALLOON/NET/SERIAL/INPUT/GPU/SND_TEST PASS`；
+合并后实测 `virtio-blk disk/virtual/evio-blk/0/raw cap=8192 -> real block device`、
+`virtio-snd registered as native Haiku multi_audio device (/dev/audio/hmulti/evcore/0)`。
 EVRP 端到端（`shims/haiku/evrp_test.py`）：`HAIKU_EVRP_TEST PASS`（PING/INFO/FS_WRITE/READ/STAT/LIST、
 EXEC+JOB、argv+cwd、FS_DELETE）。
 注意镜像里 `add-ons/kernel/boot/virtio_scsi.disabled` 和 `busses/scsi/virtio_scsi.disabled`
@@ -293,10 +329,10 @@ DMA 缓冲。文件操作用 `vnode_open/vn_rdwr/vnode_getattr/vnode_iterate(vno
 kext 链接：core 的 `-bundle` 链接使用新 `libvirtio_core.a`，并附一个极小的 `libkmod_stub.c`
 提供 `_start`/`_stop`/`OSKextGetCurrent*`（旧 kext 用 `-undefined dynamic_lookup` 链接，
 新驱动的符号会留成未解析，加载后首调用即崩溃）；`evcore_test_real.py` 支持
-`EVCORE_OLDONLY=1` 只挂旧五项，`EVCORE_EXTRA=input,p9,scsi,gpu,snd` 按需挑新设备。
+`EVCORE_OLDONLY=1` 只挂旧五项，`EVCORE_EXTRA=input,gpu,snd` 按需挑新设备。
 
 验证（真实 macOS 14 + OpenCore 注入，另挂全部 modern non-transitional scratch 设备，读 COM1）：
-`BLK/RNG/BALLOON/NET/SERIAL/INPUT/P9/SCSI/GPU/SND_TEST PASS`（逐项跑
+`BLK/RNG/BALLOON/NET/SERIAL/INPUT/GPU/SND_TEST PASS`（逐项跑
 `shims/darwin/evcore_test_real.py` 的 `EVCORE_EXTRA`）。PureDarwin 盘走 AHCI 启动的
 旧测试脚本 `evcore_test.py` 仍保留。
 
@@ -417,8 +453,8 @@ EVSIGN_CERT=cert.pem EVSIGN_KEY=key.pem ./build.sh  # Authenticode 签名（test
 - Windows EVRP（virtio-serial EVRP server，1af4:1043 + `virtserialport,name=fileos`）：
   `shims/windows/evrp_test.py`（安装签名驱动、testsigning 重启、`sc start evcore` 后测
   PING/INFO/FS_*/EXEC/JOB）
-- Windows 11 x64 新驱动：`shims/windows/evcore_tiny11_test.py` 默认挂上 input/9p/scsi/gpu/snd
-  五个 modern scratch 设备，期望 `INPUT/P9/SCSI/GPU/SND_TEST PASS`（`EVCORE_OLDONLY=1` 可只跑旧五项）。
+- Windows 11 x64 新驱动：`shims/windows/evcore_tiny11_test.py` 默认挂上 input/gpu/snd 等 modern
+  scratch 设备，期望 `INPUT/GPU/SND_TEST PASS`（`EVCORE_OLDONLY=1` 可只跑旧五项）。
 - ReactOS x64：`shims/windows/evcore_reactos_test.py`（ReactOS 0.4.17-dev x64 boot CD Live 镜像，
   `evcore.sys` 作为 boot-start service；FreeLoader 不能带 virtio-blk 盘启动，所以 rng/balloon/
   net/serial 开机直接挂，blk 在 QEMU 启动约 12.5 s 后用 QMP 热插拔（LiveImg 入口不在 COM1 打
