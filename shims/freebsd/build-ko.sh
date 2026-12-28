@@ -21,7 +21,7 @@ CORE="${CORE_OBJ:-$PWD/virtio_core_kmod.o}"
 OUT="${OUT:-/work/freebsd-obj/evcore.ko}"
 OBJ="${OUT%.ko}.o"
 
-clang -target x86_64-unknown-freebsd15.2 -D_KERNEL -nostdinc \
+clang -target x86_64-unknown-freebsd15.2 -D_KERNEL -DVIMAGE=1 -nostdinc \
   -mcmodel=kernel -mno-red-zone -fno-stack-protector -fno-pic -fno-common -O2 -w \
   -mno-mmx -mno-sse -mno-sse2 -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 \
   -mno-avx -mno-avx2 -msoft-float \
