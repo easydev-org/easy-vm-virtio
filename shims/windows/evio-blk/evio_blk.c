@@ -527,7 +527,7 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
     ConfigInfo->MultipleRequestPerLu = TRUE;
     ConfigInfo->ReceiveEvent = FALSE;
     ConfigInfo->MaximumNumberOfTargets = 1;
-    ConfigInfo->MaximumNumberOfLogicalUnits = 1;
+    ConfigInfo->MaximumNumberOfLogicalUnits = EVIO_BLK_MAX_LUNS;
     ConfigInfo->NumberOfBuses = 1;
     ConfigInfo->InitiatorBusId[0] = 7;
     ConfigInfo->SrbType = SRB_TYPE_SCSI_REQUEST_BLOCK;

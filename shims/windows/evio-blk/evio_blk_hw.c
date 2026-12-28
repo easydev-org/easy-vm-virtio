@@ -174,7 +174,12 @@ static void h_mmio_write16(void *ctx, size_t a, uint16_t v) { (void)ctx; *(volat
 static uint32_t h_mmio_read32(void *ctx, size_t a) { (void)ctx; return *(volatile uint32_t *)a; }
 static void h_mmio_write32(void *ctx, size_t a, uint32_t v) { (void)ctx; *(volatile uint32_t *)a = v; }
 
-/* StorPortGetBusData has no offset argument: refresh the 256-byte config snapshot. */
+/* StorPortGetBusData has no offset argument: read the 256-byte config snapshot once.
+ * Every call turns into ~64 ECAM (MMCONFIG) MMIO exits in the guest kernel HAL; the Rust
+ * virtio core re-parses the PCI capability list on every I/O (VirtioPci::probe in
+ * submit_vol), so refreshing per read caused thousands of VM exits per disk request and
+ * starved Windows boot. The config space is static for the adapter lifetime; writes are
+ * mirrored into the cache below. */
 static void evio_blk_cfg_refresh(EVIO_BLK_ADAPTER *a)
 {
     ULONG got;
@@ -190,7 +195,6 @@ static uint32_t h_pci_read_config(void *ctx, uint16_t off, uint8_t len)
     uint32_t val = 0;
     if (len > 4) len = 4;
     if (off + len > 256) return 0;
-    evio_blk_cfg_refresh(a);
     memcpy(&val, &a->cfg[off], len);
     return val;
 }
@@ -200,6 +204,8 @@ static void h_pci_write_config(void *ctx, uint16_t off, uint8_t len, uint32_t va
     EVIO_BLK_ADAPTER *a = (EVIO_BLK_ADAPTER *)ctx;
     if (len > 4) len = 4;
     StorPortSetBusDataByOffset(a->StorExt, PCIConfiguration, a->Bus, a->Slot, &val, off, len);
+    if (off + len <= 256)
+        memcpy(&a->cfg[off], &val, len);
 }
 
 static int h_dma_alloc(void *ctx, size_t len, size_t align, struct DmaBuf *out)
@@ -254,7 +260,32 @@ static uint64_t h_now_us(void *ctx)
     return (uint64_t)c.QuadPart / 10;
 }
 
-static void h_delay_us(void *ctx, uint32_t us) { (void)ctx; KeStallExecutionProcessor(us); }
+/* Busy-wait on the performance counter instead of KeStallExecutionProcessor: the HAL
+ * implementation of KeStallExecutionProcessor polls the HPET main counter, which is an
+ * MMIO exit on every read (tens of thousands of exits/s while the driver polls for I/O
+ * completion). KeQueryPerformanceCounter reads the TSC and stays in guest mode. */
+static void h_delay_us(void *ctx, uint32_t us)
+{
+    LARGE_INTEGER freq, a, b;
+    uint64_t ticks;
+    (void)ctx;
+    if (us == 0)
+        return;
+    freq.QuadPart = 0;
+    a = KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0) {
+        KeStallExecutionProcessor(us);
+        return;
+    }
+    ticks = (uint64_t)freq.QuadPart * (uint64_t)us / 1000000ULL;
+    if (ticks == 0)
+        ticks = 1;
+    for (;;) {
+        b = KeQueryPerformanceCounter(NULL);
+        if ((uint64_t)(b.QuadPart - a.QuadPart) >= ticks)
+            break;
+    }
+}
 static size_t h_page_size(void *ctx) { (void)ctx; return PAGE_SIZE; }
 static void h_log(void *ctx, uint8_t level, const uint8_t *msg, size_t len)
 {
