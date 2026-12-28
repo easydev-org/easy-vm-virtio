@@ -485,6 +485,93 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
             eprintln!("evcore-redox: evio-shmem base={:#x} size={} notify={}", base, size, notify);
             out.push(SelftestResult { name: "EVIO_SHMEM", pass });
         }
+        virtio_core::device_id::INPUT => {
+            if !want("input") { return out; }
+            let rc = unsafe { virtio_core::input_dev::virtio_input_init_pci(hal, bars) };
+            if rc != 0 {
+                out.push(SelftestResult { name: "INPUT", pass: false });
+                return out;
+            }
+            let feats = unsafe { virtio_core::input_dev::virtio_input_features() };
+            let mut name = [0u8; 64];
+            let nlen = unsafe { virtio_core::input_dev::virtio_input_name(name.as_mut_ptr(), name.len()) };
+            let mut bits = [0u8; 128];
+            let brc = unsafe { virtio_core::input_dev::virtio_input_evbits(1, bits.as_mut_ptr()) };
+            let has_key = brc == 0 && bits.iter().any(|&b| b != 0);
+            let nstr = String::from_utf8_lossy(&name[..nlen.max(0) as usize]).trim_end_matches('\0').to_string();
+            unsafe { virtio_core::input_dev::virtio_input_shutdown() };
+            eprintln!("evcore-redox: input feats=0x{:x} name={:?} has_key={}", feats, nstr, has_key);
+            out.push(SelftestResult { name: "INPUT", pass: nlen > 0 && has_key });
+        }
+        virtio_core::device_id::GPU => {
+            if !want("gpu") { return out; }
+            let rc = unsafe { virtio_core::gpu_dev::virtio_gpu_init_pci(hal, bars) };
+            if rc != 0 {
+                out.push(SelftestResult { name: "GPU", pass: false });
+                return out;
+            }
+            let feats = unsafe { virtio_core::gpu_dev::virtio_gpu_features() };
+            let (mut x, mut y, mut w, mut h) = (0u32, 0u32, 0u32, 0u32);
+            let disp = unsafe { virtio_core::gpu_dev::virtio_gpu_display_info(&mut x, &mut y, &mut w, &mut h) };
+            let fb = unsafe { virtio_core::gpu_dev::virtio_gpu_framebuffer_init_noscanout(64, 32) };
+            let mut flush = -1;
+            let mut fw = 0;
+            let mut fh = 0;
+            if fb == 0 {
+                fw = unsafe { virtio_core::gpu_dev::virtio_gpu_width() };
+                fh = unsafe { virtio_core::gpu_dev::virtio_gpu_height() };
+                unsafe { virtio_core::gpu_dev::virtio_gpu_clear(0x10, 0x20, 0x30, 0xff) };
+                unsafe { virtio_core::gpu_dev::virtio_gpu_fill_rect(8, 8, 16, 8, 0xff, 0x00, 0x00, 0xff) };
+                flush = unsafe { virtio_core::gpu_dev::virtio_gpu_flush() };
+            }
+            eprintln!("evcore-redox: gpu feats=0x{:x} disp={}x{} fb={}x{} flush={}", feats, w, h, fw, fh, flush);
+            let pass = disp == 0 && w > 0 && h > 0 && fb == 0 && flush == 0;
+            out.push(SelftestResult { name: "GPU", pass });
+        }
+        virtio_core::device_id::SND => {
+            if !want("snd") { return out; }
+            let rc = unsafe { virtio_core::snd_dev::virtio_snd_init_pci(hal, bars) };
+            if rc != 0 {
+                out.push(SelftestResult { name: "SND", pass: false });
+                return out;
+            }
+            let feats = unsafe { virtio_core::snd_dev::virtio_snd_features() };
+            let (mut jacks, mut streams, mut chmaps, mut controls) = (0u32, 0u32, 0u32, 0u32);
+            unsafe { virtio_core::snd_dev::virtio_snd_counts(&mut jacks, &mut streams, &mut chmaps, &mut controls) };
+            let mut stream_id = 0u32;
+            let mut found = false;
+            for i in 0..streams.min(8) {
+                let mut d = 0u8;
+                let mut pf = 0u32;
+                let mut fm = 0u64;
+                let mut rt = 0u64;
+                let mut cmin = 0u8;
+                let mut cmax = 0u8;
+                if unsafe { virtio_core::snd_dev::virtio_snd_pcm_info(i, &mut d, &mut pf, &mut fm, &mut rt, &mut cmin, &mut cmax) } == 0 && d == 0 {
+                    stream_id = i;
+                    found = true;
+                    break;
+                }
+            }
+            let mut setup = -1;
+            let mut start = -1;
+            let mut play = -1;
+            let mut stop = -1;
+            let mut release = -1;
+            if found {
+                setup = unsafe { virtio_core::snd_dev::virtio_snd_pcm_setup(stream_id, 4096, 1024, 2, 5, 7) };
+                if setup == 0 {
+                    start = unsafe { virtio_core::snd_dev::virtio_snd_pcm_start(stream_id, 1) };
+                    play = unsafe { virtio_core::snd_dev::virtio_snd_play_silence(stream_id, 256) };
+                    stop = unsafe { virtio_core::snd_dev::virtio_snd_pcm_start(stream_id, 0) };
+                    release = unsafe { virtio_core::snd_dev::virtio_snd_pcm_release(stream_id) };
+                }
+            }
+            unsafe { virtio_core::snd_dev::virtio_snd_shutdown() };
+            eprintln!("evcore-redox: snd feats=0x{:x} streams={} setup={} start={} play={} stop={} release={}", feats, streams, setup, start, play, stop, release);
+            let pass = found && setup == 0 && start == 0 && play == 0;
+            out.push(SelftestResult { name: "SND", pass });
+        }
         virtio_core::device_id::CONSOLE => {
             if !want("serial") { return out; }
             let rc = unsafe { virtio_core::serial_dev::virtio_serial_init_pci(hal, bars) };
