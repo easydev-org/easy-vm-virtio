@@ -78,7 +78,7 @@ static UCHAR ev_srb_function(PSCSI_REQUEST_BLOCK srb)
     return srb->Function;
 }
 
-static BOOLEAN evio_blk_startio_locked(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
+static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 {
     PUCHAR cdb;
     UCHAR op;
@@ -390,14 +390,6 @@ static BOOLEAN evio_blk_hw_initialize(PVOID DeviceExtension)
     return TRUE;
 }
 
-static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
-{
-    KIRQL old = KeAcquireSpinLockRaiseToDpc(&a->io_lock);
-    BOOLEAN r = evio_blk_startio_locked(a, srb);
-    KeReleaseSpinLock(&a->io_lock, old);
-    return r;
-}
-
 static BOOLEAN evio_blk_hw_startio(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 {
     PEVIO_BLK_ADAPTER a = (PEVIO_BLK_ADAPTER)DeviceExtension;
@@ -477,7 +469,6 @@ static ULONG evio_blk_hw_find_adapter(PVOID DeviceExtension, PVOID HwContext, PV
     /* These fields are validated by StorPort after HwFindAdapter returns; leaving Master or
      * ScatterGather FALSE makes StorPort tear the adapter down (StorRemoveDevice before
      * HwInitialize) even when HwFindAdapter returned SP_RETURN_FOUND. */
-    a->io_lock = 0;
     ConfigInfo->Master = TRUE;
     ConfigInfo->ScatterGather = TRUE;
     ConfigInfo->CachesData = TRUE;
