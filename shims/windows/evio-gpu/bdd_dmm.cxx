@@ -650,14 +650,16 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
         UINT mw = pPinnedVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cx;
         UINT mh = pPinnedVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cy;
         if (mw && mh && m_Hw) {
+            /* The pinned source mode drives the scanout. */
             if (mw != m_Hw->width || mh != m_Hw->height) {
                 int32_t rrc = evio_gpu_hw_resize(m_Hw, mw, mh);
                 BDD_LOG_ERROR3("evio-gpu resize %ux%u -> %d", mw, mh, rrc);
-                if (rrc == 0) {
-                    m_Hw->want_w = 0;
-                    m_Hw->want_h = 0;
-                }
             }
+            /* Keep want_w/want_h sticky after the resize: DMM re-commits the VidPn
+             * shortly after a hotplug pulse (e.g. when the logon UI starts). If the
+             * request were cleared here, that second commit would re-advertise the
+             * full mode list and silently pin the old 1024x768 mode again. A new
+             * EVRP SET_DISPLAY overwrites want_w/want_h. */
             {
                 CURRENT_BDD_MODE* cm = &m_CurrentModes[pCommitVidPn->AffectedVidPnSourceId];
                 cm->DispInfo.Width = m_Hw->width;

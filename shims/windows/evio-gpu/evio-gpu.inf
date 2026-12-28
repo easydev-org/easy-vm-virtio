@@ -9,7 +9,7 @@ Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderString%
 CatalogFile=evio-gpu.cat
-DriverVer=12/27/2026, 1.0.2.0
+DriverVer=12/28/2026, 1.0.20.0
 PnpLockdown=1
 
 [DestinationDirs]
