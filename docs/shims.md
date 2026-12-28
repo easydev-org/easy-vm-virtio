@@ -103,7 +103,12 @@ channel 0 HELLO/CAPS 协商 + VOLUME_ADD/REMOVE、PORT_ADD/REMOVE 热插拔；`e
   修复：core 纯轮询，需屏蔽 MSI-X/MSI 并禁用 INTx，否则 pc 机器上 5 个 evcore 功能与 uhci0 共享
   GSI 11 造成中断风暴，启动卡死在 `uhci_intr1`（commits `b5c628b`、`0613a92`）。
 - DragonFly：合并后新 `evcore.ko` 实测 RNG/BALLOON/INPUT/evdev 注册 PASS；修复 evdev 位图
-  越界（commit `2ac80fa`）。
+  越界（commit `2ac80fa`）。追加实测：`virtio-blk /dev/evio-blk0 cap=8192 bs=512`、GPU
+  `gpu disp=1280x800 fb=64x32 flush=0 -> GPU_TEST PASS`、`pcm0: <Easy Hypervisor virtio-snd PCM>
+  on evcore1` + `pcm0: virtio-snd registered as sound(4) PCM`、`evio-net0: MAC address
+  52:54:00:12:34:57` 原生 ifnet 注册。注意 FileOS DragonFly 盘用 virtio-net 作 agent 网卡时，
+  加载 evcore 接管 0x1041 会使 agent 断线（改用 e1000 或看 `/dev/console`）；同时挂多个
+  evcore 功能时曾在 input 初始化处挂起，单功能/两功能组合均 PASS。
 - illumos：合并后新 `evcore`（gcc-14）实测 `ILLUMOS_SND_TEST PASS`（`evcore#0 Easy Hypervisor
   virtio-snd`，`/dev/dsp0` 写入 `PLAY_OK`，WAV sink 17581 非零采样）。
 - Haiku：合并后新 `evcore`（PIC core + `evcore.o` 统一 `evio-blk` 前缀）实测
