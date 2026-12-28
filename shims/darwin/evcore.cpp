@@ -468,7 +468,6 @@ static int32_t ev_kick_script(const char *script_path)
 	if (!ev_runner_present()) {
 		(void)KUNCExecute((char *)script_path, 0 /* kOpenAppAsRoot */, 0 /* kOpenApplicationPath */);
 	}
-	char todo[160];
 	uint32_t seq = ++sSpawnSeq;
 	char todo[160];
 	snprintf(todo, sizeof(todo), "/tmp/evcore-todo-%08x", seq);
