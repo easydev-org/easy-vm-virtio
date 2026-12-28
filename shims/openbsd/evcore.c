@@ -2401,6 +2401,31 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 	if (evcore_alloc_dma(sc) != 0)
 		goto fail;
 
+	/* The core polls every virtio queue; mask MSI-X/MSI and disable INTx so
+	 * the device cannot storm a shared legacy interrupt (the whole set of
+	 * evcore functions on pc machine shares GSI 11 with uhci0, and a level
+	 * assertion there parks the boot in uhci_intr1). */
+	{
+		pcireg_t cmd;
+		int moff;
+
+		cmd = pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG);
+		cmd |= PCI_COMMAND_MASTER_ENABLE | PCI_COMMAND_MEM_ENABLE |
+		    PCI_COMMAND_IO_ENABLE;
+		cmd |= PCI_COMMAND_INTERRUPT_DISABLE;
+		pci_conf_write(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG, cmd);
+		if (pci_get_capability(pa->pa_pc, pa->pa_tag, PCI_CAP_MSIX, &moff, NULL)) {
+			pcireg_t ctl = pci_conf_read(pa->pa_pc, pa->pa_tag, moff + 2);
+			ctl |= 0x00004000; ctl &= ~0x00008000;
+			pci_conf_write(pa->pa_pc, pa->pa_tag, moff + 2, ctl);
+		}
+		if (pci_get_capability(pa->pa_pc, pa->pa_tag, PCI_CAP_MSI, &moff, NULL)) {
+			pcireg_t ctl = pci_conf_read(pa->pa_pc, pa->pa_tag, moff + 2);
+			ctl &= ~0x0001;
+			pci_conf_write(pa->pa_pc, pa->pa_tag, moff + 2, ctl);
+		}
+	}
+
 	memset(&sc->hal, 0, sizeof(sc->hal));
 	sc->hal.ctx = sc;
 	sc->hal.mmio_read8 = ev_mmio_read8;
