@@ -167,6 +167,47 @@ static BOOLEAN evio_blk_startio(PEVIO_BLK_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         UCHAR *buf = (UCHAR *)srb->DataBuffer;
         ULONG need = srb->DataTransferLength;
         UCHAR inq[36];
+        /* EVPD (cdb[1] & 1): page code = cdb[2]. Windows storage stack queries
+         * 0x00 (supported pages), 0x80 (unit serial), 0x83 (device identification);
+         * answering with the standard INQUIRY data confuses device enumeration. */
+        if ((cdb[1] & 1) != 0) {
+            UCHAR page = cdb[2];
+            UCHAR evpd[64];
+            ULONG elen = 0;
+            memset(evpd, 0, sizeof(evpd));
+            if (page == 0x00) {
+                evpd[0] = 0x00; evpd[1] = 0x00; evpd[3] = 3;
+                evpd[4] = 0x00; evpd[5] = 0x80; evpd[6] = 0x83;
+                elen = 7;
+            } else if (page == 0x80) {
+                static const char ser[] = "EVIO-BLK-0001";
+                ULONG sl = (ULONG)(sizeof(ser) - 1);
+                evpd[0] = 0x00; evpd[1] = 0x80; evpd[3] = (UCHAR)sl;
+                RtlCopyMemory(evpd + 4, ser, sl);
+                elen = 4 + sl;
+            } else if (page == 0x83) {
+                /* one identification descriptor: type 1 (T10 vendor) */
+                static const char idv[] = "EasyHyp evio-blk-0001";
+                ULONG il = (ULONG)(sizeof(idv) - 1);
+                ULONG dl = 4 + il;
+                evpd[0] = 0x00; evpd[1] = 0x83;
+                evpd[2] = (UCHAR)((dl >> 8) & 0xff); evpd[3] = (UCHAR)(dl & 0xff);
+                evpd[4] = 0x01; evpd[5] = 0x01; evpd[6] = 0x00; evpd[7] = (UCHAR)il;
+                RtlCopyMemory(evpd + 8, idv, il);
+                elen = 4 + dl;
+            } else {
+                evio_blk_complete(a, srb, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION, 0);
+                return TRUE;
+            }
+            if (buf == NULL || need == 0) {
+                evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
+                return TRUE;
+            }
+            if (need > elen) need = elen;
+            RtlCopyMemory(buf, evpd, need);
+            evio_blk_complete(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, need);
+            return TRUE;
+        }
         memset(inq, 0, sizeof(inq));
         inq[0] = 0x00; /* direct-access block device */
         inq[1] = 0x00; /* non-removable */
