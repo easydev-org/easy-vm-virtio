@@ -188,6 +188,12 @@ impl BlkState {
     }
 
     fn submit(&mut self, req: &Request, data: *mut u8, dlen_in: usize, data_write_to_device: bool) -> i32 {
+        self.submit_vol(0, req, data, dlen_in, data_write_to_device)
+    }
+
+    /// Submit a request addressing evio volume `vol` (0 = default volume). The volume id travels in
+    /// the virtio-blk request header `reserved` field, which standard drivers always leave 0.
+    fn submit_vol(&mut self, vol: u32, req: &Request, data: *mut u8, dlen_in: usize, data_write_to_device: bool) -> i32 {
         if self.in_use {
             return -16; // EBUSY
         }
@@ -206,7 +212,9 @@ impl BlkState {
             let Some(h_stat) = q.alloc_desc() else { q.free_chain(h_req); return -16 };
             (None, h_stat)
         };
-        let enc = req.encode();
+        let mut rq = *req;
+        rq.reserved = vol;
+        let enc = rq.encode();
         unsafe { core::ptr::copy_nonoverlapping(enc.as_ptr(), rb.virt, enc.len()) };
         unsafe { *sb.virt = 0xff };
         let dlen = dlen_in.min(db.len);
@@ -293,6 +301,47 @@ impl BlkState {
             }
         }
         done as i32
+    }
+
+    fn read_vol(&mut self, vol: u32, sector: u64, buf: &mut [u8]) -> i32 {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = (buf.len() - done).min(MAX_IO_CHUNK);
+            let sec = sector + (done as u64 / SECTOR_SIZE);
+            let req = Request::new(req_type::IN, sec);
+            let rc = self.submit_vol(vol, &req, buf[done..done + n].as_mut_ptr(), n, false);
+            if rc < 0 {
+                return if done > 0 { done as i32 } else { rc };
+            }
+            done += rc as usize;
+            if rc == 0 {
+                break;
+            }
+        }
+        done as i32
+    }
+
+    fn write_vol(&mut self, vol: u32, sector: u64, buf: &[u8]) -> i32 {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = (buf.len() - done).min(MAX_IO_CHUNK);
+            let sec = sector + (done as u64 / SECTOR_SIZE);
+            let req = Request::new(req_type::OUT, sec);
+            let rc = self.submit_vol(vol, &req, buf[done..done + n].as_ptr() as *mut u8, n, true);
+            if rc < 0 {
+                return if done > 0 { done as i32 } else { rc };
+            }
+            done += rc as usize;
+            if rc == 0 {
+                break;
+            }
+        }
+        done as i32
+    }
+
+    fn flush_vol(&mut self, vol: u32) -> i32 {
+        let req = Request::new(req_type::FLUSH, 0);
+        self.submit_vol(vol, &req, core::ptr::null_mut(), 0, false)
     }
 
     fn flush(&mut self) -> i32 {
@@ -477,6 +526,32 @@ pub unsafe extern "C" fn virtio_blk_write_inst(inst: i32, sector: u64, buf: *con
 #[no_mangle]
 pub unsafe extern "C" fn virtio_blk_flush_inst(inst: i32) -> i32 {
     with_inst(inst, |d| d.flush()).unwrap_or(-1)
+}
+
+/// C ABI: synchronous read from evio volume `vol` (0 = default volume) on instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_read_vol_inst(inst: i32, vol: u32, sector: u64, buf: *mut u8, len: usize) -> i32 {
+    if buf.is_null() || len == 0 {
+        return -1;
+    }
+    let out = core::slice::from_raw_parts_mut(buf, len);
+    with_inst(inst, |d| d.read_vol(vol, sector, out)).unwrap_or(-1)
+}
+
+/// C ABI: synchronous write to evio volume `vol` (0 = default volume) on instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_write_vol_inst(inst: i32, vol: u32, sector: u64, buf: *const u8, len: usize) -> i32 {
+    if buf.is_null() || len == 0 {
+        return -1;
+    }
+    let data = core::slice::from_raw_parts(buf, len);
+    with_inst(inst, |d| d.write_vol(vol, sector, data)).unwrap_or(-1)
+}
+
+/// C ABI: flush evio volume `vol` (0 = default volume) on instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_flush_vol_inst(inst: i32, vol: u32) -> i32 {
+    with_inst(inst, |d| d.flush_vol(vol)).unwrap_or(-1)
 }
 
 /// C ABI: last request status byte for instance `inst`.

@@ -7,6 +7,7 @@
 //! `evio_channel_state`, `evio_channel_shutdown_stream`.
 
 use crate::evio_channel::{self, Header, DEVICE_TYPE, HDR_LEN, MAX_FRAME, OP_CONNECT, OP_CONNECT_ACK, OP_CREDIT_UPDATE, OP_DATA, OP_PING, OP_PONG, OP_RESET, OP_SHUTDOWN};
+use crate::evio_ctrl::{self, CtrlState, GetDisplayFn, PortFn, SetDisplayFn, VolumeFn, CH_CTRL};
 use crate::features::*;
 use crate::hal::{DmaBuf, Hal};
 use crate::pci::{BarMap, VirtioPci};
@@ -55,6 +56,14 @@ struct EvioState {
     last_len: u32,
     credit: u32,
     seq: u32,
+    /// Channel-0 evio control plane state (HELLO/CAPS, DISPLAY_SET, ...).
+    ctrl: CtrlState,
+    ctrl_connected: bool,
+    ctrl_seq: u32,
+    set_display: Option<SetDisplayFn>,
+    get_display: Option<GetDisplayFn>,
+    volume_fn: Option<VolumeFn>,
+    port_fn: Option<PortFn>,
 }
 
 static mut EVIO: Option<EvioState> = None;
@@ -174,6 +183,22 @@ impl EvioState {
         }
     }
 
+    /// Send an evio control-plane frame (ECP1 payload) as a DATA frame on channel 0.
+    fn send_ctrl_frame(&mut self, payload: &[u8]) -> i32 {
+        let hdr = Header::new(OP_DATA, CH_CTRL, payload.len() as u32, self.ctrl_seq, self.credit);
+        self.ctrl_seq = self.ctrl_seq.wrapping_add(1);
+        self.send_frame(&hdr, payload)
+    }
+
+    /// Open the control channel (CONNECT on channel 0).
+    fn connect_ctrl(&mut self) -> i32 {
+        self.ctrl_connected = false;
+        let hdr = Header::new(OP_CONNECT, CH_CTRL, 0, self.ctrl_seq, self.credit);
+        self.ctrl_seq = self.ctrl_seq.wrapping_add(1);
+        let rc = self.send_frame(&hdr, &[]);
+        if rc < 0 { rc } else { 0 }
+    }
+
     fn poll_once(&mut self) -> i32 {
         let got = self.rxq.as_mut().and_then(|q| q.pop_used(&self.hal));
         let Some((id, len)) = got else {
@@ -224,11 +249,36 @@ impl EvioState {
                 } else {
                     0
                 };
-                self.state = if status == 0 { state::CONNECTED } else { state::RESET };
+                if h.channel == CH_CTRL {
+                    self.ctrl_connected = status == 0;
+                } else {
+                    self.state = if status == 0 { state::CONNECTED } else { state::RESET };
+                }
             }
             OP_DATA => {
-                self.rx_data_len = payload_len;
-                self.rx_data_off = 0;
+                if h.channel == CH_CTRL {
+                    // Control-plane frame (ECP1). Handle it internally and send any reply on
+                    // channel 0; it must not appear in the EVRP byte stream.
+                    let mut frame = [0u8; 64];
+                    let n = payload_len.min(frame.len());
+                    frame[..n].copy_from_slice(&self.rx_data[..n]);
+                    let mut out = [0u8; evio_ctrl::CTRL_MAX_FRAME];
+                    let rn = evio_ctrl::handle_host_ctrl_ext(
+                        &frame[..n],
+                        &mut self.ctrl,
+                        self.set_display,
+                        self.get_display,
+                        self.volume_fn,
+                        self.port_fn,
+                        &mut out,
+                    );
+                    if rn > 0 {
+                        self.send_ctrl_frame(&out[..rn]);
+                    }
+                } else if h.channel == self.channel {
+                    self.rx_data_len = payload_len;
+                    self.rx_data_off = 0;
+                }
             }
             OP_CREDIT_UPDATE => {
                 self.credit = h.credit;
@@ -278,6 +328,13 @@ unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: EvioTransportCfg) -> 
         last_len: 0,
         credit: 0,
         seq: 0,
+        ctrl: CtrlState::new(),
+        ctrl_connected: false,
+        ctrl_seq: 0,
+        set_display: None,
+        get_display: None,
+        volume_fn: None,
+        port_fn: None,
     };
     if !st.init() {
         IN_USE.store(false, Ordering::SeqCst);
@@ -418,6 +475,80 @@ pub unsafe extern "C" fn evio_channel_shutdown_stream() -> i32 {
         if rc < 0 { rc } else { 0 }
     })
     .unwrap_or(-1)
+}
+
+/// C ABI: start the evio control plane on channel 0: CONNECT, send HELLO with our capability
+/// bits, wait for the host's CAPS. `set_display`/`get_display` are optional shim callbacks used
+/// to service host DISPLAY_SET requests (NULL -> DISPLAY_ACK(-38)). Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn evio_ctrl_init(
+    set_display: Option<SetDisplayFn>,
+    get_display: Option<GetDisplayFn>,
+) -> i32 {
+    with_dev(|d| {
+        d.set_display = set_display;
+        d.get_display = get_display;
+        d.ctrl = CtrlState::new();
+    });
+    let rc = with_dev(|d| d.connect_ctrl()).unwrap_or(-1);
+    if rc < 0 {
+        return rc;
+    }
+    let mut connected = false;
+    for _ in 0..2000 {
+        evio_channel_poll();
+        connected = with_dev(|d| d.ctrl_connected).unwrap_or(false);
+        if connected {
+            break;
+        }
+        with_dev(|d| d.hal.delay_us(1000));
+    }
+    if !connected {
+        return -5;
+    }
+    let mut frame = [0u8; evio_ctrl::CTRL_MAX_FRAME];
+    let n = evio_ctrl::hello_frame(evio_ctrl::cap::ALL, &mut frame);
+    let src = with_dev(|d| d.send_ctrl_frame(&frame[..n])).unwrap_or(-1);
+    if src < 0 {
+        return src;
+    }
+    let mut negotiated = false;
+    for _ in 0..2000 {
+        evio_channel_poll();
+        negotiated = with_dev(|d| d.ctrl.negotiated).unwrap_or(false);
+        if negotiated {
+            break;
+        }
+        with_dev(|d| d.hal.delay_us(1000));
+    }
+    if negotiated { 0 } else { -5 }
+}
+
+/// C ABI: register hotplug callbacks for VOLUME_ADD/REMOVE and PORT_ADD/REMOVE control frames.
+#[no_mangle]
+pub unsafe extern "C" fn evio_ctrl_set_hotplug(volume: Option<VolumeFn>, port: Option<PortFn>) {
+    with_dev(|d| {
+        d.volume_fn = volume;
+        d.port_fn = port;
+    });
+}
+
+/// C ABI: 1 once the host replied CAPS to our HELLO, else 0.
+#[no_mangle]
+pub unsafe extern "C" fn evio_ctrl_negotiated() -> i32 {
+    with_dev(|d| if d.ctrl.negotiated { 1 } else { 0 }).unwrap_or(0)
+}
+
+/// C ABI: agreed capability bits (0 until negotiated).
+#[no_mangle]
+pub unsafe extern "C" fn evio_ctrl_caps() -> u32 {
+    with_dev(|d| d.ctrl.caps).unwrap_or(0)
+}
+
+/// C ABI: opcode of the last control frame received from the host (0 = none).
+#[no_mangle]
+pub unsafe extern "C" fn evio_ctrl_last_op() -> u32 {
+    with_dev(|d| d.ctrl.last_op as u32).unwrap_or(0)
 }
 
 /// C ABI: tear down the device.

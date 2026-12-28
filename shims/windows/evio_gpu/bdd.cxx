@@ -135,6 +135,48 @@ VOID BASIC_DISPLAY_DRIVER::CleanUp()
     EvgpuStopHardware();
 }
 
+static VOID EvioGpuModeReqCallback(VOID* ctx)
+{
+    BASIC_DISPLAY_DRIVER* drv = (BASIC_DISPLAY_DRIVER*)ctx;
+    if (drv)
+        drv->RequestModeChange(0, 0);
+}
+
+static VOID NTAPI EvioGpuModeChangeWorker(PVOID ctx)
+{
+    BASIC_DISPLAY_DRIVER* drv = (BASIC_DISPLAY_DRIVER*)ctx;
+    const DXGKRNL_INTERFACE* dx = drv->GetDxgkInterface();
+    if (!dx || !dx->DxgkCbIndicateChildStatus)
+        return;
+    /* A synthetic monitor disconnect/connect pulse makes DMM re-query the monitor modes (which
+     * now report the requested mode as preferred) and commit a new VidPn through CommitVidPn,
+     * where the miniport resizes the virtio-gpu scanout to the pinned mode. */
+    DXGK_CHILD_STATUS st;
+    RtlZeroMemory(&st, sizeof(st));
+    st.Type = StatusConnection;
+    st.ChildUid = 0;
+    st.HotPlug.Connected = FALSE;
+    dx->DxgkCbIndicateChildStatus(dx->DeviceHandle, &st);
+    LARGE_INTEGER due;
+    due.QuadPart = -3000000LL; /* 300 ms */
+    KeDelayExecutionThread(KernelMode, FALSE, &due);
+    st.HotPlug.Connected = TRUE;
+    dx->DxgkCbIndicateChildStatus(dx->DeviceHandle, &st);
+}
+
+VOID BASIC_DISPLAY_DRIVER::RequestModeChange(UINT32 width, UINT32 height)
+{
+    PAGED_CODE();
+    BDD_LOG_ERROR2("evio-gpu: mode change requested %ux%u", width, height);
+    HANDLE th = NULL;
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, &oa, NULL, NULL,
+                                        EvioGpuModeChangeWorker, this))) {
+        ZwClose(th);
+    }
+}
+
 NTSTATUS BASIC_DISPLAY_DRIVER::EvgpuStartHardware()
 {
     PAGED_CODE();
@@ -148,6 +190,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::EvgpuStartHardware()
         m_Hw = NULL;
         return STATUS_UNSUCCESSFUL;
     }
+    m_Hw->mode_req_cb = EvioGpuModeReqCallback;
+    m_Hw->mode_req_ctx = this;
     return STATUS_SUCCESS;
 }
 

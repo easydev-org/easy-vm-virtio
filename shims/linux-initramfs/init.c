@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -545,6 +546,28 @@ static int cmdline_has(const char *cb, const char *key) {
     }
     return 0;
 }
+static volatile int g_vol_added = -1;
+static volatile int g_vol_removed = -1;
+static int32_t vol_cb(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add)
+{
+    (void)sectors; (void)read_only;
+    if (add) g_vol_added = (int)volume; else g_vol_removed = (int)volume;
+    return 0;
+}
+static volatile int g_port_added = -1;
+static volatile int g_port_removed = -1;
+static volatile unsigned g_port_mac0 = 0;
+static int32_t port_cb(uint32_t port, const uint8_t *mac, uint8_t add)
+{
+    if (add) {
+        g_port_added = (int)port;
+        if (mac) g_port_mac0 = ((unsigned)mac[0] << 16) | ((unsigned)mac[1] << 8) | (unsigned)mac[2];
+    } else {
+        g_port_removed = (int)port;
+    }
+    return 0;
+}
+
 int main(void) {
     mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
     mount("proc", "/proc", "proc", 0, 0);
@@ -670,7 +693,7 @@ int main(void) {
                     }
                     struct BarMap bnet;
                     for (int i = 0; i < 6; i++) bnet.bases[i] = pci_bar_base[i];
-                    struct EvIoNetTest t;
+                    struct EvioNetTest t;
                     ev_net_selftest(&HAL, &bnet, &t);
                     if (t.init_rc != 0) {
                         char *p = line; p = app(p, "SHIM: net init rc="); p = fmt_u64(p, (unsigned long long)(-t.init_rc)); p = app(p, "\n"); *p = 0;
@@ -804,7 +827,7 @@ int main(void) {
                     }
                     struct BarMap bg;
                     for (int i = 0; i < 6; i++) bg.bases[i] = pci_bar_base[i];
-                    struct EvIoGpuTest t;
+                    struct EvioGpuTest t;
                     ev_gpu_selftest(&HAL, &bg, &t);
                     {
                         char *p = line;
@@ -817,6 +840,119 @@ int main(void) {
                         console_write(line);
                     }
                     console_write(t.pass ? "SHIM: GPU_TEST PASS\n" : "SHIM: GPU_TEST FAIL\n");
+                    goto done;
+                }
+                if (strstr(cb, "gpu_dirty=1")) {
+                    /* Phase I: real framebuffer + dirty-band (16-row) flush via flush_rect. */
+                    if (pci_open(0x1050) < 0) { console_write("SHIM: no virtio-gpu pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    {
+                        struct BarMap bg;
+                        uint32_t x = 0, y = 0, w = 0, h = 0, bcount, b, dirty, dirty2, dirty3;
+                        uint64_t *bhash;
+                        uint8_t *bdirty;
+                        uint8_t *fb;
+                        for (int i = 0; i < 6; i++) bg.bases[i] = pci_bar_base[i];
+                        if (virtio_gpu_init_pci(&HAL, &bg) != 0) { console_write("SHIM: gpu_dirty init fail\n"); goto done; }
+                        { int32_t drc = virtio_gpu_display_info(&x, &y, &w, &h);
+                          int32_t frc;
+                          char l[160]; char *q = l;
+                          q = app(q, "SHIM: gpu_dirty disp_rc="); q = fmt_u64(q, (unsigned long long)(drc < 0 ? 0 : drc));
+                          q = app(q, " w="); q = fmt_u64(q, (unsigned long long)w);
+                          q = app(q, " h="); q = fmt_u64(q, (unsigned long long)h);
+                          q = app(q, "\n"); *q = 0; console_write(l);
+                          /* The initramfs HAL needs physically contiguous anon pages, so
+                           * keep the test framebuffer small (2 pages). */
+                          w = 64; h = 32;
+                          frc = virtio_gpu_framebuffer_init(w, h);
+                          if (frc != 0) { console_write("SHIM: gpu_dirty fb fail\n"); goto done; }
+                        }
+                        w = virtio_gpu_width(); h = virtio_gpu_height();
+                        fb = virtio_gpu_framebuffer();
+                        bcount = (h + 15) / 16;
+                        bhash = calloc(bcount, sizeof(uint64_t));
+                        bdirty = calloc(bcount, 1);
+                        /* Scan 1: freshly cleared framebuffer -> every band differs from hash 0. */
+                        virtio_gpu_clear(0x10, 0x20, 0x30, 0xff);
+                        dirty = 0;
+                        for (b = 0; b < bcount; b++) {
+                            uint32_t y0 = b * 16, y1 = y0 + 16;
+                            uint64_t hh = 1469598103934665603ULL;
+                            const uint8_t *q;
+                            size_t n, i;
+                            if (y1 > h) y1 = h;
+                            q = fb + (size_t)y0 * virtio_gpu_stride();
+                            n = (size_t)(y1 - y0) * virtio_gpu_stride();
+                            for (i = 0; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, q + i, 8); hh = (hh ^ v) * 1099511628211ULL; }
+                            for (; i < n; i++) hh = (hh ^ q[i]) * 1099511628211ULL;
+                            if (hh != bhash[b]) { bhash[b] = hh; bdirty[b] = 1; dirty++; } else bdirty[b] = 0;
+                        }
+                        /* Coalesce + flush dirty bands. */
+                        {
+                            uint32_t flushes = 0;
+                            int rc = 0;
+                            for (b = 0; b < bcount; ) {
+                                uint32_t b0, y0, y1;
+                                if (!bdirty[b]) { b++; continue; }
+                                b0 = b;
+                                while (b < bcount && bdirty[b]) b++;
+                                y0 = b0 * 16; y1 = b * 16; if (y1 > h) y1 = h;
+                                rc = virtio_gpu_flush_rect(0, y0, w, y1 - y0);
+                                flushes++;
+                            }
+                            dirty2 = 0;
+                            for (b = 0; b < bcount; b++) {
+                                uint32_t y0 = b * 16, y1 = y0 + 16;
+                                uint64_t hh = 1469598103934665603ULL;
+                                const uint8_t *q;
+                                size_t n, i;
+                                if (y1 > h) y1 = h;
+                                q = fb + (size_t)y0 * virtio_gpu_stride();
+                                n = (size_t)(y1 - y0) * virtio_gpu_stride();
+                                for (i = 0; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, q + i, 8); hh = (hh ^ v) * 1099511628211ULL; }
+                                for (; i < n; i++) hh = (hh ^ q[i]) * 1099511628211ULL;
+                                if (hh != bhash[b]) { bhash[b] = hh; bdirty[b] = 1; dirty2++; } else bdirty[b] = 0;
+                            }
+                            /* Small update in band 2 only (rows 32..40). */
+                            virtio_gpu_fill_rect(8, 8, 16, 8, 0xff, 0x00, 0x00, 0xff);
+                            dirty3 = 0;
+                            for (b = 0; b < bcount; b++) {
+                                uint32_t y0 = b * 16, y1 = y0 + 16;
+                                uint64_t hh = 1469598103934665603ULL;
+                                const uint8_t *q;
+                                size_t n, i;
+                                if (y1 > h) y1 = h;
+                                q = fb + (size_t)y0 * virtio_gpu_stride();
+                                n = (size_t)(y1 - y0) * virtio_gpu_stride();
+                                for (i = 0; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, q + i, 8); hh = (hh ^ v) * 1099511628211ULL; }
+                                for (; i < n; i++) hh = (hh ^ q[i]) * 1099511628211ULL;
+                                if (hh != bhash[b]) { bhash[b] = hh; bdirty[b] = 1; dirty3++; } else bdirty[b] = 0;
+                            }
+                            {
+                                char *p = line;
+                                p = app(p, "SHIM: gpu_dirty fb="); p = fmt_u64(p, (unsigned long long)w);
+                                p = app(p, "x"); p = fmt_u64(p, (unsigned long long)h);
+                                p = app(p, " bands="); p = fmt_u64(p, (unsigned long long)bcount);
+                                p = app(p, " dirty1="); p = fmt_u64(p, (unsigned long long)dirty);
+                                p = app(p, " flush_rc="); p = fmt_u64(p, (unsigned long long)(rc < 0 ? 0 : rc));
+                                p = app(p, " flushes="); p = fmt_u64(p, (unsigned long long)flushes);
+                                p = app(p, " dirty2="); p = fmt_u64(p, (unsigned long long)dirty2);
+                                p = app(p, " dirty3="); p = fmt_u64(p, (unsigned long long)dirty3);
+                                p = app(p, "\n"); *p = 0;
+                                console_write(line);
+                            }
+                            console_write((dirty == bcount && rc == 0 && dirty2 == 0 && dirty3 == 1)
+                                ? "SHIM: GPU_DIRTY PASS\n" : "SHIM: GPU_DIRTY FAIL\n");
+                        }
+                        virtio_gpu_shutdown();
+                    }
                     goto done;
                 }
                 if (strstr(cb, "snd=1")) {
@@ -871,6 +1007,115 @@ int main(void) {
                     console_write(t.ch_pass ? "SHIM: EVIO_CHANNEL_TEST PASS\n" : "SHIM: EVIO_CHANNEL_TEST FAIL\n");
                     goto done;
                 }
+                if (cmdline_has(cb, "shmem_e2e=1")) {
+                    if (pci_open(0x106b) < 0) { console_write("SHIM: no evio-shmem pci device\n"); goto done; }
+                    {
+                        const char *b = strrchr(pci_dir, '/');
+                        if (b) pci_unbind(b + 1);
+                    }
+                    {
+                        uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                        h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                    }
+                    struct BarMap bshm;
+                    for (int i = 0; i < 6; i++) bshm.bases[i] = pci_bar_base[i];
+                    int src = evio_shmem_init_pci(&HAL, &bshm);
+                    uint64_t sbase = evio_shmem_base();
+                    uint64_t ssize = evio_shmem_size();
+                    {
+                        char *p = line;
+                        p = app(p, "SHIM: shmem_e2e init="); p = fmt_u64(p, (unsigned long long)(src < 0 ? 0 : src));
+                        p = app(p, " base="); p = fmt_hex(p, (unsigned long long)sbase);
+                        p = app(p, " size="); p = fmt_u64(p, (unsigned long long)ssize);
+                        p = app(p, "\n"); *p = 0;
+                        console_write(line);
+                    }
+                    if (src == 0 && sbase != 0 && ssize >= 0x4000) {
+                        uint8_t *win = (uint8_t *)mmap(NULL, (size_t)ssize, PROT_READ | PROT_WRITE,
+                            MAP_SHARED, mem_fd, (off_t)sbase);
+                        if (win == MAP_FAILED) {
+                            console_write("SHIM: shmem_e2e mmap window failed\n");
+                        } else {
+                            /* frozen v1 window protocol: attach/init header, publish one g2h
+                             * descriptor carrying the guest payload at data_off + 0x400. */
+                            int wrc = evio_shmem_win_init(win, (size_t)ssize, 256, 0, 0);
+                            if (wrc == 0) {
+                                const char *wp = "GUEST-SHMEM-E2E-WIN-0123456789";
+                                uint64_t woff = 0x400;
+                                memcpy(win + 128 + 256 * 64 * 2 + woff, wp, strlen(wp) + 1);
+                                int pseq = evio_shmem_win_produce_g2h(win, (size_t)ssize, woff,
+                                    (uint32_t)strlen(wp) + 1, 1 /*FILE*/, 0);
+                                if (pseq >= 0)
+                                    console_write("SHIM: shmem_win produce ok\n");
+                                else
+                                    console_write("SHIM: shmem_win produce FAIL\n");
+                            } else {
+                                console_write("SHIM: shmem_win init FAIL\n");
+                            }
+                            /* guest -> host: write a pattern at offset 0x1000 and ring the doorbell */
+                            const char *gw = "GUEST-SHMEM-E2E-PAYLOAD-0123456789";
+                            memcpy(win + 0x1000, gw, strlen(gw) + 1);
+                            int nrc = evio_shmem_notify(0x1000, (uint64_t)strlen(gw) + 1);
+                            {
+                                /* Phase I: batch doorbell - 3 NOTIFY messages in one queue notify. */
+                                uint32_t bops[3] = {1u, 1u, 1u};
+                                uint64_t boff[3] = {0x1000u, 0x1100u, 0x1200u};
+                                uint64_t blen[3] = {64u, 64u, 64u};
+                                int brc = evio_shmem_notify_batch(bops, boff, blen, 3);
+                                char lb[96]; char *qb = lb;
+                                qb = app(qb, "SHIM: shmem_e2e batch_notify rc=");
+                                qb = fmt_u64(qb, (unsigned long long)(brc < 0 ? 0 : brc));
+                                qb = app(qb, "\n"); *qb = 0; console_write(lb);
+                            }
+                            if (memcmp(win + 0x1000, gw, strlen(gw)) != 0)
+                                console_write("SHIM: shmem_e2e WARNING: readback mismatch\n");
+                            else
+                                console_write("SHIM: shmem_e2e readback ok\n");
+                            {
+                                char *p = line;
+                                p = app(p, "SHIM: shmem_e2e wrote offset=0x1000 notify=");
+                                p = fmt_u64(p, (unsigned long long)(nrc < 0 ? (unsigned long long)(-nrc) | 0x80000000ULL : (unsigned long long)nrc));
+                                p = app(p, "\n"); *p = 0;
+                                console_write(line);
+                            }
+                            /* host -> guest: wait for the host marker at offset 0x2000 in the shared page */
+                            const char *want = "HOST-SHMEM-E2E-REPLY-9876543210";
+                            int seen = 0;
+                            for (int i = 0; i < 10000; i++) {
+                                if (memcmp(win + 0x2000, want, strlen(want)) == 0) { seen = 1; break; }
+                                usleep(1000);
+                            }
+                            if (seen) {
+                                /* host->guest ring: host posts a descriptor at data_off + 0x800. */
+                                int hseen = 0;
+                                for (int i = 0; i < 20000; i++) {
+                                    uint64_t hoff = 0; uint32_t hlen = 0, hkind = 0, hseq = 0; int32_t hst = 0;
+                                    int cn = evio_shmem_win_consume_h2g(win, (size_t)ssize,
+                                        &hoff, &hlen, &hkind, &hseq, &hst);
+                                    if (cn == 1 && hst == 0 && hoff == 0x800 &&
+                                        memcmp(win + 128 + 256 * 64 * 2 + hoff,
+                                            "HOST-SHMEM-WIN-REPLY", 20) == 0) {
+                                        hseen = 1; break;
+                                    }
+                                    usleep(1000);
+                                }
+                                console_write(hseen ? "SHIM: shmem_win consume h2g ok\n"
+                                                     : "SHIM: shmem_win consume h2g FAIL\n");
+                                int arc = evio_shmem_notify(0x2000, 0x40);
+                                console_write("SHIM: shmem_e2e host reply seen (guest->host and host->guest both ok)\n");
+                                console_write(arc == 0 && hseen ? "SHIM: SHMEM_E2E PASS\n" : "SHIM: SHMEM_E2E FAIL (ack notify)\n");
+                            } else {
+                                console_write("SHIM: SHMEM_E2E FAIL (no host reply in window)\n");
+                            }
+                            memset(win + 0x1000, 0, strlen(gw) + 1);
+                            munmap(win, (size_t)ssize);
+                        }
+                    } else {
+                        console_write("SHIM: SHMEM_E2E FAIL (init/mmap)\n");
+                    }
+                    evio_shmem_shutdown();
+                    goto done;
+                }
                 if (cmdline_has(cb, "evioshm=1")) {
                     if (pci_open(0x106b) < 0) { console_write("SHIM: no evio-shmem pci device\n"); goto done; }
                     {
@@ -905,6 +1150,157 @@ int main(void) {
         if (cfd >= 0) {
             char cb[512]; ssize_t cn = read(cfd, cb, sizeof(cb) - 1); close(cfd);
             if (cn > 0) { cb[cn] = 0; if (cmdline_has(cb, "rpc_evio=1")) rpc_evio = 1; }
+        }
+    }
+    {
+        int vfd = open("/proc/cmdline", O_RDONLY);
+        if (vfd >= 0) {
+            char cb[512]; ssize_t cn = read(vfd, cb, sizeof(cb) - 1); close(vfd);
+            if (cn > 0 && cmdline_has(cb, "port_e2e=1")) {
+                if (pci_open(0x106a) < 0) { console_write("SHIM: port_e2e no evio-channel\n"); goto done; }
+                {
+                    const char *b = strrchr(pci_dir, '/');
+                    if (b) pci_unbind(b + 1);
+                }
+                {
+                    uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                    h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                }
+                struct BarMap bev;
+                for (int i = 0; i < 6; i++) bev.bases[i] = pci_bar_base[i];
+                if (evio_channel_init_pci(&HAL, &bev) != 0) { console_write("SHIM: port_e2e evio init fail\n"); goto done; }
+                evio_channel_connect(1);
+                for (int i = 0; i < 2000; i++) {
+                    evio_channel_poll();
+                    if (evio_channel_state() == 2) break;
+                    usleep(1000);
+                }
+                if (evio_channel_state() != 2) { console_write("SHIM: port_e2e evio connect fail\n"); goto done; }
+                evio_ctrl_set_hotplug(vol_cb, port_cb);
+                {
+                    int32_t crc = evio_ctrl_init(NULL, NULL);
+                    char l[128]; char *q = l;
+                    q = app(q, "SHIM: port_e2e ctrl init="); q = fmt_u64(q, (unsigned long long)(crc < 0 ? 0 : crc));
+                    q = app(q, " neg="); q = fmt_u64(q, (unsigned long long)evio_ctrl_negotiated());
+                    q = app(q, "\n"); *q = 0; console_write(l);
+                }
+                console_write("SHIM: port_e2e READY\n");
+                {
+                    int add_done = 0;
+                    for (int i = 0; i < 30000; i++) {
+                        evio_channel_poll();
+                        if (!add_done && g_port_added > 0) {
+                            char l[160]; char *q = l;
+                            q = app(q, "SHIM: port_e2e added="); q = fmt_u64(q, (unsigned long long)g_port_added);
+                            q = app(q, " mac0="); q = fmt_hex(q, (unsigned long long)g_port_mac0);
+                            q = app(q, "\n"); *q = 0; console_write(l);
+                            if (g_port_added == 1 && g_port_mac0 == 0x525400)
+                                console_write("SHIM: PORT_E2E PASS\n");
+                            else
+                                console_write("SHIM: PORT_E2E FAIL (mac/port)\n");
+                            add_done = 1;
+                        }
+                        if (add_done && g_port_removed == g_port_added) {
+                            char l[128]; char *q = l;
+                            q = app(q, "SHIM: port_e2e removed="); q = fmt_u64(q, (unsigned long long)g_port_removed);
+                            q = app(q, "\n"); *q = 0; console_write(l);
+                            console_write("SHIM: PORT_REMOVE_E2E PASS\n");
+                            break;
+                        }
+                        usleep(1000);
+                    }
+                }
+                evio_channel_shutdown();
+                goto done;
+            }
+            if (cn > 0 && cmdline_has(cb, "vol_e2e=1")) {
+                struct BarMap bblk;
+                int binst;
+                /* 1. virtio-blk controller (0x1042) */
+                if (pci_open(0x1042) < 0) { console_write("SHIM: vol_e2e no blk\n"); goto done; }
+                {
+                    const char *b = strrchr(pci_dir, '/');
+                    if (b) pci_unbind(b + 1);
+                }
+                {
+                    uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                    h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                }
+                for (int i = 0; i < 6; i++) bblk.bases[i] = pci_bar_base[i];
+                binst = virtio_blk_alloc_inst();
+                if (binst < 0 || virtio_blk_init_pci_inst(binst, &HAL, &bblk) != 0) {
+                    console_write("SHIM: vol_e2e blk init fail\n"); goto done;
+                }
+                {
+                    uint8_t buf[64]; memset(buf, 0, sizeof(buf));
+                    int n = virtio_blk_read_vol_inst(binst, 0, 0, buf, 64);
+                    char l[128]; char *q = l;
+                    q = app(q, "SHIM: vol_e2e blk0 read="); q = fmt_u64(q, (unsigned long long)(n < 0 ? 0 : n));
+                    q = app(q, "\n"); *q = 0; console_write(l);
+                }
+                /* 2. evio-channel (0x106a): channel 1 EVRP stream + channel 0 control plane */
+                if (pci_open(0x106a) < 0) { console_write("SHIM: vol_e2e no evio-channel\n"); goto done; }
+                {
+                    const char *b = strrchr(pci_dir, '/');
+                    if (b) pci_unbind(b + 1);
+                }
+                {
+                    uint32_t cmd = h_pci_read_config(0, 0x04, 2) & 0xffff;
+                    h_pci_write_config(0, 0x04, 2, cmd | 0x0006);
+                }
+                struct BarMap bev;
+                for (int i = 0; i < 6; i++) bev.bases[i] = pci_bar_base[i];
+                if (evio_channel_init_pci(&HAL, &bev) != 0) { console_write("SHIM: vol_e2e evio init fail\n"); goto done; }
+                evio_channel_connect(1);
+                for (int i = 0; i < 2000; i++) {
+                    evio_channel_poll();
+                    if (evio_channel_state() == 2) break;
+                    usleep(1000);
+                }
+                if (evio_channel_state() != 2) { console_write("SHIM: vol_e2e evio connect fail\n"); goto done; }
+                evio_ctrl_set_hotplug(vol_cb, NULL);
+                {
+                    int32_t crc = evio_ctrl_init(NULL, NULL);
+                    char l[128]; char *q = l;
+                    q = app(q, "SHIM: vol_e2e ctrl init="); q = fmt_u64(q, (unsigned long long)(crc < 0 ? 0 : crc));
+                    q = app(q, " neg="); q = fmt_u64(q, (unsigned long long)evio_ctrl_negotiated());
+                    q = app(q, "\n"); *q = 0; console_write(l);
+                }
+                console_write("SHIM: vol_e2e READY\n");
+                {
+                    int read_done = 0;
+                    for (int i = 0; i < 30000; i++) {
+                        evio_channel_poll();
+                        if (!read_done && g_vol_added > 0) {
+                            uint8_t buf[64]; memset(buf, 0, sizeof(buf));
+                            int n = virtio_blk_read_vol_inst(binst, (uint32_t)g_vol_added, 0, buf, 64);
+                            char l[160]; char *q = l;
+                            q = app(q, "SHIM: vol_e2e volume="); q = fmt_u64(q, (unsigned long long)g_vol_added);
+                            q = app(q, " read="); q = fmt_u64(q, (unsigned long long)(n < 0 ? 0 : n));
+                            q = app(q, " data="); for (int k = 0; k < 26 && k < (n > 0 ? n : 0); k++) *q++ = (char)buf[k];
+                            q = app(q, "\n"); *q = 0; console_write(l);
+                            if (n >= 26 && memcmp(buf, "EVIO-VOLUME-EXTRA-PAYLOAD", 26) == 0)
+                                console_write("SHIM: VOL_E2E PASS\n");
+                            else
+                                console_write("SHIM: VOL_E2E FAIL (data)\n");
+                            read_done = 1;
+                        }
+                        if (read_done && g_vol_removed == g_vol_added) {
+                            uint8_t buf[64]; memset(buf, 0, sizeof(buf));
+                            int n = virtio_blk_read_vol_inst(binst, (uint32_t)g_vol_added, 0, buf, 64);
+                            char l[128]; char *q = l;
+                            q = app(q, "SHIM: vol_e2e removed="); q = fmt_u64(q, (unsigned long long)g_vol_removed);
+                            q = app(q, " read_after_remove="); q = fmt_u64(q, (unsigned long long)(n < 0 ? 0 : n));
+                            q = app(q, "\n"); *q = 0; console_write(l);
+                            console_write(n < 0 ? "SHIM: VOL_REMOVE_E2E PASS\n" : "SHIM: VOL_REMOVE_E2E FAIL\n");
+                            break;
+                        }
+                        usleep(1000);
+                    }
+                }
+                evio_channel_shutdown();
+                goto done;
+            }
         }
     }
     if (rpc_evio) {
@@ -950,6 +1346,13 @@ int main(void) {
             }
         }
         virtio_rpc_init(&RPC_OPS, (const uint8_t *)"linux", (const uint8_t *)"fileos-initramfs-1");
+        {
+            int32_t crc = evio_ctrl_init(NULL, NULL);
+            char cb2[96];
+            snprintf(cb2, sizeof(cb2), "SHIM: evio-ctrl init=%d neg=%d caps=%x\n",
+                (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
+            console_write(cb2);
+        }
         console_write("SHIM: RPC(evio) mode\n");
         int loops = 0;
         while (loops++ < 200000) {

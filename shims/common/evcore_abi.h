@@ -133,6 +133,9 @@ extern uint64_t virtio_blk_features_inst(int32_t inst);
 extern int32_t virtio_blk_read_inst(int32_t inst, uint64_t sector, uint8_t *buf, size_t len);
 extern int32_t virtio_blk_write_inst(int32_t inst, uint64_t sector, const uint8_t *buf, size_t len);
 extern int32_t virtio_blk_flush_inst(int32_t inst);
+extern int32_t virtio_blk_read_vol_inst(int32_t inst, uint32_t vol, uint64_t sector, uint8_t *buf, size_t len);
+extern int32_t virtio_blk_write_vol_inst(int32_t inst, uint32_t vol, uint64_t sector, const uint8_t *buf, size_t len);
+extern int32_t virtio_blk_flush_vol_inst(int32_t inst, uint32_t vol);
 extern uint8_t virtio_blk_last_status_inst(int32_t inst);
 extern void virtio_blk_shutdown_inst(int32_t inst);
 
@@ -170,14 +173,34 @@ extern int32_t evio_channel_last_frame(uint32_t *channel, uint16_t *op, uint32_t
 extern int32_t evio_channel_shutdown_stream(void);
 extern void evio_channel_shutdown(void);
 
+/* evio control plane (channel 0, ECP1): HELLO/CAPS + DISPLAY_SET/ACK + STATS. */
+typedef int32_t (*evio_set_display_fn)(uint32_t width, uint32_t height);
+typedef void (*evio_get_display_fn)(uint32_t *width, uint32_t *height);
+extern int32_t evio_ctrl_init(evio_set_display_fn set_display, evio_get_display_fn get_display);
+extern int32_t evio_ctrl_negotiated(void);
+extern uint32_t evio_ctrl_caps(void);
+extern uint32_t evio_ctrl_last_op(void);
+typedef int32_t (*evio_volume_fn)(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add);
+typedef int32_t (*evio_port_fn)(uint32_t port, const uint8_t *mac, uint8_t add);
+extern void evio_ctrl_set_hotplug(evio_volume_fn volume, evio_port_fn port);
+
 extern int32_t evio_shmem_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern int32_t evio_shmem_init(const struct HalTable *hal, size_t base);
 extern uint64_t evio_shmem_features(void);
 extern uint64_t evio_shmem_base(void);
 extern uint64_t evio_shmem_size(void);
 extern int32_t evio_shmem_notify(uint64_t offset, uint64_t len);
+extern int32_t evio_shmem_notify_batch(const uint32_t *ops, const uint64_t *offsets,
+    const uint64_t *lens, size_t count);
 extern int32_t evio_shmem_sync(void);
 extern void evio_shmem_shutdown(void);
+extern int32_t evio_shmem_win_init(uint8_t *buf, size_t len, uint32_t ring_entries,
+    uint32_t max_chunk, int file_backed);
+extern int32_t evio_shmem_win_produce_g2h(uint8_t *buf, size_t len, uint64_t off,
+    uint32_t plen, uint32_t kind, uint32_t flags);
+extern int32_t evio_shmem_win_consume_h2g(uint8_t *buf, size_t len, uint64_t *off,
+    uint32_t *plen, uint32_t *kind, uint32_t *seq, int32_t *status);
+extern int32_t evio_shmem_win_add_credit(uint8_t *buf, size_t len, int g2h, uint32_t delta);
 
 extern int32_t virtio_rpc_poll_evio(void);
 
@@ -345,7 +368,7 @@ static inline void ev_balloon_selftest(const struct HalTable *hal, const struct 
 
 /* ---- shared virtio-net self-test ---- */
 
-struct EvIoNetTest {
+struct EvioNetTest {
 	int32_t init_rc;
 	uint64_t feats;
 	uint8_t mac[6];
@@ -357,7 +380,7 @@ struct EvIoNetTest {
 };
 
 static inline void ev_net_selftest(const struct HalTable *hal, const struct BarMap *bars,
-    struct EvIoNetTest *r)
+    struct EvioNetTest *r)
 {
 	uint8_t frame[60];
 	uint8_t rxbuf[64];
@@ -406,7 +429,7 @@ static inline void ev_net_selftest(const struct HalTable *hal, const struct BarM
 
 /* ---- shared virtio-blk self-test ---- */
 
-struct EvIoBlkTest {
+struct EvioBlkTest {
 	int32_t init_rc;
 	uint64_t cap;
 	uint32_t blksize;
@@ -418,7 +441,7 @@ struct EvIoBlkTest {
 };
 
 static inline void ev_blk_selftest(const struct HalTable *hal, const struct BarMap *bars,
-    const char *msg, struct EvIoBlkTest *r)
+    const char *msg, struct EvioBlkTest *r)
 {
 	uint8_t buf[512], cmp[512];
 	size_t msglen = 0;
@@ -543,7 +566,7 @@ static inline void ev_input_selftest(const struct HalTable *hal, const struct Ba
 
 /* ---- shared virtio-gpu 2D self-test ---- */
 
-struct EvIoGpuTest {
+struct EvioGpuTest {
 	int32_t init_rc;
 	uint64_t feats;
 	int32_t disp_rc;
@@ -555,7 +578,7 @@ struct EvIoGpuTest {
 };
 
 static inline void ev_gpu_selftest(const struct HalTable *hal, const struct BarMap *bars,
-    struct EvIoGpuTest *r)
+    struct EvioGpuTest *r)
 {
 	uint32_t x = 0, y = 0;
 

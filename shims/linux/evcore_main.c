@@ -76,6 +76,29 @@ struct evcore_dev {
 	struct mutex lock;
 };
 
+/* Phase I: virtio-gpu framebuffer with dirty-band flush (16-row bands, adjacent dirty
+ * bands coalesced into row ranges sent via virtio_gpu_flush_rect). */
+#define EVIO_GPU_BAND_H 16
+#define EVIO_GPU_MAX_PORTS 1
+
+struct evio_gpu_dev {
+	/* Must be first: evcore_fill_hal()/h_pci_read_config() expect an evcore_dev
+	 * at hal.ctx. */
+	struct evcore_dev base;
+	void __iomem *bar_va[EVCORE_BARS];
+	int bars_requested;
+	struct HalTable hal;
+	struct task_struct *thread;
+	volatile int stop;
+	int running;
+	uint32_t width, height, stride, band_count;
+	uint64_t *band_hash;
+	uint8_t *band_dirty;
+	struct mutex lock;
+	uint32_t flushes;
+	uint32_t dirty_bands;
+};
+
 /* Per-device HAL context used for the block/net drivers (they do not write to evcore_dev). */
 struct evcore_hal_ctx {
 	struct pci_dev *pdev;
@@ -862,23 +885,41 @@ static int evcore_thread(void *arg)
 
 #define EVIO_BLK_MAX_SGL 32
 
+#define EVIO_BLK_MAX_VOLS 8
+
+struct evio_blk_dev;
+
+/* One evio-blk volume: volume 0 is the default disk of the controller, volumes 1..N are
+ * hot-added via evio-channel VOLUME_ADD/REMOVE (Phase G). Each volume owns its gendisk and
+ * blk-mq tag set; requests carry the volume id in the virtio-blk request header `reserved`
+ * field (virtio_blk_{read,write,flush}_vol_inst). */
+struct evio_blk_vol {
+	struct evio_blk_dev *dev;
+	u32 id;
+	bool read_only;
+	struct blk_mq_tag_set tag_set;
+	struct gendisk *disk;
+};
+
 struct evio_blk_dev {
 	struct pci_dev *pdev;
 	void __iomem *bar_va[EVCORE_BARS];
 	int bars_requested;
 	struct HalTable hal;
 	struct evcore_hal_ctx hctx;
-	struct blk_mq_tag_set tag_set;
-	struct gendisk *disk;
+	struct evio_blk_vol *vols[EVIO_BLK_MAX_VOLS];
 	int inst;
 	int inited;
 };
+
+static struct evio_blk_dev *evio_blk_active;
 
 static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 				   const struct blk_mq_queue_data *bd)
 {
 	struct request *rq = bd->rq;
-	struct evio_blk_dev *d = hctx->queue->queuedata;
+	struct evio_blk_vol *v = hctx->queue->queuedata;
+	struct evio_blk_dev *d = v ? v->dev : NULL;
 	struct req_iterator iter;
 	struct bio_vec bv;
 	sector_t pos = blk_rq_pos(rq);
@@ -886,21 +927,25 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 	blk_status_t st = BLK_STS_OK;
 	int rc;
 
-	if (!d || !d->inited)
+	if (!d || !v || !d->inited)
 		return BLK_STS_IOERR;
+	if (v->read_only && req_op(rq) == REQ_OP_WRITE) {
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+		return BLK_STS_OK;
+	}
 	blk_mq_start_request(rq);
 	switch (req_op(rq)) {
 	case REQ_OP_READ:
 	case REQ_OP_WRITE:
 		rq_for_each_segment(bv, rq, iter) {
-			void *v = bvec_virt(&bv);
+			void *buf = bvec_virt(&bv);
 			if (req_op(rq) == REQ_OP_READ)
-				rc = virtio_blk_read_inst(d->inst, sector >> 9, v, bv.bv_len);
+				rc = virtio_blk_read_vol_inst(d->inst, v->id, sector >> 9, buf, bv.bv_len);
 			else
-				rc = virtio_blk_write_inst(d->inst, sector >> 9, v, bv.bv_len);
+				rc = virtio_blk_write_vol_inst(d->inst, v->id, sector >> 9, buf, bv.bv_len);
 			if (rc < 0) {
-				pr_err("evio-blk: op=%d sec=%llu len=%u rc=%d\n",
-				       req_op(rq), (unsigned long long)(sector >> 9),
+				pr_err("evio-blk: vol=%u op=%d sec=%llu len=%u rc=%d\n",
+				       v->id, req_op(rq), (unsigned long long)(sector >> 9),
 				       (unsigned)bv.bv_len, rc);
 				st = BLK_STS_IOERR;
 				break;
@@ -909,7 +954,7 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 		}
 		break;
 	case REQ_OP_FLUSH:
-		rc = virtio_blk_flush_inst(d->inst);
+		rc = virtio_blk_flush_vol_inst(d->inst, v->id);
 		if (rc < 0)
 			st = BLK_STS_IOERR;
 		break;
@@ -977,6 +1022,121 @@ static void evio_blk_unmap_bars(struct evio_blk_dev *d)
 	d->bars_requested = 0;
 }
 
+/* Create one gendisk for evio volume `id` (0 = default, 1..N hot-added). */
+static struct evio_blk_vol *evio_blk_vol_create(struct evio_blk_dev *d, u32 id,
+						u64 sectors, bool read_only, u32 blk_size)
+{
+	struct evio_blk_vol *v;
+	int rc;
+
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return NULL;
+	v->dev = d;
+	v->id = id;
+	v->read_only = read_only;
+	memset(&v->tag_set, 0, sizeof(v->tag_set));
+	v->tag_set.ops = &evio_blk_mq_ops;
+	v->tag_set.nr_hw_queues = 1;
+	v->tag_set.queue_depth = 16;
+	v->tag_set.numa_node = NUMA_NO_NODE;
+	v->tag_set.flags = BLK_MQ_F_BLOCKING;
+	v->tag_set.driver_data = d;
+	rc = blk_mq_alloc_tag_set(&v->tag_set);
+	if (rc)
+		goto err_free;
+	v->disk = blk_mq_alloc_disk(&v->tag_set, NULL, v);
+	if (IS_ERR(v->disk)) {
+		v->disk = NULL;
+		goto err_tag;
+	}
+	v->disk->major = 0;
+	v->disk->first_minor = 0;
+	v->disk->minors = 0;
+	v->disk->fops = &evio_blk_fops;
+	v->disk->private_data = v;
+	if (id == 0)
+		snprintf(v->disk->disk_name, DISK_NAME_LEN, "evio-blk%d", d->inst);
+	else
+		snprintf(v->disk->disk_name, DISK_NAME_LEN, "evio-blk%u", d->inst * 16 + id);
+	if (blk_size >= 512) {
+		struct queue_limits lim = queue_limits_start_update(v->disk->queue);
+		lim.logical_block_size = blk_size;
+		lim.physical_block_size = blk_size;
+		if (blk_size > 512)
+			lim.io_min = blk_size;
+		rc = queue_limits_commit_update(v->disk->queue, &lim);
+		if (rc)
+			goto err_disk;
+	}
+	set_capacity(v->disk, sectors);
+	if (read_only)
+		set_disk_ro(v->disk, 1);
+	rc = add_disk(v->disk);
+	if (rc)
+		goto err_disk;
+	return v;
+err_disk:
+	put_disk(v->disk);
+	v->disk = NULL;
+err_tag:
+	blk_mq_free_tag_set(&v->tag_set);
+err_free:
+	kfree(v);
+	return NULL;
+}
+
+static void evio_blk_vol_destroy(struct evio_blk_vol *v)
+{
+	if (!v)
+		return;
+	if (v->disk) {
+		del_gendisk(v->disk);
+		put_disk(v->disk);
+		v->disk = NULL;
+	}
+	blk_mq_free_tag_set(&v->tag_set);
+	kfree(v);
+}
+
+/* Phase G: evio-channel control-plane callback for VOLUME_ADD / VOLUME_REMOVE. Adds or removes
+ * an extra volume gendisk on the stable virtio-blk controller (id 0 = default disk). */
+static int32_t evio_blk_ctrl_volume(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add)
+{
+	struct evio_blk_dev *d = evio_blk_active;
+	struct evio_blk_vol *v;
+	int i;
+
+	if (!d || !d->inited)
+		return -19;
+	if (volume == 0 || volume >= EVIO_BLK_MAX_VOLS)
+		return -22;
+	if (add) {
+		for (i = 0; i < EVIO_BLK_MAX_VOLS; i++)
+			if (d->vols[i] && d->vols[i]->id == volume)
+				return -17; /* EEXIST */
+		if (sectors == 0)
+			return -22;
+		v = evio_blk_vol_create(d, volume, sectors, read_only != 0,
+					virtio_blk_block_size_inst(d->inst));
+		if (!v)
+			return -12;
+		d->vols[volume] = v;
+		pr_info("evio-blk: VOLUME_ADD id=%u sectors=%llu ro=%u -> /dev/%s\n",
+			volume, (unsigned long long)sectors, (unsigned)read_only,
+			v->disk->disk_name);
+		return 0;
+	}
+	v = d->vols[volume];
+	if (!v)
+		return -2; /* ENOENT */
+	d->vols[volume] = NULL;
+	pr_info("evio-blk: VOLUME_REMOVE id=%u (/dev/%s)\n", volume,
+		v->disk ? v->disk->disk_name : "?");
+	evio_blk_vol_destroy(v);
+	return 0;
+}
+
 static int evio_blk_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct evio_blk_dev *d;
@@ -1039,59 +1199,19 @@ static int evio_blk_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		rc = -ENODEV;
 		goto err_blk;
 	}
-
-	memset(&d->tag_set, 0, sizeof(d->tag_set));
-	d->tag_set.ops = &evio_blk_mq_ops;
-	d->tag_set.nr_hw_queues = 1;
-	d->tag_set.queue_depth = 16;
-	d->tag_set.numa_node = NUMA_NO_NODE;
-	d->tag_set.flags = BLK_MQ_F_BLOCKING;
-	d->tag_set.driver_data = d;
-	d->tag_set.cmd_size = 0;
-	rc = blk_mq_alloc_tag_set(&d->tag_set);
-	if (rc)
-		goto err_blk;
-	d->disk = blk_mq_alloc_disk(&d->tag_set, NULL, d);
-	if (IS_ERR(d->disk)) {
-		rc = PTR_ERR(d->disk);
-		d->disk = NULL;
-		goto err_tag;
-	}
-	d->disk->major = 0;
-	d->disk->first_minor = 0;
-	d->disk->minors = 0;
-	d->disk->fops = &evio_blk_fops;
-	d->disk->private_data = d;
-	strscpy(d->disk->disk_name, "evio-blk", DISK_NAME_LEN);
-	/* give each instance a stable suffix */
-	snprintf(d->disk->disk_name, DISK_NAME_LEN, "evio-blk%d", inst);
-	{
-		struct queue_limits lim = queue_limits_start_update(d->disk->queue);
-		lim.logical_block_size = bs;
-		lim.physical_block_size = bs;
-		if (bs > 512)
-			lim.io_min = bs;
-		rc = queue_limits_commit_update(d->disk->queue, &lim);
-		if (rc)
-			goto err_disk;
-	}
-	set_capacity(d->disk, cap);
 	d->inited = 1;
-	rc = add_disk(d->disk);
-	if (rc) {
+	d->vols[0] = evio_blk_vol_create(d, 0, cap, false, bs);
+	if (!d->vols[0]) {
 		d->inited = 0;
-		goto err_disk;
+		rc = -ENOMEM;
+		goto err_blk;
 	}
+	evio_blk_active = d;
 	dev_set_drvdata(&pdev->dev, d);
 	dev_info(&pdev->dev, "virtio-blk /dev/%s cap=%llu bs=%u inst=%d\n",
-		 d->disk->disk_name, (unsigned long long)cap, bs, inst);
+		 d->vols[0]->disk->disk_name, (unsigned long long)cap, bs, inst);
 	return 0;
 
-err_disk:
-	put_disk(d->disk);
-	d->disk = NULL;
-err_tag:
-	blk_mq_free_tag_set(&d->tag_set);
 err_blk:
 	if (d->inst >= 0) {
 		virtio_blk_shutdown_inst(d->inst);
@@ -1110,16 +1230,19 @@ err_free:
 static void evio_blk_remove(struct pci_dev *pdev)
 {
 	struct evio_blk_dev *d = dev_get_drvdata(&pdev->dev);
+	int i;
 
 	if (!d)
 		return;
 	d->inited = 0;
-	if (d->disk) {
-		del_gendisk(d->disk);
-		put_disk(d->disk);
-		d->disk = NULL;
+	if (evio_blk_active == d)
+		evio_blk_active = NULL;
+	for (i = 0; i < EVIO_BLK_MAX_VOLS; i++) {
+		if (d->vols[i]) {
+			evio_blk_vol_destroy(d->vols[i]);
+			d->vols[i] = NULL;
+		}
 	}
-	blk_mq_free_tag_set(&d->tag_set);
 	if (d->inst >= 0) {
 		virtio_blk_shutdown_inst(d->inst);
 		d->inst = -1;
@@ -1132,6 +1255,22 @@ static void evio_blk_remove(struct pci_dev *pdev)
 
 /* ---- real virtio-net net_device ---- */
 
+#define EVIO_NET_MAX_PORTS 8
+
+struct evio_net_dev;
+
+/* One evio-net port (Phase H): port 0 is the default NIC of the stable controller; ports
+ * 1..N are hot-added through the evio-channel control plane (PORT_ADD/PORT_REMOVE). All ports
+ * share the controller's single virtio-net instance; TX uses the shared transmit queue and the
+ * RX poll thread demultiplexes frames to the port whose MAC matches the destination. */
+struct evio_net_port {
+	struct evio_net_dev *dev;
+	struct net_device *ndev;
+	u32 id;
+	u8 mac[6];
+	int opened;
+};
+
 struct evio_net_dev {
 	struct pci_dev *pdev;
 	void __iomem *bar_va[EVCORE_BARS];
@@ -1139,6 +1278,7 @@ struct evio_net_dev {
 	struct HalTable hal;
 	struct evcore_hal_ctx hctx;
 	struct net_device *ndev;
+	struct evio_net_port *ports[EVIO_NET_MAX_PORTS];
 	int inst;
 	int inited;
 	int opened;
@@ -1147,14 +1287,15 @@ struct evio_net_dev {
 	spinlock_t lock;
 };
 
+static struct evio_net_dev *evio_net_active;
+
 static int evio_net_open(struct net_device *ndev)
 {
-	struct evio_net_dev *d = netdev_priv(ndev);
-	u8 mac[6];
+	struct evio_net_port *p = netdev_priv(ndev);
 
-	(void)d;
-	(void)mac;
-	d->opened = 1;
+	p->opened = 1;
+	if (p->dev)
+		p->dev->opened = 1;
 	netif_carrier_on(ndev);
 	netif_start_queue(ndev);
 	return 0;
@@ -1162,16 +1303,17 @@ static int evio_net_open(struct net_device *ndev)
 
 static int evio_net_stop(struct net_device *ndev)
 {
-	struct evio_net_dev *d = netdev_priv(ndev);
+	struct evio_net_port *p = netdev_priv(ndev);
 
-	d->opened = 0;
+	p->opened = 0;
 	netif_stop_queue(ndev);
 	return 0;
 }
 
 static netdev_tx_t evio_net_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
-	struct evio_net_dev *d = netdev_priv(ndev);
+	struct evio_net_port *p = netdev_priv(ndev);
+	struct evio_net_dev *d = p ? p->dev : NULL;
 	int len, rc;
 
 	if (!d || !d->inited) {
@@ -1208,10 +1350,24 @@ static const struct net_device_ops evio_net_ops = {
 	.ndo_set_rx_mode = evio_net_set_rx_mode,
 };
 
+static struct evio_net_port *evio_net_lookup_rx(struct evio_net_dev *d, const u8 *frame, int n)
+{
+	struct evio_net_port *fallback = d->ports[0];
+	int i;
+
+	if (n < 6)
+		return fallback;
+	for (i = 1; i < EVIO_NET_MAX_PORTS; i++) {
+		struct evio_net_port *p = d->ports[i];
+		if (p && memcmp(p->mac, frame, 6) == 0)
+			return p;
+	}
+	return fallback;
+}
+
 static int evio_net_thread(void *arg)
 {
 	struct evio_net_dev *d = arg;
-	struct net_device *ndev = d->ndev;
 	u8 *buf;
 	int n;
 
@@ -1219,25 +1375,30 @@ static int evio_net_thread(void *arg)
 	if (!buf)
 		return 0;
 	while (!kthread_should_stop() && !d->stop) {
-		if (d->opened) {
-			for (;;) {
-				struct sk_buff *skb;
-				n = virtio_net_rx_inst(d->inst, buf, 2048);
-				if (n <= 0)
-					break;
-				skb = dev_alloc_skb(n + 2);
-				if (!skb) {
-					ndev->stats.rx_dropped++;
-					continue;
-				}
-				skb_reserve(skb, 2);
-				skb_put_data(skb, buf, n);
-				skb->protocol = eth_type_trans(skb, ndev);
-				skb->dev = ndev;
-				ndev->stats.rx_packets++;
-				ndev->stats.rx_bytes += n;
-				netif_rx(skb);
+		for (;;) {
+			struct evio_net_port *p;
+			struct net_device *ndev;
+			struct sk_buff *skb;
+
+			n = virtio_net_rx_inst(d->inst, buf, 2048);
+			if (n <= 0)
+				break;
+			p = evio_net_lookup_rx(d, buf, n);
+			if (!p || !p->opened || !p->ndev)
+				continue;
+			ndev = p->ndev;
+			skb = dev_alloc_skb(n + 2);
+			if (!skb) {
+				ndev->stats.rx_dropped++;
+				continue;
 			}
+			skb_reserve(skb, 2);
+			skb_put_data(skb, buf, n);
+			skb->protocol = eth_type_trans(skb, ndev);
+			skb->dev = ndev;
+			ndev->stats.rx_packets++;
+			ndev->stats.rx_bytes += n;
+			netif_rx(skb);
 		}
 		schedule_timeout_interruptible(msecs_to_jiffies(2));
 	}
@@ -1245,24 +1406,89 @@ static int evio_net_thread(void *arg)
 	return 0;
 }
 
+/* Phase H: evio-channel control-plane callback for PORT_ADD / PORT_REMOVE. Creates or removes
+ * a net_device on the stable virtio-net controller (port 0 = default NIC). */
+static int32_t evio_net_ctrl_port(uint32_t port, const uint8_t *mac, uint8_t add)
+{
+	struct evio_net_dev *d = evio_net_active;
+	struct net_device *ndev;
+	struct evio_net_port *p;
+	int rc;
+
+	if (!d || !d->inited)
+		return -19;
+	if (port == 0 || port >= EVIO_NET_MAX_PORTS)
+		return -22;
+	if (add) {
+		if (!mac)
+			return -22;
+		if (d->ports[port])
+			return -17;
+		ndev = alloc_etherdev(sizeof(struct evio_net_port));
+		if (!ndev)
+			return -12;
+		p = netdev_priv(ndev);
+		memset(p, 0, sizeof(*p));
+		p->dev = d;
+		p->ndev = ndev;
+		p->id = port;
+		memcpy(p->mac, mac, 6);
+		eth_hw_addr_set(ndev, mac);
+		ndev->netdev_ops = &evio_net_ops;
+		ndev->min_mtu = 68;
+		ndev->max_mtu = 1500;
+		snprintf(ndev->name, IFNAMSIZ, "evio-net%d", (int)port);
+		SET_NETDEV_DEV(ndev, &d->pdev->dev);
+		rc = register_netdev(ndev);
+		if (rc) {
+			free_netdev(ndev);
+			return rc;
+		}
+		d->ports[port] = p;
+		dev_info(&d->pdev->dev, "evio-net: PORT_ADD id=%u mac=%pM -> %s\n",
+			 (unsigned)port, mac, ndev->name);
+		return 0;
+	}
+	p = d->ports[port];
+	if (!p)
+		return -2;
+	d->ports[port] = NULL;
+	dev_info(&d->pdev->dev, "evio-net: PORT_REMOVE id=%u\n", (unsigned)port);
+	if (p->ndev) {
+		unregister_netdev(p->ndev);
+		free_netdev(p->ndev);
+	}
+	return 0;
+}
+
 static int evio_net_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct evio_net_dev *d;
+	struct evio_net_port *p;
 	struct net_device *ndev;
 	struct BarMap bars;
 	u8 mac[6];
 	int rc, inst, i;
 
 	(void)id;
-	ndev = alloc_etherdev(sizeof(struct evio_net_dev));
-	if (!ndev)
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
 		return -ENOMEM;
-	d = netdev_priv(ndev);
-	memset(d, 0, sizeof(*d));
 	d->pdev = pdev;
 	d->hctx.pdev = pdev;
 	d->inst = -1;
+	ndev = alloc_etherdev(sizeof(struct evio_net_port));
+	if (!ndev) {
+		kfree(d);
+		return -ENOMEM;
+	}
+	p = netdev_priv(ndev);
+	memset(p, 0, sizeof(*p));
+	p->dev = d;
+	p->ndev = ndev;
+	p->id = 0;
 	d->ndev = ndev;
+	d->ports[0] = p;
 	rc = pci_enable_device(pdev);
 	if (rc)
 		goto err_ndev;
@@ -1326,8 +1552,11 @@ static int evio_net_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	if (virtio_net_mac_inst(inst, mac) == 0 && is_valid_ether_addr(mac))
 		eth_hw_addr_set(ndev, mac);
-	else
+	else {
 		eth_hw_addr_random(ndev);
+		memcpy(mac, ndev->dev_addr, 6);
+	}
+	memcpy(p->mac, mac, 6);
 	ndev->netdev_ops = &evio_net_ops;
 	ndev->min_mtu = 68;
 	ndev->max_mtu = 1500;
@@ -1337,6 +1566,7 @@ static int evio_net_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (rc)
 		goto err_net;
 	d->inited = 1;
+	evio_net_active = d;
 	dev_set_drvdata(&pdev->dev, d);
 	d->stop = 0;
 	d->poll_thread = kthread_create_on_node(evio_net_thread, d, NUMA_NO_NODE, "evio-net");
@@ -1366,6 +1596,7 @@ err_unmap:
 	pci_disable_device(pdev);
 err_ndev:
 	free_netdev(ndev);
+	kfree(d);
 	return rc;
 }
 
@@ -1376,15 +1607,24 @@ static void evio_net_remove(struct pci_dev *pdev)
 
 	if (!d)
 		return;
+	if (evio_net_active == d)
+		evio_net_active = NULL;
 	d->stop = 1;
 	if (d->poll_thread) {
 		kthread_stop(d->poll_thread);
 		d->poll_thread = NULL;
 	}
-	if (d->ndev) {
-		unregister_netdev(d->ndev);
-		/* d lives inside ndev->priv; free_netdev below */
+	for (i = 0; i < EVIO_NET_MAX_PORTS; i++) {
+		struct evio_net_port *p = d->ports[i];
+		if (!p)
+			continue;
+		d->ports[i] = NULL;
+		if (p->ndev) {
+			unregister_netdev(p->ndev);
+			free_netdev(p->ndev);
+		}
 	}
+	d->ndev = NULL;
 	if (d->inst >= 0) {
 		virtio_net_shutdown_inst(d->inst);
 		d->inst = -1;
@@ -1400,8 +1640,7 @@ static void evio_net_remove(struct pci_dev *pdev)
 		pci_release_selected_regions(pdev, d->bars_requested);
 	pci_clear_master(pdev);
 	pci_disable_device(pdev);
-	if (d->ndev)
-		free_netdev(d->ndev);
+	kfree(d);
 }
 
 
@@ -1557,6 +1796,12 @@ static int evio_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		dev_err(&pdev->dev, "virtio_rpc_init failed rc=%d\n", rc);
 		goto err_unmap;
 	}
+	{
+		int32_t crc = evio_ctrl_init(NULL, NULL);
+		evio_ctrl_set_hotplug(evio_blk_ctrl_volume, evio_net_ctrl_port);
+		dev_info(&pdev->dev, "evio-ctrl: init=%d negotiated=%d caps=%x\n",
+		    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
+	}
 	sc->running = 1;
 	sc->thread = kthread_create_on_node(evio_thread, sc, NUMA_NO_NODE, "evcore-evio");
 	if (IS_ERR(sc->thread)) {
@@ -1643,6 +1888,15 @@ static int evshm_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dev_info(&pdev->dev, "evio-shmem base=%llx size=%llu notify=%d -> %s\n",
 		 (unsigned long long)base, (unsigned long long)size, nrc,
 		 (base && size && nrc == 0) ? "EVIO_SHMEM_TEST PASS" : "EVIO_SHMEM_TEST FAIL");
+	/* Map the shared window through the page tables and attach the v1 header. */
+	if (base && size >= 4096) {
+		uint8_t *wb = (uint8_t *)ioremap((phys_addr_t)base, (size_t)size);
+		if (wb) {
+			int32_t wrc = evio_shmem_win_init(wb, (size_t)size, 256, 0, 0);
+			dev_info(&pdev->dev, "evio-shmem win: map=%p init=%d\n", wb, (int)wrc);
+			iounmap(wb);
+		}
+	}
 	dev_set_drvdata(&pdev->dev, sc);
 	return 0;
 
@@ -1666,6 +1920,210 @@ static void evshm_remove(struct pci_dev *pdev)
 	pci_clear_master(pdev);
 	pci_disable_device(pdev);
 	kfree(sc);
+}
+
+/* ---- real virtio-gpu framebuffer + dirty-band flush (Phase I) ---- */
+
+static u64 evio_gpu_band_hash(const u8 *p, size_t n)
+{
+	u64 h = 1469598103934665603ULL;
+	size_t i;
+
+	for (i = 0; i + 8 <= n; i += 8) {
+		u64 v;
+
+		memcpy(&v, p + i, 8);
+		h = (h ^ v) * 1099511628211ULL;
+	}
+	for (; i < n; i++)
+		h = (h ^ p[i]) * 1099511628211ULL;
+	return h;
+}
+
+static u32 evio_gpu_flush_dirty(struct evio_gpu_dev *g)
+{
+	u8 *fb;
+	u32 b, dirty = 0;
+
+	if (!g->running || !g->band_hash || !g->band_dirty)
+		return 0;
+	fb = virtio_gpu_framebuffer();
+	if (!fb)
+		return 0;
+	for (b = 0; b < g->band_count; b++) {
+		u32 y0 = b * EVIO_GPU_BAND_H;
+		u32 y1 = y0 + EVIO_GPU_BAND_H;
+		u64 h;
+
+		if (y1 > g->height)
+			y1 = g->height;
+		h = evio_gpu_band_hash(fb + (size_t)y0 * g->stride,
+				       (size_t)(y1 - y0) * g->stride);
+		if (h != g->band_hash[b]) {
+			g->band_hash[b] = h;
+			g->band_dirty[b] = 1;
+			dirty++;
+		} else {
+			g->band_dirty[b] = 0;
+		}
+	}
+	if (!dirty)
+		return 0;
+	mutex_lock(&g->lock);
+	for (b = 0; b < g->band_count; ) {
+		u32 b0, y0, y1;
+
+		if (!g->band_dirty[b]) {
+			b++;
+			continue;
+		}
+		b0 = b;
+		while (b < g->band_count && g->band_dirty[b])
+			b++;
+		y0 = b0 * EVIO_GPU_BAND_H;
+		y1 = b * EVIO_GPU_BAND_H;
+		if (y1 > g->height)
+			y1 = g->height;
+		(void)virtio_gpu_flush_rect(0, y0, g->width, y1 - y0);
+	}
+	mutex_unlock(&g->lock);
+	g->flushes++;
+	g->dirty_bands += dirty;
+	return dirty;
+}
+
+static int evio_gpu_thread(void *arg)
+{
+	struct evio_gpu_dev *g = arg;
+
+	msleep(20);
+	while (!kthread_should_stop() && !g->stop) {
+		evio_gpu_flush_dirty(g);
+		msleep(16);
+	}
+	return 0;
+}
+
+static int evio_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct evio_gpu_dev *g;
+	struct BarMap bars;
+	void __iomem *bar_va[EVCORE_BARS];
+	u32 x = 0, y = 0, w = 0, h = 0;
+	int i, rc, bars_requested;
+
+	(void)id;
+	if (pdev->vendor != 0x1af4 || pdev->device != 0x1050)
+		return -ENODEV;
+	g = kzalloc(sizeof(*g), GFP_KERNEL);
+	if (!g)
+		return -ENOMEM;
+	mutex_init(&g->lock);
+	rc = pci_enable_device(pdev);
+	if (rc) {
+		dev_err(&pdev->dev, "evio-gpu: pci_enable_device: %d\n", rc);
+		goto err_free;
+	}
+	pci_set_master(pdev);
+	dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
+	dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(64));
+	memset(bar_va, 0, sizeof(bar_va));
+	bars_requested = evio_map_bars(pdev, bar_va, &bars);
+	if (bars_requested < 0) {
+		rc = bars_requested;
+		goto err_unmap;
+	}
+	for (i = 0; i < EVCORE_BARS; i++)
+		g->bar_va[i] = bar_va[i];
+	g->bars_requested = bars_requested;
+	g->base.pdev = pdev;
+	for (i = 0; i < EVCORE_BARS; i++)
+		g->base.bar_va[i] = bar_va[i];
+	g->base.bars_requested = bars_requested;
+	evcore_fill_hal(&g->base);
+	g->hal = g->base.hal;
+	rc = virtio_gpu_init_pci(&g->hal, &bars);
+	if (rc != 0) {
+		dev_err(&pdev->dev, "virtio_gpu_init_pci failed rc=%d\n", rc);
+		goto err_unmap;
+	}
+	(void)virtio_gpu_display_info(&x, &y, &w, &h);
+	if (!w || !h) {
+		w = 1024;
+		h = 768;
+	}
+	rc = virtio_gpu_framebuffer_init(w, h);
+	if (rc != 0) {
+		dev_err(&pdev->dev, "virtio_gpu_framebuffer_init %ux%u failed rc=%d\n",
+			w, h, rc);
+		virtio_gpu_shutdown();
+		goto err_unmap;
+	}
+	g->width = virtio_gpu_width();
+	g->height = virtio_gpu_height();
+	g->stride = virtio_gpu_stride();
+	if (!g->width || !g->height || !g->stride) {
+		virtio_gpu_shutdown();
+		rc = -ENODEV;
+		goto err_unmap;
+	}
+	g->band_count = (g->height + EVIO_GPU_BAND_H - 1) / EVIO_GPU_BAND_H;
+	g->band_hash = kzalloc(g->band_count * sizeof(u64), GFP_KERNEL);
+	g->band_dirty = kzalloc(g->band_count, GFP_KERNEL);
+	if (!g->band_hash || !g->band_dirty) {
+		rc = -ENOMEM;
+		goto err_fb;
+	}
+	virtio_gpu_clear(0x20, 0x30, 0x40, 0xff);
+	g->running = 1;
+	g->thread = kthread_create_on_node(evio_gpu_thread, g, NUMA_NO_NODE,
+					   "evcore-gpu");
+	if (IS_ERR(g->thread)) {
+		rc = PTR_ERR(g->thread);
+		g->running = 0;
+		goto err_fb;
+	}
+	wake_up_process(g->thread);
+	dev_set_drvdata(&pdev->dev, g);
+	dev_info(&pdev->dev,
+		 "evio-gpu: framebuffer %ux%u stride=%u bands=%u\n",
+		 g->width, g->height, g->stride, g->band_count);
+	return 0;
+
+err_fb:
+	kfree(g->band_hash);
+	kfree(g->band_dirty);
+	virtio_gpu_shutdown();
+err_unmap:
+	evio_unmap_bars(pdev, bar_va, bars_requested < 0 ? 0 : bars_requested);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+err_free:
+	kfree(g);
+	return rc ? rc : -ENODEV;
+}
+
+static void evio_gpu_remove(struct pci_dev *pdev)
+{
+	struct evio_gpu_dev *g = dev_get_drvdata(&pdev->dev);
+
+	if (!g)
+		return;
+	if (g->thread) {
+		g->stop = 1;
+		kthread_stop(g->thread);
+		g->thread = NULL;
+	}
+	g->running = 0;
+	virtio_gpu_shutdown();
+	dev_info(&pdev->dev, "evio-gpu: stopped flushes=%u dirty_bands=%u\n",
+		 g->flushes, g->dirty_bands);
+	kfree(g->band_hash);
+	kfree(g->band_dirty);
+	evio_unmap_bars(pdev, g->bar_va, g->bars_requested);
+	pci_clear_master(pdev);
+	pci_disable_device(pdev);
+	kfree(g);
 }
 
 /* ---- PCI driver ---- */
@@ -2499,14 +2957,6 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		dev_info(&pdev->dev, "virtio-balloon registered as native balloon device\n");
 		break;
 	}
-	case 0x1050: { /* virtio-gpu */
-		struct EvIoGpuTest t;
-
-		ev_gpu_selftest(&d->hal, &bars, &t);
-		dev_info(&pdev->dev, "virtio-gpu selftest %s %ux%u\n",
-			 t.pass ? "PASS" : "FAIL", t.width, t.height);
-		break;
-	}
 	case 0x1059: { /* virtio-snd */
 		struct EvSndTest t;
 
@@ -2592,7 +3042,6 @@ static void evaux_remove(struct pci_dev *pdev)
 static const struct pci_device_id evaux_pci_ids[] = {
 	{ PCI_DEVICE(0x1af4, 0x1044) }, /* rng */
 	{ PCI_DEVICE(0x1af4, 0x1045) }, /* balloon */
-	{ PCI_DEVICE(0x1af4, 0x1050) }, /* gpu */
 	{ PCI_DEVICE(0x1af4, 0x1052) }, /* input */
 	{ PCI_DEVICE(0x1af4, 0x1059) }, /* snd */
 	{ 0 }
@@ -2646,6 +3095,20 @@ static struct pci_driver evio_net_pci_driver = {
 	.id_table = evio_net_pci_ids,
 	.probe = evio_net_probe,
 	.remove = evio_net_remove,
+	.driver_managed_dma = true,
+};
+
+static const struct pci_device_id evio_gpu_pci_ids[] = {
+	{ PCI_DEVICE(0x1af4, 0x1050) },
+	{ 0 }
+};
+MODULE_DEVICE_TABLE(pci, evio_gpu_pci_ids);
+
+static struct pci_driver evio_gpu_pci_driver = {
+	.name = "evcore-gpu",
+	.id_table = evio_gpu_pci_ids,
+	.probe = evio_gpu_probe,
+	.remove = evio_gpu_remove,
 	.driver_managed_dma = true,
 };
 
@@ -2709,7 +3172,7 @@ static int __init evcore_init(void)
 	if (rc)
 		pr_warn("evcore: evcore-net registration failed %d\n", rc);
 	{
-		static const u16 aux_ids[] = { 0x1044, 0x1045, 0x1050, 0x1052, 0x1059 };
+		static const u16 aux_ids[] = { 0x1044, 0x1045, 0x1052, 0x1059 };
 		int i;
 
 		for (i = 0; i < ARRAY_SIZE(aux_ids); i++)
@@ -2718,6 +3181,10 @@ static int __init evcore_init(void)
 	rc = pci_register_driver(&evaux_pci_driver);
 	if (rc)
 		pr_warn("evcore: evcore-aux registration failed %d\n", rc);
+	evcore_release_inbox(0x1050);
+	rc = pci_register_driver(&evio_gpu_pci_driver);
+	if (rc)
+		pr_warn("evcore: evcore-gpu registration failed %d\n", rc);
 	evcore_release_inbox(0x106a);
 	rc = pci_register_driver(&evio_pci_driver);
 	if (rc)
@@ -2733,6 +3200,7 @@ static void __exit evcore_exit(void)
 {
 	pci_unregister_driver(&evshm_pci_driver);
 	pci_unregister_driver(&evio_pci_driver);
+	pci_unregister_driver(&evio_gpu_pci_driver);
 	pci_unregister_driver(&evaux_pci_driver);
 	pci_unregister_driver(&evio_net_pci_driver);
 	pci_unregister_driver(&evio_blk_pci_driver);

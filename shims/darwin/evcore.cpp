@@ -55,7 +55,9 @@ extern "C" {
 #include "evcore.h"
 #include "ev_input_map.h"
 #include "PDHIDKeyboardMap.h"
+#ifndef EVCORE_NO_GPU
 #include <IOKit/graphics/PDDisplayModes.h>
+#endif
 
 extern "C" {
 #include "evcore_abi.h"
@@ -89,7 +91,7 @@ static IORecursiveLock *sCoreLock;
 static IORecursiveLock *sDmaLock;
 static IORecursiveLock *sRpcStartLock;
 static IOPCIDevice *sCurPci;
-/* Nested device entry: an RPC-triggered VFS read re-enters EvIoBlkDriver::readWrite
+/* Nested device entry: an RPC-triggered VFS read re-enters EvioBlkDriver::readWrite
  * while the outer evio RPC poll holds the core lock and has its own HAL ctx.
  * Save/restore sCurPci instead of clearing to NULL, or the next fallback PCI
  * config access dereferences NULL. */
@@ -105,7 +107,9 @@ static void *sDummyCtx = (void *)0x45564331;
 static bool sRpcActive;
 static bool sRpcThreadStarted;
 static IOPCIDevice *sSerialPci;
-static EvIoGpu *sGpu;
+#ifndef EVCORE_NO_GPU
+static EvioGpu *sGpu;
+#endif
 static bool sEvioRpc;
 #ifndef EVCORE_NO_RPC
 extern struct FileOpsTable sRpcOps;
@@ -466,6 +470,7 @@ static int32_t ev_kick_script(const char *script_path)
 	}
 	char todo[160];
 	uint32_t seq = ++sSpawnSeq;
+	char todo[160];
 	snprintf(todo, sizeof(todo), "/tmp/evcore-todo-%08x", seq);
 	vfs_context_t ctx = vfs_context_create(nullptr);
 	vnode_t vp = nullptr;
@@ -652,17 +657,20 @@ static int32_t d_list_dir(void *c, const uint8_t *path, size_t plen, uint8_t *ou
 			break;
 		uio_addiov(uio, (user_addr_t)(uintptr_t)rbuf, RBUF_SZ);
 		int nent = 0;
-		int err = VNOP_READDIR(vp, uio, VNODE_READDIR_EXTENDED, &eofflag, &nent, ctx);
+		int err = VNOP_READDIR(vp, uio, VNODE_READDIR_EXTENDED | VNODE_READDIR_REQSEEKOFF, &eofflag, &nent, ctx);
 		size_t got = RBUF_SZ - (size_t)uio_resid(uio);
 		off_t next = uio_offset(uio);
 		uio_free(uio);
+
 		if (err != 0 || got == 0)
 			break;
 		off_t seekoff = 0;
 		size_t off = 0;
-		while (off + sizeof(struct direntry) <= got) {
+		/* d_reclen gives the actual record size; do not compare against sizeof(direntry)
+		 * (which includes the full 1024-byte d_name array and can exceed the buffer). */
+		while (off + 21 <= got) {
 			struct direntry *de = (struct direntry *)(rbuf + off);
-			if (de->d_reclen == 0 || off + de->d_reclen > got)
+			if (de->d_reclen == 0 || de->d_reclen < 21 || off + de->d_reclen > got)
 				break;
 			if (de->d_seekoff != 0)
 				seekoff = (off_t)de->d_seekoff;
@@ -793,6 +801,35 @@ static int32_t d_proc_spawn(void *c, const uint8_t *shell, size_t shell_len,
 	int slot = -1;
 	for (int i = 0; i < 16; i++)
 		if (!sProcs[i].used) { slot = i; break; }
+	if (slot < 0) {
+		/* Reclaim a slot whose process already finished (reported or killed): the
+		 * host only polls until exited and sends KILL on timeout, and a killed
+		 * process never writes its rc file, so also test liveness via proc_find. */
+		for (int i = 0; i < 16; i++) {
+			if (!sProcs[i].used)
+				continue;
+			if (sProcs[i].reaped) { slot = i; break; }
+			char rb[8];
+			int32_t rn = d_read_file(nullptr, (const uint8_t *)sProcs[i].rc_path,
+			    strlen(sProcs[i].rc_path), 0, (uint8_t *)rb, 1);
+			if (rn > 0) { slot = i; break; }
+			char pb[32];
+			int32_t pn = d_read_file(nullptr, (const uint8_t *)sProcs[i].pid_path,
+			    strlen(sProcs[i].pid_path), 0, (uint8_t *)pb, sizeof(pb) - 1);
+			if (pn > 0) {
+				pb[pn] = 0;
+				int pidv = 0;
+				for (char *q = pb; *q >= 0x30 && *q <= 0x39; q++)
+					pidv = pidv * 10 + (*q - 0x30);
+				if (pidv > 1) {
+					proc_t pr = proc_find(pidv);
+					if (pr)
+						proc_rele(pr);
+					else { slot = i; break; }
+				}
+			}
+		}
+	}
 	if (slot < 0)
 		return -12;
 	uint32_t seq = ++sSpawnSeq;
@@ -993,10 +1030,70 @@ static int32_t d_shutdown(void *c, uint8_t mode)
 static int32_t d_set_display(void *c, uint32_t width, uint32_t height)
 {
 	(void)c;
+#ifndef EVCORE_NO_GPU
 	if (!sGpu)
 		return -19;
 	sGpu->applyExternalResize(width, height);
 	return 0;
+#else
+	(void)width; (void)height;
+	return -19;
+#endif
+}
+
+/* evio control plane (channel 0) callbacks: no ctx parameter. */
+static int32_t d_ctrl_set_display(uint32_t width, uint32_t height)
+{
+	return d_set_display(NULL, width, height);
+}
+
+static void d_ctrl_get_display(uint32_t *width, uint32_t *height)
+{
+#ifndef EVCORE_NO_GPU
+	if (sGpu) {
+		if (width) *width = sGpu->displayWidth();
+		if (height) *height = sGpu->displayHeight();
+		return;
+	}
+#endif
+	if (width) *width = 0;
+	if (height) *height = 0;
+}
+
+static EvioBlkDriver *sBlkDriver;
+static EvioNetDriver *sNetDriver;
+
+/* Phase G: evio control-plane VOLUME_ADD/REMOVE callback. */
+static int32_t d_ctrl_volume(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add)
+{
+	EvioBlkDriver *drv = sBlkDriver;
+	if (!drv)
+		return -19;
+	if (volume == 0 || volume >= (uint32_t)EvioBlkDriver::kMaxVolumes)
+		return -22;
+	if (add) {
+		if (sectors == 0)
+			return -22;
+		return drv->addVolume(volume, sectors, read_only != 0) ? 0 : -12;
+	}
+	return drv->removeVolume(volume) ? 0 : -2;
+}
+
+/* Phase H: evio control-plane PORT_ADD/REMOVE callback. Creates/removes a child
+ * EvioNetPort on the shared virtio-net controller (port 0 is the default NIC). */
+static int32_t d_ctrl_port(uint32_t port, const uint8_t *mac, uint8_t add)
+{
+	EvioNetDriver *drv = sNetDriver;
+	if (!drv)
+		return -19;
+	if (port == 0 || port >= (uint32_t)EvioNetDriver::kMaxPorts)
+		return -22;
+	if (add) {
+		if (!mac)
+			return -22;
+		return drv->addPort(port, mac) ? 0 : -12;
+	}
+	return drv->removePort(port) ? 0 : -2;
 }
 
 struct FileOpsTable sRpcOps = {
@@ -1050,9 +1147,9 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 
 	uint32_t type = (uint32_t)(did - 0x1040);
 	if (type == 1) {
-		ev_report("net id=%04x -> EvIoNetDriver registered\n", did);
+		ev_report("net id=%04x -> EvioNetDriver registered\n", did);
 	} else if (type == 2) {
-		ev_report("blk id=%04x -> EvIoBlkDriver registered\n", did);
+		ev_report("blk id=%04x -> EvioBlkDriver registered\n", did);
 	} else if (type == 3) {
 		/* virtio-serial is a console/port device only: EVRP is served on evio-channel
 		 * (1af4:106a) in evio mode.  Do not start the shared RPC server here. */
@@ -1132,12 +1229,14 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 				kbd->release();
 			}
 		}
+#ifndef EVCORE_NO_GPU
 	} else if (type == 16) {
-		struct EvIoGpuTest r;
+		struct EvioGpuTest r;
 		ev_gpu_selftest(hal, &bars, &r);
 		ev_report("gpu id=%04x disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
 			did, r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
 			r.pass ? "PASS" : "FAIL");
+#endif
 	} else if (type == 25) {
 		struct EvSndTest r;
 		ev_snd_selftest(hal, &bars, &r);
@@ -1172,6 +1271,10 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 						sEvioRpc = true;
 						ev_report("evrp: evio-channel rpc_init=%d\n", (int)rrc);
 					}
+					int32_t crc = evio_ctrl_init(d_ctrl_set_display, d_ctrl_get_display);
+					evio_ctrl_set_hotplug(d_ctrl_volume, d_ctrl_port);
+					ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
+					    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 				}
 			}
 		}
@@ -1182,6 +1285,22 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 		ev_report("evio-shmem id=%04x base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
 			did, (unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
 			r.shm_notify_rc, r.shm_pass ? "PASS" : "FAIL");
+		/* Map the shared window and attach/initialise the frozen v1 header. */
+		if (r.shm_base && r.shm_size >= 4096) {
+			IOMemoryDescriptor *wd = IOMemoryDescriptor::withPhysicalAddress(
+			    (IOPhysicalAddress)r.shm_base, (IOByteCount)r.shm_size,
+			    kIODirectionOutIn | kIOMemoryMapperNone);
+			IOMemoryMap *wm = wd ? wd->map(kIOMapAnywhere) : NULL;
+			if (wd) wd->release();
+			if (wm) {
+				uint8_t *wb = (uint8_t *)wm->getVirtualAddress();
+				int32_t wrc = evio_shmem_win_init(wb, (size_t)r.shm_size, 256, 0, 0);
+				ev_report("evio-shmem win: map=%p init=%d\n", wb, (int)wrc);
+				wm->release();
+			} else {
+				ev_report("evio-shmem win: map failed\n");
+			}
+		}
 	}
 }
 
@@ -1201,9 +1320,9 @@ static int ev_dev_on(EvHalCtx *c, struct BarMap *bars, uint16_t did)
 }
 
 #define super IOService
-OSDefineMetaClassAndStructors(EvIoBlkDriver, IOService)
+OSDefineMetaClassAndStructors(EvioBlkDriver, IOService)
 
-bool EvIoBlkDriver::start(IOService *provider)
+bool EvioBlkDriver::start(IOService *provider)
 {
 	if (!super::start(provider))
 		return false;
@@ -1248,8 +1367,10 @@ bool EvIoBlkDriver::start(IOService *provider)
 	IORecursiveLockUnlock(fCtx->lock);
 	if (fInst < 0 || fCapacity == 0)
 		return false;
-	EvIoBlkDisk *disk = new EvIoBlkDisk;
-	if (!disk || !disk->initWithController(this)) {
+	for (int i = 0; i < kMaxVolumes; i++)
+		fDisks[i] = NULL;
+	EvioBlkDisk *disk = new EvioBlkDisk;
+	if (!disk || !disk->initWithController(this, 0, fCapacity, fBlockSize, false)) {
 		if (disk) disk->release();
 		return false;
 	}
@@ -1257,7 +1378,8 @@ bool EvIoBlkDriver::start(IOService *provider)
 		disk->release();
 		return false;
 	}
-	fDisk = disk;
+	fDisks[0] = disk;
+	sBlkDriver = this;
 	disk->registerService();
 	registerService();
 	ev_report("evio-blk%d: /dev/evio-blk%d cap=%llu block=%u\n",
@@ -1265,7 +1387,7 @@ bool EvIoBlkDriver::start(IOService *provider)
 	return true;
 }
 
-void EvIoBlkDriver::stop(IOService *provider)
+void EvioBlkDriver::stop(IOService *provider)
 {
 	if (fCtx && fCtx->lock)
 		IORecursiveLockLock(fCtx->lock);
@@ -1275,18 +1397,61 @@ void EvIoBlkDriver::stop(IOService *provider)
 	}
 	if (fCtx && fCtx->lock)
 		IORecursiveLockUnlock(fCtx->lock);
-	if (fDisk) {
-		fDisk->terminate();
-		fDisk->release();
-		fDisk = NULL;
+	if (sBlkDriver == this)
+		sBlkDriver = NULL;
+	for (int i = 0; i < kMaxVolumes; i++) {
+		if (fDisks[i]) {
+			fDisks[i]->terminate();
+			fDisks[i]->release();
+			fDisks[i] = NULL;
+		}
 	}
 	super::stop(provider);
 }
 
-IOReturn EvIoBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemoryDescriptor *buffer)
+bool EvioBlkDriver::addVolume(UInt32 volume, UInt64 sectors, bool readOnly)
 {
+	if (volume == 0 || volume >= (UInt32)kMaxVolumes || fInst < 0)
+		return false;
+	if (fDisks[volume])
+		return false;
+	EvioBlkDisk *disk = new EvioBlkDisk;
+	if (!disk || !disk->initWithController(this, volume, sectors, fBlockSize, readOnly)) {
+		if (disk) disk->release();
+		return false;
+	}
+	if (!disk->attach(this) || !disk->start(this)) {
+		disk->release();
+		return false;
+	}
+	fDisks[volume] = disk;
+	disk->registerService();
+	ev_report("evio-blk: VOLUME_ADD id=%u sectors=%llu ro=%u\n",
+	    (unsigned)volume, (unsigned long long)sectors, (unsigned)readOnly);
+	return true;
+}
+
+bool EvioBlkDriver::removeVolume(UInt32 volume)
+{
+	if (volume == 0 || volume >= (UInt32)kMaxVolumes)
+		return false;
+	EvioBlkDisk *disk = fDisks[volume];
+	if (!disk)
+		return false;
+	fDisks[volume] = NULL;
+	disk->terminate();
+	disk->release();
+	ev_report("evio-blk: VOLUME_REMOVE id=%u\n", (unsigned)volume);
+	return true;
+}
+
+IOReturn EvioBlkDriver::readWrite(bool write, UInt32 volume, UInt64 block, UInt64 nblks, IOMemoryDescriptor *buffer)
+{
+	EvioBlkDisk *d = volume < (UInt32)kMaxVolumes ? fDisks[volume] : NULL;
+	if (!d)
+		return kIOReturnNoDevice;
 	UInt64 bytes = nblks * fBlockSize;
-	UInt64 total = fCapacity * fBlockSize;
+	UInt64 total = d->sectorCount() * fBlockSize;
 	UInt64 off = block * fBlockSize;
 	if (off >= total)
 		return kIOReturnError;
@@ -1305,7 +1470,7 @@ IOReturn EvIoBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemo
 				break;
 			}
 			IORecursiveLockLock(fCtx->lock);
-			int rc = virtio_blk_write_inst(fInst, (off + done) / 512, tmp, chunk);
+			int rc = virtio_blk_write_vol_inst(fInst, volume, (off + done) / 512, tmp, chunk);
 			IORecursiveLockUnlock(fCtx->lock);
 			if (rc < 0) {
 				err = kIOReturnError;
@@ -1313,7 +1478,7 @@ IOReturn EvIoBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemo
 			}
 		} else {
 			IORecursiveLockLock(fCtx->lock);
-			int rc = virtio_blk_read_inst(fInst, (off + done) / 512, tmp, chunk);
+			int rc = virtio_blk_read_vol_inst(fInst, volume, (off + done) / 512, tmp, chunk);
 			IORecursiveLockUnlock(fCtx->lock);
 			if (rc < 0) {
 				err = kIOReturnError;
@@ -1330,23 +1495,28 @@ IOReturn EvIoBlkDriver::readWrite(bool write, UInt64 block, UInt64 nblks, IOMemo
 	return err;
 }
 
-IOReturn EvIoBlkDriver::flush()
+IOReturn EvioBlkDriver::flush(UInt32 volume)
 {
 	IORecursiveLockLock(fCtx->lock);
-	int rc = virtio_blk_flush_inst(fInst);
+	int rc = virtio_blk_flush_vol_inst(fInst, volume);
 	IORecursiveLockUnlock(fCtx->lock);
 	return rc < 0 ? kIOReturnError : kIOReturnSuccess;
 }
 
-OSDefineMetaClassAndStructors(EvIoBlkDisk, IOBlockStorageDevice)
+OSDefineMetaClassAndStructors(EvioBlkDisk, IOBlockStorageDevice)
 
-bool EvIoBlkDisk::initWithController(EvIoBlkDriver *controller)
+bool EvioBlkDisk::initWithController(EvioBlkDriver *controller, UInt32 volume,
+    UInt64 sectors, UInt32 blockSize, bool readOnly)
 {
 	if (!controller)
 		return false;
 	if (!init(NULL))
 		return false;
 	fController = controller;
+	fVolume = volume;
+	fSectors = sectors;
+	fBlockSize = blockSize ? blockSize : 512;
+	fReadOnly = readOnly;
 	OSDictionary *protocol = OSDictionary::withCapacity(1);
 	OSString *location = OSString::withCString(kIOPropertyInternalKey);
 	if (protocol && location) {
@@ -1356,26 +1526,35 @@ bool EvIoBlkDisk::initWithController(EvIoBlkDriver *controller)
 	if (location) location->release();
 	if (protocol) protocol->release();
 	setProperty(kIOBlockStorageDeviceTypeKey, kIOBlockStorageDeviceTypeGeneric);
-	setName("evio-blk");
-	setLocation("0");
+	if (volume == 0) {
+		setName("evio-blk");
+		setLocation("0");
+	} else {
+		char nm[32];
+		snprintf(nm, sizeof(nm), "evio-blk-vol%u", (unsigned)volume);
+		setName(nm);
+		char loc[16];
+		snprintf(loc, sizeof(loc), "%u", (unsigned)volume);
+		setLocation(loc);
+	}
 	return true;
 }
 
-bool EvIoBlkDisk::start(IOService *provider)
+bool EvioBlkDisk::start(IOService *provider)
 {
 	return IOBlockStorageDevice::start(provider);
 }
-void EvIoBlkDisk::stop(IOService *provider)
+void EvioBlkDisk::stop(IOService *provider)
 {
 	IOBlockStorageDevice::stop(provider);
 }
-void EvIoBlkDisk::free()
+void EvioBlkDisk::free()
 {
 	fController = NULL;
 	IOBlockStorageDevice::free();
 }
 
-IOReturn EvIoBlkDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
+IOReturn EvioBlkDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
 	IOStorageAttributes *attributes, IOStorageCompletion *completion)
 {
 	(void)attributes;
@@ -1385,69 +1564,74 @@ IOReturn EvIoBlkDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
 	IOReturn prep = buffer->prepare();
 	if (prep != kIOReturnSuccess)
 		return prep;
-	IOReturn ret = fController->readWrite(write, block, nblks, buffer);
+	if (fReadOnly && write) {
+		buffer->complete();
+		IOStorage::complete(completion, kIOReturnNotPermitted, 0);
+		return kIOReturnSuccess;
+	}
+	IOReturn ret = fController->readWrite(write, fVolume, block, nblks, buffer);
 	buffer->complete();
 	IOStorage::complete(completion, ret,
-	    ret == kIOReturnSuccess ? nblks * fController->blockSize() : 0);
+	    ret == kIOReturnSuccess ? nblks * fBlockSize : 0);
 	return kIOReturnSuccess;
 }
 
-IOReturn EvIoBlkDisk::doSynchronize(UInt64 block, UInt64 nblks, IOStorageSynchronizeOptions options)
+IOReturn EvioBlkDisk::doSynchronize(UInt64 block, UInt64 nblks, IOStorageSynchronizeOptions options)
 {
 	(void)block; (void)nblks; (void)options;
-	return fController ? fController->flush() : kIOReturnNoDevice;
+	return fController ? fController->flush(fVolume) : kIOReturnNoDevice;
 }
-IOReturn EvIoBlkDisk::doEjectMedia(void) { return kIOReturnUnsupported; }
-IOReturn EvIoBlkDisk::doFormatMedia(UInt64 byteCapacity) { (void)byteCapacity; return kIOReturnUnsupported; }
-UInt32 EvIoBlkDisk::doGetFormatCapacities(UInt64 *capacities, UInt32 capacitiesMaxCount) const
+IOReturn EvioBlkDisk::doEjectMedia(void) { return kIOReturnUnsupported; }
+IOReturn EvioBlkDisk::doFormatMedia(UInt64 byteCapacity) { (void)byteCapacity; return kIOReturnUnsupported; }
+UInt32 EvioBlkDisk::doGetFormatCapacities(UInt64 *capacities, UInt32 capacitiesMaxCount) const
 {
 	if (capacities && capacitiesMaxCount && fController)
-		capacities[0] = fController->blockCount() * fController->blockSize();
+		capacities[0] = fSectors * fBlockSize;
 	return 1;
 }
-char *EvIoBlkDisk::getVendorString(void) { return (char *)"Easy Hypervisor"; }
-char *EvIoBlkDisk::getProductString(void) { return (char *)"evio-blk"; }
-char *EvIoBlkDisk::getRevisionString(void) { return (char *)"1.0"; }
-char *EvIoBlkDisk::getAdditionalDeviceInfoString(void) { return (char *)""; }
-IOReturn EvIoBlkDisk::reportBlockSize(UInt64 *blockSize)
+char *EvioBlkDisk::getVendorString(void) { return (char *)"Easy Hypervisor"; }
+char *EvioBlkDisk::getProductString(void) { return (char *)"evio-blk"; }
+char *EvioBlkDisk::getRevisionString(void) { return (char *)"1.0"; }
+char *EvioBlkDisk::getAdditionalDeviceInfoString(void) { return (char *)""; }
+IOReturn EvioBlkDisk::reportBlockSize(UInt64 *blockSize)
 {
 	if (!blockSize || !fController) return kIOReturnBadArgument;
-	*blockSize = fController->blockSize();
+	*blockSize = fBlockSize;
 	return kIOReturnSuccess;
 }
-IOReturn EvIoBlkDisk::reportEjectability(bool *isEjectable)
+IOReturn EvioBlkDisk::reportEjectability(bool *isEjectable)
 {
 	if (isEjectable) *isEjectable = false;
 	return kIOReturnSuccess;
 }
-IOReturn EvIoBlkDisk::reportMaxValidBlock(UInt64 *maxBlock)
+IOReturn EvioBlkDisk::reportMaxValidBlock(UInt64 *maxBlock)
 {
 	if (!maxBlock || !fController) return kIOReturnBadArgument;
-	UInt64 blocks = fController->blockCount();
+	UInt64 blocks = fSectors;
 	*maxBlock = blocks ? blocks - 1 : 0;
 	return kIOReturnSuccess;
 }
-IOReturn EvIoBlkDisk::reportMediaState(bool *mediaPresent, bool *changedState)
+IOReturn EvioBlkDisk::reportMediaState(bool *mediaPresent, bool *changedState)
 {
-	if (mediaPresent) *mediaPresent = fController != NULL;
+	if (mediaPresent) *mediaPresent = (fController != NULL && fSectors != 0);
 	if (changedState) *changedState = false;
 	return kIOReturnSuccess;
 }
-IOReturn EvIoBlkDisk::reportRemovability(bool *isRemovable)
+IOReturn EvioBlkDisk::reportRemovability(bool *isRemovable)
 {
 	if (isRemovable) *isRemovable = false;
 	return kIOReturnSuccess;
 }
-IOReturn EvIoBlkDisk::reportWriteProtection(bool *isWriteProtected)
+IOReturn EvioBlkDisk::reportWriteProtection(bool *isWriteProtected)
 {
-	if (isWriteProtected) *isWriteProtected = false;
+	if (isWriteProtected) *isWriteProtected = fReadOnly;
 	return kIOReturnSuccess;
 }
 
 #define super IOEthernetController
-OSDefineMetaClassAndStructors(EvIoNetDriver, IOEthernetController)
+OSDefineMetaClassAndStructors(EvioNetDriver, IOEthernetController)
 
-bool EvIoNetDriver::start(IOService *provider)
+bool EvioNetDriver::start(IOService *provider)
 {
 	if (!super::start(provider))
 		return false;
@@ -1469,6 +1653,9 @@ bool EvIoNetDriver::start(IOService *provider)
 	fInst = -1;
 	fInterface = NULL;
 	fEnabled = false;
+	fPortEnabled = 0;
+	for (int i = 0; i < kMaxPorts; i++)
+		fPorts[i] = NULL;
 	struct BarMap bars;
 	memset(&bars, 0, sizeof(bars));
 	if (ev_dev_on(fCtx, &bars, 0x1041) != 0) {
@@ -1513,18 +1700,28 @@ bool EvIoNetDriver::start(IOService *provider)
 		return false;
 	}
 	fWorkLoop = getWorkLoop();
-	fTimer = IOTimerEventSource::timerEventSource(this, &EvIoNetDriver::pollTimerAction);
+	fTimer = IOTimerEventSource::timerEventSource(this, &EvioNetDriver::pollTimerAction);
 	if (fWorkLoop && fTimer)
 		fWorkLoop->addEventSource(fTimer);
 	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, getCurrentMedium());
 	registerService();
+	sNetDriver = this;
 	ev_report("evio-net%d: mac=%02x:%02x:%02x:%02x:%02x:%02x\n", fInst,
 	    fMAC.bytes[0], fMAC.bytes[1], fMAC.bytes[2], fMAC.bytes[3], fMAC.bytes[4], fMAC.bytes[5]);
 	return true;
 }
 
-void EvIoNetDriver::stop(IOService *provider)
+void EvioNetDriver::stop(IOService *provider)
 {
+	if (sNetDriver == this)
+		sNetDriver = NULL;
+	for (int i = 1; i < kMaxPorts; i++) {
+		if (fPorts[i]) {
+			fPorts[i]->terminate();
+			fPorts[i]->release();
+			fPorts[i] = NULL;
+		}
+	}
 	if (fTimer) {
 		fTimer->cancelTimeout();
 		if (fWorkLoop)
@@ -1548,7 +1745,7 @@ void EvIoNetDriver::stop(IOService *provider)
 	super::stop(provider);
 }
 
-void EvIoNetDriver::free()
+void EvioNetDriver::free()
 {
 	if (fCtx) {
 		if (fCtx->pci) fCtx->pci->release();
@@ -1560,16 +1757,16 @@ void EvIoNetDriver::free()
 	super::free();
 }
 
-void EvIoNetDriver::pollTimerAction(OSObject *owner, IOTimerEventSource *sender)
+void EvioNetDriver::pollTimerAction(OSObject *owner, IOTimerEventSource *sender)
 {
-	EvIoNetDriver *self = OSDynamicCast(EvIoNetDriver, owner);
+	EvioNetDriver *self = OSDynamicCast(EvioNetDriver, owner);
 	if (!self) return;
 	self->pollReceive();
-	if (self->fEnabled && sender)
+	if ((self->fEnabled || self->fPortEnabled > 0) && sender)
 		sender->setTimeoutMS(5);
 }
 
-void EvIoNetDriver::pollReceive()
+void EvioNetDriver::pollReceive()
 {
 	uint8_t frame[2048];
 	bool got = false;
@@ -1586,15 +1783,88 @@ void EvIoNetDriver::pollReceive()
 			mbuf_pkthdr_setlen(m, (size_t)n);
 			mbuf_setlen(m, (size_t)n);
 		}
-		if (fInterface)
+		EvioNetPort *dstPort = NULL;
+		if (n >= 6) {
+			for (int i = 1; i < kMaxPorts; i++) {
+				if (fPorts[i] && memcmp(fPorts[i]->macBytes(), frame, 6) == 0) {
+					dstPort = fPorts[i];
+					break;
+				}
+			}
+		}
+		if (dstPort) {
+			dstPort->inputFrame(m);
+		} else if (fInterface) {
 			fInterface->inputPacket(m, (UInt32)n, IONetworkInterface::kInputOptionQueuePacket);
-		got = true;
+			got = true;
+		}
 	}
 	if (got && fInterface)
 		fInterface->flushInputQueue();
 }
 
-IOReturn EvIoNetDriver::enable(IONetworkInterface *interface)
+int EvioNetDriver::txFrame(const UInt8 *frame, size_t len)
+{
+	if (fInst < 0 || !fCtx)
+		return -19;
+	IORecursiveLockLock(fCtx->lock);
+	int rc = virtio_net_tx_inst(fInst, frame, len);
+	IORecursiveLockUnlock(fCtx->lock);
+	return rc;
+}
+
+void EvioNetDriver::portActiveChanged(int delta)
+{
+	fPortEnabled += delta;
+	if (fPortEnabled < 0)
+		fPortEnabled = 0;
+	if (fTimer) {
+		if (fEnabled || fPortEnabled > 0)
+			fTimer->setTimeoutMS(5);
+		else
+			fTimer->cancelTimeout();
+	}
+}
+
+bool EvioNetDriver::addPort(UInt32 port, const UInt8 *mac)
+{
+	if (port == 0 || port >= (UInt32)kMaxPorts || !mac || fInst < 0)
+		return false;
+	if (fPorts[port])
+		return false;
+	EvioNetPort *p = new EvioNetPort;
+	if (!p || !p->initWithParent(this, port, mac)) {
+		if (p) p->release();
+		return false;
+	}
+	if (!p->attach(this) || !p->start(this)) {
+		p->release();
+		return false;
+	}
+	/* Publish the child controller so IONetworkStack binds its IONetworkInterface
+	 * to a BSD ifnet (the parent does the same in its start). */
+	p->registerService();
+	fPorts[port] = p;
+	ev_report("evio-net: PORT_ADD id=%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    (unsigned)port, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	return true;
+}
+
+bool EvioNetDriver::removePort(UInt32 port)
+{
+	if (port == 0 || port >= (UInt32)kMaxPorts)
+		return false;
+	EvioNetPort *p = fPorts[port];
+	if (!p)
+		return false;
+	fPorts[port] = NULL;
+	p->terminate();
+	p->release();
+	ev_report("evio-net: PORT_REMOVE id=%u\n", (unsigned)port);
+	return true;
+}
+
+IOReturn EvioNetDriver::enable(IONetworkInterface *interface)
 {
 	(void)interface;
 	if (fEnabled)
@@ -1605,18 +1875,18 @@ IOReturn EvIoNetDriver::enable(IONetworkInterface *interface)
 	return kIOReturnSuccess;
 }
 
-IOReturn EvIoNetDriver::disable(IONetworkInterface *interface)
+IOReturn EvioNetDriver::disable(IONetworkInterface *interface)
 {
 	(void)interface;
 	if (!fEnabled)
 		return kIOReturnSuccess;
 	fEnabled = false;
-	if (fTimer)
+	if (fTimer && fPortEnabled <= 0)
 		fTimer->cancelTimeout();
 	return kIOReturnSuccess;
 }
 
-UInt32 EvIoNetDriver::outputPacket(mbuf_t m, void *param)
+UInt32 EvioNetDriver::outputPacket(mbuf_t m, void *param)
 {
 	(void)param;
 	size_t pktLen = mbuf_pkthdr_len(m);
@@ -1636,39 +1906,173 @@ UInt32 EvIoNetDriver::outputPacket(mbuf_t m, void *param)
 	return rc < 0 ? kIOReturnOutputDropped : kIOReturnOutputSuccess;
 }
 
-IOReturn EvIoNetDriver::getHardwareAddress(IOEthernetAddress *addr)
+IOReturn EvioNetDriver::getHardwareAddress(IOEthernetAddress *addr)
 {
 	if (!addr)
 		return kIOReturnBadArgument;
 	*addr = fMAC;
 	return kIOReturnSuccess;
 }
-IOReturn EvIoNetDriver::setPromiscuousMode(bool active) { (void)active; return kIOReturnSuccess; }
-IOReturn EvIoNetDriver::setMulticastMode(bool active) { (void)active; return kIOReturnSuccess; }
-IOReturn EvIoNetDriver::setMulticastList(IOEthernetAddress *addrs, UInt32 count)
+IOReturn EvioNetDriver::setPromiscuousMode(bool active) { (void)active; return kIOReturnSuccess; }
+IOReturn EvioNetDriver::setMulticastMode(bool active) { (void)active; return kIOReturnSuccess; }
+IOReturn EvioNetDriver::setMulticastList(IOEthernetAddress *addrs, UInt32 count)
 {
 	(void)addrs; (void)count;
 	return kIOReturnSuccess;
 }
-const OSString *EvIoNetDriver::newVendorString() const { return OSString::withCString("Easy Hypervisor"); }
-const OSString *EvIoNetDriver::newModelString() const { return OSString::withCString("evio-net"); }
-IOOutputQueue *EvIoNetDriver::createOutputQueue() { return NULL; }
+const OSString *EvioNetDriver::newVendorString() const { return OSString::withCString("Easy Hypervisor"); }
+const OSString *EvioNetDriver::newModelString() const { return OSString::withCString("evio-net"); }
+IOOutputQueue *EvioNetDriver::createOutputQueue() { return NULL; }
 
+OSDefineMetaClassAndStructors(EvioNetPort, IOEthernetController)
+
+bool EvioNetPort::initWithParent(EvioNetDriver *parent, UInt32 id, const UInt8 *mac)
+{
+	if (!parent || !mac)
+		return false;
+	if (!init(NULL))
+		return false;
+	fParent = parent;
+	fPortId = id;
+	memset(fMAC.bytes, 0, sizeof(fMAC.bytes));
+	memcpy(fMAC.bytes, mac, 6);
+	fInterface = NULL;
+	fEnabled = false;
+	char nm[32];
+	snprintf(nm, sizeof(nm), "evio-net-port%u", (unsigned)id);
+	setName(nm);
+	return true;
+}
+
+bool EvioNetPort::start(IOService *provider)
+{
+	if (!super::start(provider))
+		return false;
+	if (!fParent || !fParent->ctx()) {
+		super::stop(provider);
+		return false;
+	}
+	OSDictionary *dict = OSDictionary::withCapacity(1);
+	IONetworkMedium *medium = IONetworkMedium::medium(kIOMediumEthernetAuto | kIOMediumOptionFullDuplex,
+	    1000000000ULL);
+	if (dict && medium && IONetworkMedium::addMedium(dict, medium) &&
+	    publishMediumDictionary(dict) && setCurrentMedium(medium)) {
+		// ok
+	}
+	if (medium) medium->release();
+	if (dict) dict->release();
+	if (!attachInterface((IONetworkInterface **)&fInterface, true)) {
+		ev_report("evio-net: port%u attachInterface failed\n", (unsigned)fPortId);
+		return false;
+	}
+	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, getCurrentMedium());
+	registerService();
+	return true;
+}
+
+void EvioNetPort::stop(IOService *provider)
+{
+	if (fInterface) {
+		detachInterface(fInterface, true);
+		fInterface->release();
+		fInterface = NULL;
+	}
+	super::stop(provider);
+}
+
+void EvioNetPort::free()
+{
+	fParent = NULL;
+	super::free();
+}
+
+IOReturn EvioNetPort::enable(IONetworkInterface *interface)
+{
+	(void)interface;
+	if (fEnabled)
+		return kIOReturnSuccess;
+	fEnabled = true;
+	if (fParent)
+		fParent->portActiveChanged(1);
+	return kIOReturnSuccess;
+}
+
+IOReturn EvioNetPort::disable(IONetworkInterface *interface)
+{
+	(void)interface;
+	if (!fEnabled)
+		return kIOReturnSuccess;
+	fEnabled = false;
+	if (fParent)
+		fParent->portActiveChanged(-1);
+	return kIOReturnSuccess;
+}
+
+UInt32 EvioNetPort::outputPacket(mbuf_t m, void *param)
+{
+	(void)param;
+	if (!fParent || !fEnabled) {
+		freePacket(m);
+		return kIOReturnOutputDropped;
+	}
+	size_t pktLen = mbuf_pkthdr_len(m);
+	if (pktLen == 0 || pktLen > 1514) {
+		freePacket(m);
+		return kIOReturnOutputDropped;
+	}
+	uint8_t frame[1518];
+	if (mbuf_copydata(m, 0, pktLen, frame) != 0) {
+		freePacket(m);
+		return kIOReturnOutputDropped;
+	}
+	freePacket(m);
+	int rc = fParent->txFrame(frame, pktLen);
+	return rc < 0 ? kIOReturnOutputDropped : kIOReturnOutputSuccess;
+}
+
+IOReturn EvioNetPort::getHardwareAddress(IOEthernetAddress *addr)
+{
+	if (!addr)
+		return kIOReturnBadArgument;
+	*addr = fMAC;
+	return kIOReturnSuccess;
+}
+IOReturn EvioNetPort::setPromiscuousMode(bool active) { (void)active; return kIOReturnSuccess; }
+IOReturn EvioNetPort::setMulticastMode(bool active) { (void)active; return kIOReturnSuccess; }
+IOReturn EvioNetPort::setMulticastList(IOEthernetAddress *addrs, UInt32 count)
+{
+	(void)addrs; (void)count;
+	return kIOReturnSuccess;
+}
+const OSString *EvioNetPort::newVendorString() const { return OSString::withCString("Easy Hypervisor"); }
+const OSString *EvioNetPort::newModelString() const { return OSString::withCString("evio-net"); }
+IOOutputQueue *EvioNetPort::createOutputQueue() { return NULL; }
+
+void EvioNetPort::inputFrame(mbuf_t m)
+{
+	if (fInterface) {
+		fInterface->inputPacket(m, (UInt32)mbuf_pkthdr_len(m),
+		    IONetworkInterface::kInputOptionQueuePacket);
+		fInterface->flushInputQueue();
+	}
+}
+
+#ifndef EVCORE_NO_GPU
 #undef super
 #define super IOFramebuffer
-OSDefineMetaClassAndStructors(EvIoGpu, IOFramebuffer)
+OSDefineMetaClassAndStructors(EvioGpu, IOFramebuffer)
 
-/* The mode list is static and identical for every EvIoGpu instance; mode IDs are
+/* The mode list is static and identical for every EvioGpu instance; mode IDs are
  * the 1-based index into this table. The host's current GET_DISPLAY_INFO size
  * is added if it is not already in the standard list (handled in start()). */
-static const EvIoGpuMode sGpuModes[] = {
+static const EvioGpuMode sGpuModes[] = {
 	{ 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 },
 	{ 1280, 1024 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 }, { 1680, 1050 },
 	{ 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 3840, 2160 },
 };
 static const uint32_t sGpuModeCount = (uint32_t)(sizeof(sGpuModes) / sizeof(sGpuModes[0]));
 
-static bool evio_gpu_mode_size(const EvIoGpuMode *modes, uint32_t count, IODisplayModeID mode,
+static bool evio_gpu_mode_size(const EvioGpuMode *modes, uint32_t count, IODisplayModeID mode,
     uint32_t *w, uint32_t *h)
 {
 	if (mode < 1 || mode > count)
@@ -1680,7 +2084,7 @@ static bool evio_gpu_mode_size(const EvIoGpuMode *modes, uint32_t count, IODispl
 
 /* Build fModes[] from the standard list plus the current fWidth/fHeight if the
  * host selected a size that is not in it. Keeps ordering by pixel count. */
-static uint32_t evio_gpu_build_modes(EvIoGpuMode *out, uint32_t cap, uint32_t hostW, uint32_t hostH)
+static uint32_t evio_gpu_build_modes(EvioGpuMode *out, uint32_t cap, uint32_t hostW, uint32_t hostH)
 {
 	uint32_t n = 0;
 	bool have = false;
@@ -1703,7 +2107,7 @@ static uint32_t evio_gpu_build_modes(EvIoGpuMode *out, uint32_t cap, uint32_t ho
 	return n;
 }
 
-static IODisplayModeID evio_gpu_find_mode(const EvIoGpuMode *modes, uint32_t count,
+static IODisplayModeID evio_gpu_find_mode(const EvioGpuMode *modes, uint32_t count,
     uint32_t w, uint32_t h)
 {
 	for (uint32_t i = 0; i < count; i++)
@@ -1712,14 +2116,14 @@ static IODisplayModeID evio_gpu_find_mode(const EvIoGpuMode *modes, uint32_t cou
 	return 1;
 }
 
-void EvIoGpu::publishModes(EvIoGpu *gpu)
+void EvioGpu::publishModes(EvioGpu *gpu)
 {
 	if (gpu)
 		PDDisplayModesPublish(gpu);
 }
 
 /* Re-create the 2D resource at width x height and bind scanout 0 to it. */
-int EvIoGpu::resizeDisplay(uint32_t width, uint32_t height)
+int EvioGpu::resizeDisplay(uint32_t width, uint32_t height)
 {
 	if (!fRunning || !fCtx || !fCtx->pci)
 		return -19;
@@ -1755,7 +2159,7 @@ int EvIoGpu::resizeDisplay(uint32_t width, uint32_t height)
 	return rc;
 }
 
-void EvIoGpu::applyExternalResize(uint32_t width, uint32_t height)
+void EvioGpu::applyExternalResize(uint32_t width, uint32_t height)
 {
 	if (resizeDisplay(width, height) == 0) {
 		ev_report("evio-gpu: external resize -> %ux%u mode=%u\n",
@@ -1764,7 +2168,7 @@ void EvIoGpu::applyExternalResize(uint32_t width, uint32_t height)
 	}
 }
 
-IOService *EvIoGpu::probe(IOService *provider, SInt32 *score)
+IOService *EvioGpu::probe(IOService *provider, SInt32 *score)
 {
 	if (provider && !provider->getProperty("AAPL,iokit-ignore-ndrv"))
 		provider->setProperty("AAPL,iokit-ignore-ndrv", kOSBooleanTrue);
@@ -1775,7 +2179,7 @@ IOService *EvIoGpu::probe(IOService *provider, SInt32 *score)
 
 static void evio_gpu_flush_thread(void *arg, wait_result_t)
 {
-	EvIoGpu *gpu = (EvIoGpu *)arg;
+	EvioGpu *gpu = (EvioGpu *)arg;
 	IOSleep(3000);
 	for (;;) {
 		gpu->vblTick();
@@ -1783,7 +2187,7 @@ static void evio_gpu_flush_thread(void *arg, wait_result_t)
 	}
 }
 
-bool EvIoGpu::start(IOService *provider)
+bool EvioGpu::start(IOService *provider)
 {
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci)
@@ -1839,7 +2243,7 @@ bool EvIoGpu::start(IOService *provider)
 	ev_pci_pop(savedPci);
 	IORecursiveLockUnlock(sCoreLock);
 	if (!fRunning) {
-		ev_report("gpu id=1050 init=%d -> EvIoGpu FAIL\n", (int)rc);
+		ev_report("gpu id=1050 init=%d -> EvioGpu FAIL\n", (int)rc);
 		return false;
 	}
 	fBandCount = (fHeight + 15) / 16;
@@ -1860,13 +2264,13 @@ bool EvIoGpu::start(IOService *provider)
 		fFlushThread = th;
 		thread_deallocate(th);
 	}
-	ev_report("gpu id=1050 init=0 mode=%ux%u stride=%u phys=%llx -> EvIoGpu registered\n",
+	ev_report("gpu id=1050 init=0 mode=%ux%u stride=%u phys=%llx -> EvioGpu registered\n",
 	    fWidth, fHeight, fStride, (unsigned long long)fPhys);
 	publishModes(this);
 	return true;
 }
 
-void EvIoGpu::stop(IOService *provider)
+void EvioGpu::stop(IOService *provider)
 {
 	fFlushStop = true;
 	if (sGpu == this)
@@ -1897,16 +2301,16 @@ void EvIoGpu::stop(IOService *provider)
 	super::stop(provider);
 }
 
-IOReturn EvIoGpu::enableController(void) { return kIOReturnSuccess; }
-const char *EvIoGpu::getPixelFormats(void) { return IO32BitDirectPixels; }
-IOItemCount EvIoGpu::getDisplayModeCount(void) { return fModeCount; }
-IOReturn EvIoGpu::getDisplayModes(IODisplayModeID *allDisplayModes)
+IOReturn EvioGpu::enableController(void) { return kIOReturnSuccess; }
+const char *EvioGpu::getPixelFormats(void) { return IO32BitDirectPixels; }
+IOItemCount EvioGpu::getDisplayModeCount(void) { return fModeCount; }
+IOReturn EvioGpu::getDisplayModes(IODisplayModeID *allDisplayModes)
 {
 	for (uint32_t i = 0; i < fModeCount; i++)
 		allDisplayModes[i] = (IODisplayModeID)(i + 1);
 	return kIOReturnSuccess;
 }
-IOReturn EvIoGpu::getInformationForDisplayMode(IODisplayModeID displayMode, IODisplayModeInformation *info)
+IOReturn EvioGpu::getInformationForDisplayMode(IODisplayModeID displayMode, IODisplayModeInformation *info)
 {
 	uint32_t w = 0, h = 0;
 	if (!info || !evio_gpu_mode_size(fModes, fModeCount, displayMode, &w, &h))
@@ -1918,8 +2322,8 @@ IOReturn EvIoGpu::getInformationForDisplayMode(IODisplayModeID displayMode, IODi
 	info->maxDepthIndex = 0;
 	return kIOReturnSuccess;
 }
-UInt64 EvIoGpu::getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) { return 0; }
-IOReturn EvIoGpu::getPixelInformation(IODisplayModeID displayMode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *info)
+UInt64 EvioGpu::getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) { return 0; }
+IOReturn EvioGpu::getPixelInformation(IODisplayModeID displayMode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *info)
 {
 	uint32_t w = 0, h = 0;
 	if (depth != 0 || aperture != kIOFBSystemAperture || !info ||
@@ -1940,13 +2344,13 @@ IOReturn EvIoGpu::getPixelInformation(IODisplayModeID displayMode, IOIndex depth
 	info->bitsPerComponent = 8;
 	return kIOReturnSuccess;
 }
-IOReturn EvIoGpu::getCurrentDisplayMode(IODisplayModeID *displayMode, IOIndex *depth)
+IOReturn EvioGpu::getCurrentDisplayMode(IODisplayModeID *displayMode, IOIndex *depth)
 {
 	if (displayMode) *displayMode = fModeID ? fModeID : 1;
 	if (depth) *depth = 0;
 	return kIOReturnSuccess;
 }
-IOReturn EvIoGpu::setDisplayMode(IODisplayModeID displayMode, IOIndex depth)
+IOReturn EvioGpu::setDisplayMode(IODisplayModeID displayMode, IOIndex depth)
 {
 	uint32_t w = 0, h = 0;
 	if (depth != 0 || !evio_gpu_mode_size(fModes, fModeCount, displayMode, &w, &h))
@@ -1964,15 +2368,15 @@ IOReturn EvIoGpu::setDisplayMode(IODisplayModeID displayMode, IOIndex depth)
 	    (unsigned)displayMode, fWidth, fHeight, fStride);
 	return kIOReturnSuccess;
 }
-IOReturn EvIoGpu::getStartupDisplayMode(IODisplayModeID *displayMode, IOIndex *depth)
+IOReturn EvioGpu::getStartupDisplayMode(IODisplayModeID *displayMode, IOIndex *depth)
 {
 	return getCurrentDisplayMode(displayMode, depth);
 }
-IOReturn EvIoGpu::setStartupDisplayMode(IODisplayModeID displayMode, IOIndex depth)
+IOReturn EvioGpu::setStartupDisplayMode(IODisplayModeID displayMode, IOIndex depth)
 {
 	return setDisplayMode(displayMode, depth);
 }
-IODeviceMemory *EvIoGpu::getApertureRange(IOPixelAperture aperture)
+IODeviceMemory *EvioGpu::getApertureRange(IOPixelAperture aperture)
 {
 	if (aperture != kIOFBSystemAperture)
 		return NULL;
@@ -1992,11 +2396,11 @@ IODeviceMemory *EvIoGpu::getApertureRange(IOPixelAperture aperture)
 		return NULL;
 	return IODeviceMemory::withRange((IOPhysicalAddress)phys, (IOPhysicalLength)(fStride * fHeight));
 }
-IODeviceMemory *EvIoGpu::getVRAMRange(void) { return getApertureRange(kIOFBSystemAperture); }
-void EvIoGpu::hideCursor(void) {}
-void EvIoGpu::showCursor(IOGPoint *, int) {}
-void EvIoGpu::moveCursor(IOGPoint *, int) {}
-void EvIoGpu::flushTick(void)
+IODeviceMemory *EvioGpu::getVRAMRange(void) { return getApertureRange(kIOFBSystemAperture); }
+void EvioGpu::hideCursor(void) {}
+void EvioGpu::showCursor(IOGPoint *, int) {}
+void EvioGpu::moveCursor(IOGPoint *, int) {}
+void EvioGpu::flushTick(void)
 {
 	static uint32_t changes;
 	if (!fRunning || fFlushStop || fModeChanging || !fCtx || !fCtx->pci)
@@ -2050,23 +2454,23 @@ void EvIoGpu::flushTick(void)
 		ev_report("evio-gpu: flush changes=%u bands=%u\n", changes, dirty_bands);
 }
 
-IOReturn EvIoGpu::setAttribute(IOSelect attribute, uintptr_t value)
+IOReturn EvioGpu::setAttribute(IOSelect attribute, uintptr_t value)
 {
 	return super::setAttribute(attribute, value);
 }
-IOReturn EvIoGpu::getAttribute(IOSelect attribute, uintptr_t *value)
+IOReturn EvioGpu::getAttribute(IOSelect attribute, uintptr_t *value)
 {
 	return super::getAttribute(attribute, value);
 }
-IOReturn EvIoGpu::setAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t value)
+IOReturn EvioGpu::setAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t value)
 {
 	return super::setAttributeForConnection(connectIndex, attribute, value);
 }
-IOReturn EvIoGpu::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value)
+IOReturn EvioGpu::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value)
 {
 	return super::getAttributeForConnection(connectIndex, attribute, value);
 }
-IOReturn EvIoGpu::registerForInterruptType(IOSelect interruptType, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef)
+IOReturn EvioGpu::registerForInterruptType(IOSelect interruptType, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef)
 {
 	if (interruptType != kIOFBVBLInterruptType || !interruptRef)
 		return kIOReturnUnsupported;
@@ -2078,7 +2482,7 @@ IOReturn EvIoGpu::registerForInterruptType(IOSelect interruptType, IOFBInterrupt
 	return kIOReturnSuccess;
 }
 
-IOReturn EvIoGpu::unregisterInterrupt(void *interruptRef)
+IOReturn EvioGpu::unregisterInterrupt(void *interruptRef)
 {
 	if (interruptRef != (void *)&fVblProc)
 		return kIOReturnBadArgument;
@@ -2088,14 +2492,14 @@ IOReturn EvIoGpu::unregisterInterrupt(void *interruptRef)
 	return kIOReturnSuccess;
 }
 
-IOReturn EvIoGpu::setInterruptState(void *interruptRef, UInt32 state)
+IOReturn EvioGpu::setInterruptState(void *interruptRef, UInt32 state)
 {
 	if (interruptRef != (void *)&fVblProc)
 		return kIOReturnBadArgument;
 	return kIOReturnSuccess;
 }
 
-void EvIoGpu::vblTick(void)
+void EvioGpu::vblTick(void)
 {
 	if (!fVblProc)
 		return;
@@ -2103,12 +2507,12 @@ void EvIoGpu::vblTick(void)
 	fVblProc(fVblTarget, fVblRef);
 }
 
-void EvIoGpu::flushCursor(void)
+void EvioGpu::flushCursor(void)
 {
 	super::flushCursor();
 }
 
-void EvIoGpu::getBoundingRect(IOGBounds **bounds)
+void EvioGpu::getBoundingRect(IOGBounds **bounds)
 {
 	static IOGBounds b = { 0, 0, 0, 0 };
 	b.maxx = (SInt16)(fWidth ? fWidth - 1 : 0);
@@ -2116,6 +2520,7 @@ void EvIoGpu::getBoundingRect(IOGBounds **bounds)
 	if (bounds) *bounds = &b;
 }
 
+#endif
 #undef super
 #define super IOHIKeyboard
 OSDefineMetaClassAndStructors(EvKeyboard, IOHIKeyboard)

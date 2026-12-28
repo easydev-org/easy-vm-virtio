@@ -2389,7 +2389,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		return (DDI_SUCCESS);
 	}
 	if (did == 0x1050) {
-		struct EvIoGpuTest t;
+		struct EvioGpuTest t;
 
 		ev_gpu_selftest(&st->hal, &bars, &t);
 		if (t.init_rc != 0) {

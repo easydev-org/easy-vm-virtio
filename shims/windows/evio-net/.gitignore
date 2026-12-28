@@ -1,0 +1,8 @@
+/evio-net.ld.sys
+/evio-net.sys
+/evio-net.obj
+/evio-net_hw.obj
+/gnu_stubs.obj
+/guard_thunk.o
+/libndis.a
+/ndis.def

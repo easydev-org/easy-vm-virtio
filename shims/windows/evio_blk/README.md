@@ -1,20 +1,20 @@
-# Windows EvIoBlk StorPort miniport (`evio_blk.sys`, x86_64)
+# Windows evio-blk StorPort miniport (`evio-blk.sys`, x86_64)
 
 A StorPort SCSI miniport for the virtio-blk modern PCI function (`1af4:1042`,
 revision 1), driving the shared Rust virtio-blk core (`virtio_blk_*` C ABI in
-`crates/virtio-core`) through `evio_blk_hw.c`.
+`crates/virtio-core`) through `evio-blk_hw.c`.
 
-- `evio_blk_hw.c` / `evio_blk_hw.h`: StorPort HAL glue - 256-byte PCI config snapshot
+- `evio-blk_hw.c` / `evio-blk_hw.h`: StorPort HAL glue - 256-byte PCI config snapshot
   (`StorPortGetBusData`/`StorPortSetBusDataByOffset`), BAR probe + `MmMapIoSpace`
   (MmNonCached), contiguous DMA below 4 GiB, `KeQueryPerformanceCounter`.
-- `evio_blk.c`: miniport entry points (`HwFindAdapter` matches 1af4:1042,
+- `evio-blk.c`: miniport entry points (`HwFindAdapter` matches 1af4:1042,
   `HwInitialize` allocates a virtio-blk instance and binds BAR0/BAR1, `HwStartIo`
   translates SCSI CDBs: TEST UNIT READY, INQUIRY, READ CAPACITY(10),
   SERVICE ACTION IN(16) READ CAPACITY(16), MODE SENSE(6/10), REQUEST SENSE,
   READ(10/16), WRITE(10/16), SYNCHRONIZE CACHE(10/16), START STOP UNIT).
-  `evio_blk_hw_*` chunks requests at 32 KiB (the core buffer size); capacity and
+  `evio-blk_hw_*` chunks requests at 32 KiB (the core buffer size); capacity and
   logical block size come from the virtio config space.
-- `evio_blk.inf`: StorPort INF matching `PCI\VEN_1AF4&DEV_1042` (boot-start service
+- `evio-blk.inf`: StorPort INF matching `PCI\VEN_1AF4&DEV_1042` (boot-start service
   `evio-blk` in the SCSI Miniport load order group).
 
 ## Build
@@ -30,19 +30,19 @@ EVSIGN_CERT=/work/val-win/leaf2.cert.pem EVSIGN_KEY=/work/val-win/leaf2.key ./bu
 ```
 
 The post-link step strips the COFF symbol table and packs raw sections like
-`../evio_gpu/build.sh` so Windows CodeIntegrity hashes the same bytes as Authenticode.
+`../evio-gpu/build.sh` so Windows CodeIntegrity hashes the same bytes as Authenticode.
 
 ## Verified (Windows 11 VM val-win55, 2026-12-26)
 
-- `evio_blk.cat` generated in-guest with `New-FileCatalog -CatalogVersion 2.0`,
-  signed with the leaf2/CA test cert; `pnputil /add-driver C:\evio-blk\evio_blk.inf /install`
+- `evio-blk.cat` generated in-guest with `New-FileCatalog -CatalogVersion 2.0`,
+  signed with the leaf2/CA test cert; `pnputil /add-driver C:\evio-blk\evio-blk.inf /install`
   returned 3010 (reboot required).
 - After reboot the virtio-blk boot controller (PCI\VEN_1AF4&DEV_1042&SUBSYS_11001AF4&REV_01)
   is bound as **"Easy Hypervisor evio-blk SCSI Adapter"** (Driver Name `oem8.inf`, Status
   Started), the `evio-blk` service is registered (Start 0 = boot, Group SCSI Miniport,
   Owners oem8.inf) and Windows boots from the evio-blk-attached disk (`C:\` online,
   ~112 GiB free). The previous `viostor` package (oem4.inf) was replaced for this device.
-- Note: `evio_blk.inf` needs the exact `SUBSYS_11001AF4&REV_01` entry and a DriverVer
+- Note: `evio-blk.inf` needs the exact `SUBSYS_11001AF4&REV_01` entry and a DriverVer
   newer than viostor's for `pnputil /add-driver /install` to take over the device.
 - Not yet verified: read/write data integrity through the miniport (INQUIRY/READ CAPACITY
   worked well enough for the volume to come online), multi-queue, and hotplug

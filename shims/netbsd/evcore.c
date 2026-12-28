@@ -1383,11 +1383,11 @@ evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars)
 
 		for (i = 0; i < MAXPARTITIONS; i++) {
 			dev = MAKEDISKDEV(evio_blk_bmajor, 0, i);
-			snprintf(path, sizeof(path), "/dev/evio_blk0%c", partname[i]);
+			snprintf(path, sizeof(path), "/dev/evio-blk0%c", partname[i]);
 			(void)do_sys_unlink(path, UIO_SYSSPACE);
 			(void)do_sys_mknod(curlwp, path,
 			    S_IFBLK | 0640, dev, UIO_SYSSPACE);
-			snprintf(path, sizeof(path), "/dev/revio_blk0%c", partname[i]);
+			snprintf(path, sizeof(path), "/dev/revio-blk0%c", partname[i]);
 			(void)do_sys_unlink(path, UIO_SYSSPACE);
 			(void)do_sys_mknod(curlwp, path,
 			    S_IFCHR | 0640, dev, UIO_SYSSPACE);
@@ -1395,7 +1395,7 @@ evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	}
 	/* Partition discovery is deferred to a kthread; see evio_blk_disc_thread. */
 
-	printf("evcore: virtio-blk /dev/evio_blk0d cap=%llu bs=%u inst=%d\n",
+	printf("evcore: virtio-blk /dev/evio-blk0d cap=%llu bs=%u inst=%d\n",
 	    (unsigned long long)cap, bs, inst);
 	return (0);
 }
@@ -1635,7 +1635,7 @@ evio_net_detach(struct evcore_softc *sc)
 
 	sc->net_stop = 1;
 	for (i = 0; i < 200 && !sc->net_done && sc->net_lwp != NULL; i++)
-		kpause("evio_netw", false, 1, NULL);
+		kpause("evio-netw", false, 1, NULL);
 	if (sc->net_attached) {
 		struct ifnet *ifp = &sc->net_ec.ec_if;
 
@@ -2755,7 +2755,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		return;
 	}
 	if (did == 0x1050) {
-		struct EvIoGpuTest t;
+		struct EvioGpuTest t;
 
 		ev_gpu_selftest(&sc->hal, &bars, &t);
 		if (t.init_rc != 0) {

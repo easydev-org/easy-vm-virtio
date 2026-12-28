@@ -2,8 +2,8 @@
 /evio_blk_hw.obj
 /gnu_stubs.obj
 /guard_thunk.o
-/evio_blk.ld.sys
-/evio_blk.sys
-/evio_blk.signed.sys
+/evio-blk.ld.sys
+/evio-blk.sys
+/evio-blk.signed.sys
 /storport.def
 /libstorport.a

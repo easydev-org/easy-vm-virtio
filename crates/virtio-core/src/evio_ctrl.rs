@@ -178,18 +178,6 @@ pub fn payload_len(op: u8) -> usize {
     }
 }
 
-fn put_u32(out: &mut [u8], off: usize, v: u32) {
-    out[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-
-fn put_i32(out: &mut [u8], off: usize, v: i32) {
-    out[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-
-fn put_u64(out: &mut [u8], off: usize, v: u64) {
-    out[off..off + 8].copy_from_slice(&v.to_le_bytes());
-}
-
 impl CtrlMsg {
     pub fn opcode(&self) -> u8 {
         use op::*;
@@ -215,79 +203,42 @@ impl CtrlMsg {
         }
     }
 
-    /// Encode this message's payload into `out` (at most [`payload_len`] bytes) and return the
-    /// number of bytes written.  `no_std`-friendly core of [`CtrlMsg::payload`].
-    pub fn payload_into(&self, out: &mut [u8]) -> usize {
-        let n = payload_len(self.opcode());
-        if out.len() < n {
+    /// Encode the payload into `out` (must be at least `payload_len` bytes); returns length.
+    pub fn encode_payload(&self, out: &mut [u8]) -> usize {
+        let need = payload_len(self.opcode());
+        if out.len() < need {
             return 0;
         }
-        let out = &mut out[..n];
-        for b in out.iter_mut() {
-            *b = 0;
-        }
+        let mut o = 0usize;
+        macro_rules! put_u32 { ($v:expr) => { out[o..o + 4].copy_from_slice(&$v.to_le_bytes()); o += 4; } }
+        macro_rules! put_u64 { ($v:expr) => { out[o..o + 8].copy_from_slice(&$v.to_le_bytes()); o += 8; } }
+        macro_rules! put_i32 { ($v:expr) => { out[o..o + 4].copy_from_slice(&$v.to_le_bytes()); o += 4; } }
         match self {
-            CtrlMsg::Hello { version, caps } => {
-                put_u32(out, 0, *version);
-                put_u32(out, 4, *caps);
-            }
-            CtrlMsg::Caps { caps, instance } => {
-                put_u32(out, 0, *caps);
-                put_u32(out, 4, *instance);
-            }
-            CtrlMsg::DisplaySet { width, height } => {
-                put_u32(out, 0, *width);
-                put_u32(out, 4, *height);
-            }
-            CtrlMsg::DisplayAck { status, width, height } => {
-                put_i32(out, 0, *status);
-                put_u32(out, 4, *width);
-                put_u32(out, 8, *height);
-            }
+            CtrlMsg::Hello { version, caps } => { put_u32!(*version); put_u32!(*caps); }
+            CtrlMsg::Caps { caps, instance } => { put_u32!(*caps); put_u32!(*instance); }
+            CtrlMsg::DisplaySet { width, height } => { put_u32!(*width); put_u32!(*height); }
+            CtrlMsg::DisplayAck { status, width, height } => { put_i32!(*status); put_u32!(*width); put_u32!(*height); }
             CtrlMsg::VolumeAdd { volume, sectors, read_only } => {
-                put_u32(out, 0, *volume);
-                put_u64(out, 4, *sectors);
-                out[12] = *read_only as u8;
+                put_u32!(*volume); put_u64!(*sectors); out[o] = *read_only as u8; o += 4;
             }
-            CtrlMsg::VolumeRemove { volume } => put_u32(out, 0, *volume),
-            CtrlMsg::VolumeAck { volume, status } => {
-                put_u32(out, 0, *volume);
-                put_i32(out, 4, *status);
-            }
+            CtrlMsg::VolumeRemove { volume } => { put_u32!(*volume); }
+            CtrlMsg::VolumeAck { volume, status } => { put_u32!(*volume); put_i32!(*status); }
             CtrlMsg::PortAdd { port, mac } => {
-                put_u32(out, 0, *port);
-                out[4..10].copy_from_slice(&mac[..6]);
+                put_u32!(*port); out[o..o + 6].copy_from_slice(&mac[..6]); o += 8;
             }
-            CtrlMsg::PortRemove { port } => put_u32(out, 0, *port),
-            CtrlMsg::PortAck { port, status } => {
-                put_u32(out, 0, *port);
-                put_i32(out, 4, *status);
-            }
+            CtrlMsg::PortRemove { port } => { put_u32!(*port); }
+            CtrlMsg::PortAck { port, status } => { put_u32!(*port); put_i32!(*status); }
             CtrlMsg::SnapshotPrepare | CtrlMsg::SnapshotResume | CtrlMsg::StatsReq => {}
-            CtrlMsg::SnapshotAck { status } | CtrlMsg::ResumeAck { status } => {
-                put_i32(out, 0, *status);
-            }
+            CtrlMsg::SnapshotAck { status } | CtrlMsg::ResumeAck { status } => { put_i32!(*status); }
             CtrlMsg::StatsReply { rx_bytes, tx_bytes, requests } => {
-                put_u64(out, 0, *rx_bytes);
-                put_u64(out, 8, *tx_bytes);
-                put_u64(out, 16, *requests);
+                put_u64!(*rx_bytes); put_u64!(*tx_bytes); put_u64!(*requests);
             }
             CtrlMsg::LinkState { port, up } => {
-                put_u32(out, 0, *port);
-                put_u32(out, 4, *up as u32);
+                put_u32!(*port); put_u32!(*up as u32);
             }
-            CtrlMsg::Error { code } => put_i32(out, 0, *code),
+            CtrlMsg::Error { code } => { put_i32!(*code); }
         }
-        n
-    }
-
-    /// Encode this message's payload into a freshly allocated `Vec` (requires `std`).
-    #[cfg(feature = "std")]
-    pub fn payload(&self) -> std::vec::Vec<u8> {
-        let mut v = std::vec![0u8; payload_len(self.opcode())];
-        let n = self.payload_into(&mut v);
-        v.truncate(n);
-        v
+        o
     }
 
     /// Decode a payload for `op` (header already validated).
@@ -336,32 +287,26 @@ impl CtrlMsg {
     }
 }
 
-/// Maximum complete frame length (12-byte header + 24-byte payload).
-pub const CTRL_FRAME_MAX: usize = CTRL_HDR_LEN + 24;
+/// Maximum encoded control frame size (12-byte header + 24-byte payload).
+pub const CTRL_MAX_FRAME: usize = CTRL_HDR_LEN + 24;
 
-/// Encode a complete control frame: header + channel + payload into `out`, returning the
-/// number of bytes written (0 if `out` is too small).
-pub fn encode_frame_into(channel: u32, msg: &CtrlMsg, out: &mut [u8]) -> usize {
-    let n = CTRL_HDR_LEN + payload_len(msg.opcode());
-    if out.len() < n {
+/// Encode a complete control frame into `out`; returns the number of bytes written (0 if too small).
+pub fn encode_frame_into(out: &mut [u8], channel: u32, msg: &CtrlMsg) -> usize {
+    let need = CTRL_HDR_LEN + payload_len(msg.opcode());
+    if out.len() < need {
         return 0;
     }
     let h = CtrlHeader::new(msg.opcode(), channel);
     out[..CTRL_HDR_LEN].copy_from_slice(&h.encode());
-    let pn = msg.payload_into(&mut out[CTRL_HDR_LEN..n]);
-    if pn != payload_len(msg.opcode()) {
-        return 0;
-    }
-    n
+    let n = msg.encode_payload(&mut out[CTRL_HDR_LEN..]);
+    CTRL_HDR_LEN + n
 }
 
-/// Encode a complete control frame: header + channel + payload (requires `std`).
-#[cfg(feature = "std")]
-pub fn encode_frame(channel: u32, msg: &CtrlMsg) -> std::vec::Vec<u8> {
-    let mut out = std::vec![0u8; CTRL_HDR_LEN + payload_len(msg.opcode())];
-    let n = encode_frame_into(channel, msg, &mut out);
-    out.truncate(n);
-    out
+/// Encode into a caller-provided fixed buffer (no heap).
+pub fn encode_frame(channel: u32, msg: &CtrlMsg) -> ([u8; CTRL_MAX_FRAME], usize) {
+    let mut buf = [0u8; CTRL_MAX_FRAME];
+    let n = encode_frame_into(&mut buf, channel, msg);
+    (buf, n)
 }
 
 /// Decode a complete control frame into `(channel, msg)`.
@@ -371,13 +316,202 @@ pub fn decode_frame(b: &[u8]) -> Option<(u32, CtrlMsg)> {
     Some((h.channel, msg))
 }
 
+/// ENOSYS (unsupported opcode / direction / capability on this shim).
+pub const ENOSYS: i32 = -38;
+
+/// C ABI callback: apply a host-requested display mode; returns 0 on success or negative errno.
+pub type SetDisplayFn = unsafe extern "C" fn(u32, u32) -> i32;
+/// C ABI callback: report the current display size (0 = unknown, caller falls back to requested).
+pub type GetDisplayFn = unsafe extern "C" fn(*mut u32, *mut u32);
+/// C ABI callback: hot-plug/remove a virtio-blk volume; returns 0 or negative errno.
+pub type VolumeFn = unsafe extern "C" fn(volume: u32, sectors: u64, read_only: u8, add: u8) -> i32;
+/// C ABI callback: hot-plug/remove a network port; returns 0 or negative errno.
+pub type PortFn = unsafe extern "C" fn(port: u32, mac: *const u8, add: u8) -> i32;
+
+/// Guest-side control-plane state (channel `CH_CTRL`).
+#[derive(Clone, Copy)]
+pub struct CtrlState {
+    /// Capability bits agreed with the host (from CAPS).
+    pub caps: u32,
+    /// Host instance id (from CAPS).
+    pub instance: u32,
+    /// True once CAPS has been received for our HELLO.
+    pub negotiated: bool,
+    /// Opcode of the last control frame received from the host.
+    pub last_op: u8,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub requests: u64,
+}
+
+impl CtrlState {
+    pub const fn new() -> Self {
+        CtrlState {
+            caps: 0,
+            instance: 0,
+            negotiated: false,
+            last_op: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            requests: 0,
+        }
+    }
+}
+
+impl Default for CtrlState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Encode the guest's initial HELLO frame (channel 0) announcing `caps`.
+pub fn hello_frame(caps: u32, out: &mut [u8]) -> usize {
+    encode_frame_into(
+        out,
+        CH_CTRL,
+        &CtrlMsg::Hello { version: CTRL_VERSION as u32, caps },
+    )
+}
+
+fn encode_reply(out: &mut [u8], msg: &CtrlMsg, st: &mut CtrlState) -> usize {
+    let n = encode_frame_into(out, CH_CTRL, msg);
+    st.tx_bytes = st.tx_bytes.wrapping_add(n as u64);
+    n
+}
+
+/// Handle one host->guest control frame received on channel 0. Encodes the reply (if any) into
+/// `out` and returns its length (0 = no reply). Unknown opcodes or versions get `ERROR(-38)`;
+/// known requests that this shim cannot service get the protocol-specific negative ACK.
+pub fn handle_host_ctrl(
+    payload: &[u8],
+    st: &mut CtrlState,
+    set_display: Option<SetDisplayFn>,
+    get_display: Option<GetDisplayFn>,
+    out: &mut [u8],
+) -> usize {
+    handle_host_ctrl_ext(payload, st, set_display, get_display, None, None, out)
+}
+
+/// Extended handler: adds the Phase G/H hotplug callbacks (`volume`, `port`). Passing `None`
+/// preserves the earlier behaviour (VOLUME_*/PORT_* reply -ENOSYS).
+pub fn handle_host_ctrl_ext(
+    payload: &[u8],
+    st: &mut CtrlState,
+    set_display: Option<SetDisplayFn>,
+    get_display: Option<GetDisplayFn>,
+    volume_cb: Option<VolumeFn>,
+    port_cb: Option<PortFn>,
+    out: &mut [u8],
+) -> usize {
+    // A bad magic is not a control frame at all; a valid magic with a bad version must be answered
+    // with ERROR(-38) so the host learns the guest does not speak that version.
+    if payload.len() >= CTRL_HDR_LEN {
+        let magic = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        if magic == CTRL_MAGIC && payload[4] != CTRL_VERSION {
+            st.last_op = payload[5];
+            st.rx_bytes = st.rx_bytes.wrapping_add(payload.len() as u64);
+            return encode_reply(out, &CtrlMsg::Error { code: ENOSYS }, st);
+        }
+    }
+    let Some(hdr) = CtrlHeader::decode(payload) else {
+        return 0;
+    };
+    st.last_op = hdr.op;
+    st.rx_bytes = st.rx_bytes.wrapping_add(payload.len() as u64);
+    let Some(msg) = CtrlMsg::decode(hdr.op, &payload[CTRL_HDR_LEN..]) else {
+        return encode_reply(out, &CtrlMsg::Error { code: ENOSYS }, st);
+    };
+    use CtrlMsg::*;
+    match msg {
+        Caps { caps, instance } => {
+            st.caps = caps;
+            st.instance = instance;
+            st.negotiated = true;
+            0
+        }
+        DisplaySet { width, height } => {
+            st.requests = st.requests.wrapping_add(1);
+            let status = match set_display {
+                Some(f) => unsafe { f(width, height) },
+                None => ENOSYS,
+            };
+            let mut aw = 0u32;
+            let mut ah = 0u32;
+            if status >= 0 {
+                if let Some(g) = get_display {
+                    unsafe { g(&mut aw, &mut ah) };
+                }
+                if aw == 0 || ah == 0 {
+                    aw = width;
+                    ah = height;
+                }
+            }
+            encode_reply(out, &DisplayAck { status, width: aw, height: ah }, st)
+        }
+        StatsReq => encode_reply(
+            out,
+            &StatsReply {
+                rx_bytes: st.rx_bytes,
+                tx_bytes: st.tx_bytes,
+                requests: st.requests,
+            },
+            st,
+        ),
+        SnapshotPrepare => encode_reply(out, &SnapshotAck { status: 0 }, st),
+        SnapshotResume => encode_reply(out, &ResumeAck { status: 0 }, st),
+        VolumeAdd { volume, sectors, read_only } => {
+            st.requests = st.requests.wrapping_add(1);
+            let status = match volume_cb {
+                Some(f) => unsafe { f(volume, sectors, read_only as u8, 1) },
+                None => ENOSYS,
+            };
+            encode_reply(out, &VolumeAck { volume, status }, st)
+        }
+        VolumeRemove { volume } => {
+            st.requests = st.requests.wrapping_add(1);
+            let status = match volume_cb {
+                Some(f) => unsafe { f(volume, 0, 0, 0) },
+                None => ENOSYS,
+            };
+            encode_reply(out, &VolumeAck { volume, status }, st)
+        }
+        PortAdd { port, mac } => {
+            st.requests = st.requests.wrapping_add(1);
+            let status = match port_cb {
+                Some(f) => unsafe { f(port, mac.as_ptr(), 1) },
+                None => ENOSYS,
+            };
+            encode_reply(out, &PortAck { port, status }, st)
+        }
+        PortRemove { port } => {
+            st.requests = st.requests.wrapping_add(1);
+            let status = match port_cb {
+                Some(f) => unsafe { f(port, core::ptr::null(), 0) },
+                None => ENOSYS,
+            };
+            encode_reply(out, &PortAck { port, status }, st)
+        }
+        // Host-only notifications that need no reply.
+        LinkState { .. } => 0,
+        // A HELLO from the host is a direction error; acknowledgements from the host are ignored.
+        Hello { .. } => encode_reply(out, &Error { code: ENOSYS }, st),
+        DisplayAck { .. }
+        | VolumeAck { .. }
+        | PortAck { .. }
+        | SnapshotAck { .. }
+        | ResumeAck { .. }
+        | StatsReply { .. }
+        | Error { .. } => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn roundtrip(ch: u32, m: CtrlMsg) {
-        let b = encode_frame(ch, &m);
-        let (c, d) = decode_frame(&b).expect("decode");
+        let (b, n) = encode_frame(ch, &m);
+        let (c, d) = decode_frame(&b[..n]).expect("decode");
         assert_eq!(c, ch);
         assert_eq!(d, m);
     }
@@ -406,13 +540,194 @@ mod tests {
 
     #[test]
     fn rejects_bad_header_and_short_payload() {
-        let b = encode_frame(CH_GPU, &CtrlMsg::DisplaySet { width: 800, height: 600 });
+        let (bb, n) = encode_frame(CH_GPU, &CtrlMsg::DisplaySet { width: 800, height: 600 });
+        let b = &bb[..n];
         assert!(decode_frame(&b[..7]).is_none());
-        let mut bad = b.clone();
+        let mut bad = b.to_vec();
         bad[0] ^= 0xff;
         assert!(decode_frame(&bad).is_none());
         // truncate payload -> decode must fail for fixed-length ops
         assert!(decode_frame(&b[..b.len() - 1]).is_none());
         assert!(CtrlMsg::decode(op::VOLUME_ADD, &[0u8; 8]).is_none());
+    }
+
+    #[test]
+    fn guest_ctrl_hello_and_caps() {
+        let mut st = CtrlState::new();
+        let mut out = [0u8; CTRL_MAX_FRAME];
+        let n = hello_frame(cap::ALL, &mut out);
+        let (ch, msg) = decode_frame(&out[..n]).expect("hello decodes");
+        assert_eq!(ch, CH_CTRL);
+        assert_eq!(msg, CtrlMsg::Hello { version: 1, caps: cap::ALL });
+        assert!(!st.negotiated);
+
+        let (cb, cn) = encode_frame(CH_CTRL, &CtrlMsg::Caps { caps: cap::DISPLAY | cap::STATS, instance: 9 });
+        let r = handle_host_ctrl(&cb[..cn], &mut st, None, None, &mut out);
+        assert_eq!(r, 0, "CAPS has no reply");
+        assert!(st.negotiated);
+        assert_eq!(st.caps, cap::DISPLAY | cap::STATS);
+        assert_eq!(st.instance, 9);
+        assert_eq!(st.last_op, op::CAPS);
+    }
+
+    use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+    static LAST_W: AtomicU32 = AtomicU32::new(0);
+    static LAST_H: AtomicU32 = AtomicU32::new(0);
+    static DISPLAY_STATUS: AtomicI32 = AtomicI32::new(0);
+    static ACT_W: AtomicU32 = AtomicU32::new(0);
+    static ACT_H: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn test_set_display(w: u32, h: u32) -> i32 {
+        LAST_W.store(w, Ordering::SeqCst);
+        LAST_H.store(h, Ordering::SeqCst);
+        DISPLAY_STATUS.load(Ordering::SeqCst)
+    }
+    unsafe extern "C" fn test_get_display(w: *mut u32, h: *mut u32) {
+        if !w.is_null() { *w = ACT_W.load(Ordering::SeqCst); }
+        if !h.is_null() { *h = ACT_H.load(Ordering::SeqCst); }
+    }
+
+    #[test]
+    fn guest_ctrl_display_set_calls_shim_and_acks() {
+        let mut st = CtrlState::new();
+        let mut out = [0u8; CTRL_MAX_FRAME];
+        DISPLAY_STATUS.store(0, Ordering::SeqCst);
+        ACT_W.store(1920, Ordering::SeqCst);
+        ACT_H.store(1080, Ordering::SeqCst);
+        let (db, dn) = encode_frame(CH_CTRL, &CtrlMsg::DisplaySet { width: 1920, height: 1080 });
+        let r = handle_host_ctrl(&db[..dn], &mut st, Some(test_set_display), Some(test_get_display), &mut out);
+        assert!(r > 0);
+        assert_eq!((LAST_W.load(Ordering::SeqCst), LAST_H.load(Ordering::SeqCst)), (1920, 1080));
+        let (ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(ch, CH_CTRL);
+        assert_eq!(msg, CtrlMsg::DisplayAck { status: 0, width: 1920, height: 1080 });
+        assert_eq!(st.requests, 1);
+
+        // Shim failure -> negative status, no size.
+        DISPLAY_STATUS.store(-19, Ordering::SeqCst);
+        ACT_W.store(0, Ordering::SeqCst);
+        ACT_H.store(0, Ordering::SeqCst);
+        let r = handle_host_ctrl(&db[..dn], &mut st, Some(test_set_display), Some(test_get_display), &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(msg, CtrlMsg::DisplayAck { status: -19, width: 0, height: 0 });
+
+        // No callback -> ENOSYS.
+        DISPLAY_STATUS.store(0, Ordering::SeqCst);
+        let r = handle_host_ctrl(&db[..dn], &mut st, None, None, &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(msg, CtrlMsg::DisplayAck { status: ENOSYS, width: 0, height: 0 });
+
+        // Get callback returning 0/0 falls back to the requested size.
+        DISPLAY_STATUS.store(0, Ordering::SeqCst);
+        ACT_W.store(0, Ordering::SeqCst);
+        ACT_H.store(0, Ordering::SeqCst);
+        let r = handle_host_ctrl(&db[..dn], &mut st, Some(test_set_display), Some(test_get_display), &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(msg, CtrlMsg::DisplayAck { status: 0, width: 1920, height: 1080 });
+    }
+
+    #[test]
+    fn guest_ctrl_unknown_opcode_gets_enosys_error() {
+        let mut st = CtrlState::new();
+        let mut out = [0u8; CTRL_MAX_FRAME];
+        // Unknown opcode 0x7e with a valid ECP1 header.
+        let mut frame = [0u8; CTRL_HDR_LEN + 4];
+        frame[..CTRL_HDR_LEN].copy_from_slice(&CtrlHeader::new(0x7e, CH_CTRL).encode());
+        let r = handle_host_ctrl(&frame, &mut st, None, None, &mut out);
+        assert!(r > 0);
+        let (ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(ch, CH_CTRL);
+        assert_eq!(msg, CtrlMsg::Error { code: ENOSYS });
+        assert_eq!(st.last_op, 0x7e);
+
+        // Bad version (valid magic) also gets ERROR(-38).
+        let mut bad = [0u8; CTRL_HDR_LEN];
+        bad[..CTRL_HDR_LEN].copy_from_slice(&CtrlHeader::new(op::CAPS, CH_CTRL).encode());
+        bad[4] = 2;
+        let r = handle_host_ctrl(&bad, &mut st, None, None, &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(msg, CtrlMsg::Error { code: ENOSYS });
+
+        // Bad magic is ignored entirely.
+        bad[0] ^= 0xff;
+        assert_eq!(handle_host_ctrl(&bad, &mut st, None, None, &mut out), 0);
+
+        // Truncated payload for a known opcode gets ERROR(-38) too.
+        let (cb, cn) = encode_frame(CH_CTRL, &CtrlMsg::DisplaySet { width: 800, height: 600 });
+        let r = handle_host_ctrl(&cb[..cn - 1], &mut st, None, None, &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert_eq!(msg, CtrlMsg::Error { code: ENOSYS });
+    }
+
+    #[test]
+    fn guest_ctrl_stats_snapshot_volume_port() {
+        let mut st = CtrlState::new();
+        let mut out = [0u8; CTRL_MAX_FRAME];
+        // STATS_REQ -> STATS_REPLY
+        let (sb, sn) = encode_frame(CH_CTRL, &CtrlMsg::StatsReq);
+        let r = handle_host_ctrl(&sb[..sn], &mut st, None, None, &mut out);
+        let (_ch, msg) = decode_frame(&out[..r]).unwrap();
+        assert!(matches!(msg, CtrlMsg::StatsReply { requests: 0, .. }));
+        // SNAPSHOT_PREPARE / RESUME
+        let (pb, pn) = encode_frame(CH_CTRL, &CtrlMsg::SnapshotPrepare);
+        let r = handle_host_ctrl(&pb[..pn], &mut st, None, None, &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::SnapshotAck { status: 0 });
+        let (rb, rn) = encode_frame(CH_CTRL, &CtrlMsg::SnapshotResume);
+        let r = handle_host_ctrl(&rb[..rn], &mut st, None, None, &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::ResumeAck { status: 0 });
+        // VOLUME_ADD / REMOVE -> VolumeAck(-38)
+        let (vb, vn) = encode_frame(CH_BLK, &CtrlMsg::VolumeAdd { volume: 3, sectors: 1024, read_only: false });
+        let r = handle_host_ctrl(&vb[..vn], &mut st, None, None, &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::VolumeAck { volume: 3, status: ENOSYS });
+        // PORT_REMOVE -> PortAck(-38)
+        let (qb, qn) = encode_frame(CH_NET, &CtrlMsg::PortRemove { port: 2 });
+        let r = handle_host_ctrl(&qb[..qn], &mut st, None, None, &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::PortAck { port: 2, status: ENOSYS });
+        // LINK_STATE -> no reply
+        let (lb, ln) = encode_frame(CH_NET, &CtrlMsg::LinkState { port: 1, up: true });
+        assert_eq!(handle_host_ctrl(&lb[..ln], &mut st, None, None, &mut out), 0);
+    }
+
+    static LAST_VOL: AtomicU32 = AtomicU32::new(0);
+    static LAST_SECTORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static LAST_ADD: AtomicU32 = AtomicU32::new(0);
+    static LAST_PORT: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn test_volume(volume: u32, sectors: u64, _ro: u8, add: u8) -> i32 {
+        LAST_VOL.store(volume, Ordering::SeqCst);
+        LAST_SECTORS.store(sectors, Ordering::SeqCst);
+        LAST_ADD.store(add as u32, Ordering::SeqCst);
+        if volume == 99 { -22 } else { 0 }
+    }
+    unsafe extern "C" fn test_port(port: u32, _mac: *const u8, add: u8) -> i32 {
+        LAST_PORT.store(port | ((add as u32) << 16), Ordering::SeqCst);
+        0
+    }
+
+    #[test]
+    fn guest_ctrl_volume_port_callbacks() {
+        use core::sync::atomic::AtomicU64;
+        let mut st = CtrlState::new();
+        let mut out = [0u8; CTRL_MAX_FRAME];
+        let (vb, vn) = encode_frame(CH_CTRL, &CtrlMsg::VolumeAdd { volume: 3, sectors: 4096, read_only: true });
+        let r = handle_host_ctrl_ext(&vb[..vn], &mut st, None, None, Some(test_volume), Some(test_port), &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::VolumeAck { volume: 3, status: 0 });
+        assert_eq!(LAST_VOL.load(Ordering::SeqCst), 3);
+        assert_eq!(LAST_SECTORS.load(Ordering::SeqCst), 4096);
+        assert_eq!(LAST_ADD.load(Ordering::SeqCst), 1);
+
+        let (rb, rn) = encode_frame(CH_CTRL, &CtrlMsg::VolumeRemove { volume: 99 });
+        let r = handle_host_ctrl_ext(&rb[..rn], &mut st, None, None, Some(test_volume), Some(test_port), &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::VolumeAck { volume: 99, status: -22 });
+        assert_eq!(LAST_ADD.load(Ordering::SeqCst), 0);
+
+        let mut mac = [0x52u8, 0x54, 0x00, 0x11, 0x22, 0x33];
+        let (pb, pn) = encode_frame(CH_CTRL, &CtrlMsg::PortAdd { port: 5, mac });
+        let r = handle_host_ctrl_ext(&pb[..pn], &mut st, None, None, Some(test_volume), Some(test_port), &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::PortAck { port: 5, status: 0 });
+        assert_eq!(LAST_PORT.load(Ordering::SeqCst), 5 | (1 << 16));
+        mac[0] = 0;
+        let (qb, qn) = encode_frame(CH_CTRL, &CtrlMsg::PortRemove { port: 5 });
+        let r = handle_host_ctrl_ext(&qb[..qn], &mut st, None, None, Some(test_volume), Some(test_port), &mut out);
+        assert_eq!(decode_frame(&out[..r]).unwrap().1, CtrlMsg::PortAck { port: 5, status: 0 });
+        assert_eq!(LAST_PORT.load(Ordering::SeqCst), 5);
     }
 }

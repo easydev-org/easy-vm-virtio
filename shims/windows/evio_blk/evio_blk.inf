@@ -1,4 +1,4 @@
-; Windows StorPort miniport INF for evio_blk.sys (Easy Hypervisor evio-blk).
+; Windows StorPort miniport INF for evio-blk.sys (Easy Hypervisor evio-blk).
 ;
 ; A StorPort miniport for the virtio-blk modern PCI function 1af4:1042 driven by
 ; the shared Rust virtio-blk core (virtio_blk_* C ABI).
@@ -8,48 +8,65 @@ Signature="$Windows NT$"
 Class=SCSIAdapter
 ClassGUID={4d36e97b-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderString%
-CatalogFile=evio_blk.cat
-DriverVer=12/27/2026, 2.0.0.0
+CatalogFile=evio-blk.cat
+DriverVer=12/27/2026, 2.0.1.0
 PnpLockdown=1
 
 [DestinationDirs]
-EvIoBlk.Files = 12
+EvioBlk.Files = 12
 
 [SourceDisksNames]
-0=%EvIoBlkDisk%
+0=%EvioBlkDisk%
 
 [SourceDisksFiles]
-evio_blk.sys=0
+evio-blk.sys=0
 
 [Manufacturer]
 %ManufacturerName%=Standard,NTamd64
 
 [Standard.NTamd64]
-%EvIoBlkDeviceName% = EvIoBlk_Inst, PCI\VEN_1AF4&DEV_1042&SUBSYS_11001AF4&REV_01
-%EvIoBlkDeviceName% = EvIoBlk_Inst, PCI\VEN_1AF4&DEV_1042&SUBSYS_10421AF4&REV_01
-%EvIoBlkDeviceName% = EvIoBlk_Inst, PCI\VEN_1AF4&DEV_1042
+%EvioBlkDeviceName% = EvioBlk_Inst, PCI\VEN_1AF4&DEV_1042&SUBSYS_11001AF4&REV_01
+%EvioBlkDeviceName% = EvioBlk_Inst, PCI\VEN_1AF4&DEV_1042&SUBSYS_10421AF4&REV_01
+%EvioBlkDeviceName% = EvioBlk_Inst, PCI\VEN_1AF4&DEV_1042
 
-[EvIoBlk_Inst]
-CopyFiles = EvIoBlk.Files
+[EvioBlk_Inst]
+CopyFiles = EvioBlk.Files
 
-[EvIoBlk_Inst.Services]
-AddService = evio_blk,0x00000002,EvIoBlk_Service_Inst
+[EvioBlk_Inst.HW]
+AddReg = EvioBlk_HW_AddReg
 
-[EvIoBlk_Service_Inst]
+[EvioBlk_HW_AddReg]
+HKR, "Interrupt Management",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 257
+HKR, "Interrupt Management\Affinity Policy",, 0x00000010
+HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 5
+HKR, "Interrupt Management\Affinity Policy", GroupPolicy, 0x00010001, 1
+
+[EvioBlk_Inst.Services]
+AddService = evio-blk,0x00000002,EvioBlk_Service_Inst
+
+[EvioBlk_Service_Inst]
 ServiceType = %SERVICE_KERNEL_DRIVER%
 StartType = %SERVICE_BOOT_START%
 ErrorControl = %SERVICE_ERROR_NORMAL%
-ServiceBinary = %12%\evio_blk.sys
+ServiceBinary = %12%\evio-blk.sys
 LoadOrderGroup = SCSI Miniport
+AddReg = EvioBlk_Params_AddReg
 
-[EvIoBlk.Files]
-evio_blk.sys
+[EvioBlk_Params_AddReg]
+HKR, "Parameters\PnpInterface", "5", 0x00010001, 1
+HKR, "Parameters", "BusType", 0x00010001, 1
+
+[EvioBlk.Files]
+evio-blk.sys
 
 [Strings]
 ProviderString="EasyDev"
 ManufacturerName="EasyDev"
-EvIoBlkDisk="Easy Hypervisor evio-blk"
-EvIoBlkDeviceName="Easy Hypervisor evio-blk SCSI Adapter"
+EvioBlkDisk="Easy Hypervisor evio-blk"
+EvioBlkDeviceName="Easy Hypervisor evio-blk SCSI Adapter"
 
 SERVICE_BOOT_START = 0x00000000
 SERVICE_KERNEL_DRIVER = 0x00000001

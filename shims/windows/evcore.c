@@ -1080,6 +1080,14 @@ w_write_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off, const ui
 	LARGE_INTEGER offv;
 	offv.QuadPart = (LONGLONG)off;
 	st = ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)data, (ULONG)len, &offv, NULL);
+	if (NT_SUCCESS(st)) {
+		/* Force the write through the cache to disk: /put is used to stage boot scripts and
+		 * drivers, and a later hard stop of the VM must not lose the file content. Use a
+		 * separate IO_STATUS_BLOCK so the write byte count is preserved. */
+		IO_STATUS_BLOCK fiosb;
+		memset(&fiosb, 0, sizeof(fiosb));
+		(void)ZwFlushBuffersFile(h, &fiosb);
+	}
 	ZwClose(h);
 	if (!NT_SUCCESS(st))
 		return -5;
@@ -1498,6 +1506,14 @@ w_proc_spawn(void *ctx, const uint8_t *shell, size_t shell_len,
 	int slot = -1;
 	for (int i = 0; i < EVPROC_MAX; i++)
 		if (!wprocs[i].used) { slot = i; break; }
+	if (slot < 0) {
+		/* All slots are allocated: reclaim one whose job already finished (the guest
+		 * worker reported DONE but the host never polled its exit state, e.g. after a
+		 * host-side timeout). Without this the table leaks and EXEC fails with -12
+		 * after EVPROC_MAX jobs. */
+		for (int i = 0; i < EVPROC_MAX; i++)
+			if (wprocs[i].used && wprocs[i].done) { slot = i; break; }
+	}
 	if (slot < 0)
 		return -12;
 	WPROC *job = &wprocs[slot];
@@ -1583,6 +1599,10 @@ w_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outlen
 		*errlen = n;
 		*exited = (uint8_t)job->done;
 		*code = job->code;
+		/* The exited state is consumed by the host's JOB/EXEC_STATUS poll; free the slot
+		 * so long-lived guests do not exhaust the static job table. */
+		if (job->done)
+			job->used = 0;
 	}
 	ExReleaseFastMutex(&wprocs_lock);
 	return job ? 0 : -3;
@@ -1600,16 +1620,53 @@ w_proc_kill(void *ctx, uint64_t pid)
 	return job ? 0 : -3;
 }
 
-static int sEvIoGpuReady = 0;
+static int sEvioGpuReady = 0;
 
-/* EVRP SET_DISPLAY: the evcore self-test leaves the GPU shut down; the EvIoGpu WDDM display
- * miniport (evio_gpu.sys) owns the scanout on real Windows.  For a guest where evcore itself is
- * the only virtio-gpu user (no EvIoGpu 0x1050 driver bound), SET_DISPLAY re-inits the GPU, resizes
- * the scanout and keeps it alive for the host to read. */
+/* Forward EVRP SET_DISPLAY to the evio-gpu WDDM miniport (evio-gpu.sys) through its control
+ * device \??\EvioGpuCtl: the miniport advertises the requested mode as the preferred DMM mode
+ * and pulses child-connect status, so the Windows display stack commits the mode through
+ * CommitVidPn and the miniport resizes the virtio-gpu scanout to the pinned mode.  Returns 0
+ * when the miniport accepted the request. */
+static int32_t
+w_evio_gpu_ctl_resize(uint32_t width, uint32_t height)
+{
+	UNICODE_STRING sym;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	NTSTATUS st;
+	uint32_t in[2];
+
+	RtlInitUnicodeString(&sym, L"\\??\\EvioGpuCtl");
+	InitializeObjectAttributes(&oa, &sym, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	st = ZwOpenFile(&h, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb,
+	    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+	if (!NT_SUCCESS(st))
+		return -19;
+	in[0] = width;
+	in[1] = height;
+	memset(&iosb, 0, sizeof(iosb));
+	/* CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x801, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0) */
+	st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
+	    (0x22 << 16) | (0x801 << 2), in, sizeof(in), in, sizeof(in));
+	ZwClose(h);
+	if (!NT_SUCCESS(st))
+		return -19;
+	ev_report("evio-gpu: DMM mode change requested -> %ux%u\n",
+	    (unsigned)width, (unsigned)height);
+	return 0;
+}
+
+/* EVRP SET_DISPLAY: when no evio-gpu WDDM miniport is bound (evcore itself is the only
+ * virtio-gpu user, e.g. a headless guest), re-init the GPU, resize the scanout and keep it alive
+ * for the host to read. */
 static int32_t w_set_display(void *ctx, uint32_t width, uint32_t height)
 {
 	(void)ctx;
-	if (!sEvIoGpuReady) {
+	/* evio-gpu WDDM miniport bound: go through the Windows display stack (DMM). */
+	if (w_evio_gpu_ctl_resize(width, height) == 0)
+		return 0;
+	if (!sEvioGpuReady) {
 		struct BarMap bars;
 		memset(&bars, 0, sizeof(bars));
 		map_bars(&sEvHalCtx, &bars);
@@ -1619,7 +1676,7 @@ static int32_t w_set_display(void *ctx, uint32_t width, uint32_t height)
 			virtio_gpu_shutdown();
 			return -19;
 		}
-		sEvIoGpuReady = 1;
+		sEvioGpuReady = 1;
 	}
 	int32_t rc = virtio_gpu_resize(width, height);
 	if (rc == 0)
@@ -1711,6 +1768,89 @@ ev_loaded_module(const char *wanted)
 	}
 	return NULL;
 }
+/* evio control plane (channel 0) callbacks: no ctx parameter. */
+static int32_t w_ctrl_set_display(uint32_t width, uint32_t height)
+{
+	return w_set_display(NULL, width, height);
+}
+
+static void w_ctrl_get_display(uint32_t *width, uint32_t *height)
+{
+	uint32_t w = 0, h = 0;
+	if (sEvioGpuReady) {
+		w = virtio_gpu_width();
+		h = virtio_gpu_height();
+	}
+	if (width) *width = w;
+	if (height) *height = h;
+}
+
+/* Phase G: forward VOLUME_ADD/REMOVE to the evio-blk StorPort miniport control device
+ * \??\EvioBlkCtl (IOCTLs 0x00222400 add / 0x00222404 remove; struct {u32 volume; u32 ro; u64
+ * sectors}). Returns 0 when the miniport accepted it, -19 when no evio-blk driver is bound. */
+static int32_t w_ctrl_volume(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add)
+{
+	UNICODE_STRING sym;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	NTSTATUS st;
+	uint64_t req[2];
+
+	RtlInitUnicodeString(&sym, L"\\??\\EvioBlkCtl");
+	InitializeObjectAttributes(&oa, &sym, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	st = ZwOpenFile(&h, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb,
+	    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+	if (!NT_SUCCESS(st))
+		return -19;
+	req[0] = (uint64_t)volume | ((uint64_t)(read_only ? 1 : 0) << 32);
+	req[1] = sectors;
+	memset(&iosb, 0, sizeof(iosb));
+	/* CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x900|(add?0:1), METHOD_BUFFERED=0, FILE_ANY_ACCESS=0) */
+	st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
+	    (0x22 << 16) | ((add ? 0x900 : 0x901) << 2), req, sizeof(req), req, sizeof(req));
+	ZwClose(h);
+	if (!NT_SUCCESS(st))
+		return -19;
+	ev_report("evio-blk: VOLUME_%s id=%u sectors=%llu\n", add ? "ADD" : "REMOVE",
+	    (unsigned)volume, (unsigned long long)sectors);
+	return 0;
+}
+
+/* Phase H: forward PORT_ADD/REMOVE to the evio-net NDIS miniport control device
+ * \??\EvioNetCtl (IOCTLs 0x00224400 add / 0x00224404 remove / 0x00224408 list; struct
+ * {u32 port; u8 mac[6]; u8 pad[2]}). Returns 0 when evio-net accepted it, -19 when no
+ * evio-net driver is bound. */
+static int32_t w_ctrl_port(uint32_t port, const uint8_t *mac, uint8_t add)
+{
+	UNICODE_STRING sym;
+	OBJECT_ATTRIBUTES oa;
+	IO_STATUS_BLOCK iosb;
+	HANDLE h = NULL;
+	NTSTATUS st;
+	uint64_t req[2];
+
+	RtlInitUnicodeString(&sym, L"\\??\\EvioNetCtl");
+	InitializeObjectAttributes(&oa, &sym, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	st = ZwOpenFile(&h, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb,
+	    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+	if (!NT_SUCCESS(st))
+		return -19;
+	req[0] = 0;
+	req[1] = 0;
+	((uint32_t *)&req[0])[0] = port;
+	if (mac && add)
+		memcpy((uint8_t *)&req[0] + 4, mac, 6);
+	memset(&iosb, 0, sizeof(iosb));
+	/* CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x910 add / 0x911 remove, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+	st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
+	    (0x22 << 16) | ((add ? 0x910 : 0x911) << 2), req, sizeof(req), req, sizeof(req));
+	ZwClose(h);
+	if (!NT_SUCCESS(st))
+		return -19;
+	ev_report("evio-net: PORT_%s id=%u\n", add ? "ADD" : "REMOVE", (unsigned)port);
+	return 0;
+}
 
 static struct FileOpsTable sEvrpOps = {
 	NULL,
@@ -1756,14 +1896,14 @@ static void run_device(struct HalCtx *c, u16 did)
 		return;
 	}
 	if (type == 1) {
-		struct EvIoNetTest r;
+		struct EvioNetTest r;
 		ev_net_selftest(&sHal, &bars, &r);
 		ev_report("net id=%04x feats=0x%llx mac=%02x:%02x:%02x:%02x:%02x:%02x link=%d tx=%d rx=%d -> NET_TEST %s\n",
 			(unsigned)did, (unsigned long long)r.feats, r.mac[0], r.mac[1],
 			r.mac[2], r.mac[3], r.mac[4], r.mac[5], (int)r.link_up,
 			(int)r.tx_rc, (int)r.rx_rc, r.pass ? "PASS" : "FAIL");
 	} else if (type == 2) {
-		struct EvIoBlkTest r;
+		struct EvioBlkTest r;
 		ev_blk_selftest(&sHal, &bars, "BLK-WRITE-TEST-WINDOWS-OS!", &r);
 		ev_report("blk id=%04x init=%d cap=%llu blksize=%u feats=0x%llx read0=%d write=%d flush=%d readback=%d data=%s -> BLK_TEST %s\n",
 			(unsigned)did, (int)r.init_rc, (unsigned long long)r.cap, (unsigned)r.blksize,
@@ -1879,7 +2019,7 @@ static void run_device(struct HalCtx *c, u16 did)
 			(unsigned)did, r.name, r.has_key, (unsigned long long)r.feats,
 			r.pass ? "PASS" : "FAIL");
 	} else if (type == 16) {
-		struct EvIoGpuTest r;
+		struct EvioGpuTest r;
 		ev_gpu_selftest(&sHal, &bars, &r);
 		ev_report("gpu id=%04x disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
 			(unsigned)did, (unsigned)r.disp_w, (unsigned)r.disp_h,
@@ -1931,6 +2071,10 @@ static void run_device(struct HalCtx *c, u16 did)
 				} else {
 					sEvioRpc = 0;
 				}
+				int32_t crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
+				evio_ctrl_set_hotplug(w_ctrl_volume, w_ctrl_port);
+				ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
+				    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 			}
 		}
 	} else if (type == 43) {
@@ -1939,6 +2083,19 @@ static void run_device(struct HalCtx *c, u16 did)
 		ev_report("evio-shmem id=%04x base=%llx size=%llu notify=%d -> EVIO_SHMEM_TEST %s\n",
 			(unsigned)did, (unsigned long long)r.shm_base, (unsigned long long)r.shm_size,
 			(int)r.shm_notify_rc, r.shm_pass ? "PASS" : "FAIL");
+		/* Map the shared window and attach/initialise the frozen v1 header. */
+		if (r.shm_base && r.shm_size >= 4096) {
+			PHYSICAL_ADDRESS pa;
+			void *wb;
+			pa.QuadPart = (LONGLONG)r.shm_base;
+			wb = MmMapIoSpace(pa, (SIZE_T)r.shm_size, MmCached);
+			if (wb) {
+				int32_t wrc = evio_shmem_win_init((uint8_t *)wb, (size_t)r.shm_size, 256, 0, 0);
+				ev_report("evio-shmem win: map=%p init=%d\n", wb, (int)wrc);
+			} else {
+				ev_report("evio-shmem win: map failed\n");
+			}
+		}
 	}
 	if (!sEvKeepBars)
 		unmap_bars(c);
@@ -2014,6 +2171,27 @@ static int ev_try_evio_rpc(void)
 					(const uint8_t *)"fileos-windows-1") == 0) {
 					HANDLE th = NULL;
 					sEvioRpc = 1;
+					/* Negotiate the evio control plane BEFORE starting the RPC poll
+					 * thread: evio_ctrl_init() polls the channel itself and the Rust
+					 * core state is not reentrant. */
+					int32_t crc = -1;
+					for (int attempt = 0; attempt < 10 && crc != 0; attempt++) {
+						if (attempt > 0) {
+							/* Re-open the control channel before retrying: a failed
+							 * attempt leaves the state machine with CONNECT sent. */
+							evio_channel_connect(1);
+							for (int i = 0; i < 200; i++) {
+								evio_channel_poll();
+								if (evio_channel_state() == 2)
+									break;
+								h_delay_us(&c, 1000);
+							}
+						}
+						crc = evio_ctrl_init(w_ctrl_set_display, w_ctrl_get_display);
+					}
+					evio_ctrl_set_hotplug(w_ctrl_volume, w_ctrl_port);
+					ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
+					    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 					if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
 						NULL, NULL, ev_rpc_thread, NULL))) {
 						ZwClose(th);

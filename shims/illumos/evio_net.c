@@ -519,7 +519,7 @@ evio_net_poll(void *arg)
 
 static struct module_info evio_net_minfo = {
 	0,		/* mi_idnum */
-	"evio_net",	/* mi_idname */
+	"evio-net",	/* mi_idname */
 	0,		/* mi_minpsz */
 	32768,		/* mi_maxpsz */
 	64 * 1024,	/* mi_hiwat */
@@ -785,7 +785,7 @@ static struct dev_ops evio_net_ops_dev = {
 
 static struct modldrv evio_net_modldrv = {
 	.drv_modops = &mod_driverops,
-	.drv_linkinfo = "Easy Hypervisor Rust core virtio-net",
+	.drv_linkinfo = "Easy Hypervisor virtio-net",
 	.drv_dev_ops = &evio_net_ops_dev,
 };
 

@@ -39,12 +39,12 @@
             <key>IOMatchCategory</key>
             <string>evcore</string>
         </dict>
-        <key>evio_blk</key>
+        <key>evio-blk</key>
         <dict>
             <key>CFBundleIdentifier</key>
             <string>org.easydev.driver.evcore</string>
             <key>IOClass</key>
-            <string>EvIoBlkDriver</string>
+            <string>EvioBlkDriver</string>
             <key>IOPCIPrimaryMatch</key>
             <string>0x10421af4</string>
             <key>IOProbeScore</key>
@@ -52,14 +52,14 @@
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
             <key>IOMatchCategory</key>
-            <string>EvIoBlkDriver</string>
+            <string>EvioBlkDriver</string>
         </dict>
-        <key>evio_net</key>
+        <key>evio-net</key>
         <dict>
             <key>CFBundleIdentifier</key>
             <string>org.easydev.driver.evcore</string>
             <key>IOClass</key>
-            <string>EvIoNetDriver</string>
+            <string>EvioNetDriver</string>
             <key>IOPCIPrimaryMatch</key>
             <string>0x10001af4 0x10411af4</string>
             <key>IOProbeScore</key>
@@ -67,9 +67,9 @@
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
             <key>IOMatchCategory</key>
-            <string>EvIoNetDriver</string>
+            <string>EvioNetDriver</string>
         </dict>
-        <key>evio_snd</key>
+        <key>evio-snd</key>
         <dict>
             <key>CFBundleIdentifier</key>
             <string>org.easydev.driver.evcore</string>
@@ -84,12 +84,12 @@
             <key>IOMatchCategory</key>
             <string>EvAudioDevice</string>
         </dict>
-        <key>evio_gpu</key>
+        <key>evio-gpu</key>
         <dict>
             <key>CFBundleIdentifier</key>
             <string>org.easydev.driver.evcore</string>
             <key>IOClass</key>
-            <string>EvIoGpu</string>
+            <string>EvioGpu</string>
             <key>IOPCIPrimaryMatch</key>
             <string>0x10501af4</string>
             <key>IOProbeScore</key>
@@ -97,7 +97,7 @@
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
             <key>IOMatchCategory</key>
-            <string>EvIoGpu</string>
+            <string>EvioGpu</string>
         </dict>
     </dict>
     <key>OSBundleLibraries</key>

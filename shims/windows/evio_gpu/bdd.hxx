@@ -207,7 +207,7 @@ private:
     DXGK_DEVICE_INFO m_DeviceInfo;
 
     // EVIO_GPU: virtio-gpu 2D hardware (Rust core via evio_gpu_hw.c)
-    struct EvIoGpuHw* m_Hw;
+    struct EvioGpuHw* m_Hw;
 
 public:
     BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceObject);
@@ -294,6 +294,9 @@ public:
     // Part of PnPStop (PnP instance only), returns current mode information (which will be passed to fallback instance by dxgkrnl)
     NTSTATUS StopDeviceAndReleasePostDisplayOwnership(_In_  D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                                       _Out_ DXGK_DISPLAY_INFORMATION*      pDisplayInfo);
+
+    // EVIO_GPU: switch the display to the mode the host requested through EVRP SET_DISPLAY.
+    VOID RequestModeChange(UINT32 width, UINT32 height);
 
     // Must be Non-Paged
     // Call to initialize as part of bugcheck
@@ -391,7 +394,7 @@ private:
     NTSTATUS CheckHardware();
 
     // EVIO_GPU: virtio-gpu 2D helpers
-    struct EvIoGpuHw* GetHw() const { return m_Hw; }
+    struct EvioGpuHw* GetHw() const { return m_Hw; }
     NTSTATUS EvgpuStartHardware();
     VOID EvgpuStopHardware();
 

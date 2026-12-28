@@ -9,11 +9,14 @@
 #include <IOKit/storage/IOMedia.h>
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
+#ifndef EVCORE_NO_GPU
 #include <IOKit/graphics/IOFramebuffer.h>
+#endif
 #include <IOKit/audio/IOAudioDevice.h>
 #include <IOKit/audio/IOAudioEngine.h>
 #include <IOKit/audio/IOAudioStream.h>
 #include <IOKit/audio/IOAudioTypes.h>
+#include <IOKit/hidsystem/IOHIKeyboard.h>
 
 struct EvHalCtx;
 struct HalTable;
@@ -27,28 +30,36 @@ public:
 };
 
 /* virtio-blk: IOService bound to 1af4:1042 publishes an IOBlockStorageDevice nub. */
-class EvIoBlkDriver : public IOService {
-	OSDeclareDefaultStructors(EvIoBlkDriver)
+class EvioBlkDisk;
+
+class EvioBlkDriver : public IOService {
+	OSDeclareDefaultStructors(EvioBlkDriver)
 public:
+	static const int kMaxVolumes = 8;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
-	IOReturn readWrite(bool write, UInt64 block, UInt64 nblks, IOMemoryDescriptor *buffer);
-	IOReturn flush();
+	IOReturn readWrite(bool write, UInt32 volume, UInt64 block, UInt64 nblks, IOMemoryDescriptor *buffer);
+	IOReturn flush(UInt32 volume);
 	UInt64 blockCount() const { return fCapacity; }
 	UInt32 blockSize() const { return fBlockSize; }
 	bool isReadOnly() const { return false; }
+	/* Phase G: hot-added evio volumes (VOLUME_ADD/REMOVE on the evio control plane). */
+	bool addVolume(UInt32 volume, UInt64 sectors, bool readOnly);
+	bool removeVolume(UInt32 volume);
 private:
 	EvHalCtx *fCtx;
 	int fInst;
 	UInt64 fCapacity;
 	UInt32 fBlockSize;
-	IOService *fDisk;
+	EvioBlkDisk *fDisks[kMaxVolumes];
 };
 
-class EvIoBlkDisk : public IOBlockStorageDevice {
-	OSDeclareDefaultStructors(EvIoBlkDisk)
+class EvioBlkDisk : public IOBlockStorageDevice {
+	OSDeclareDefaultStructors(EvioBlkDisk)
 public:
-	bool initWithController(EvIoBlkDriver *controller);
+	bool initWithController(EvioBlkDriver *controller, UInt32 volume = 0,
+	    UInt64 sectors = 0, UInt32 blockSize = 0, bool readOnly = false);
+	UInt64 sectorCount() const { return fSectors; }
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free() APPLE_KEXT_OVERRIDE;
@@ -71,12 +82,17 @@ public:
 	virtual IOReturn reportRemovability(bool *isRemovable) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn reportWriteProtection(bool *isWriteProtected) APPLE_KEXT_OVERRIDE;
 private:
-	EvIoBlkDriver *fController;
+	EvioBlkDriver *fController;
+	UInt32 fVolume;
+	UInt64 fSectors;
+	UInt32 fBlockSize;
+	bool fReadOnly;
 };
 
 /* virtio-net: IOKit Ethernet controller bound to 1af4:1041. */
-class EvIoNetDriver : public IOEthernetController {
-	OSDeclareDefaultStructors(EvIoNetDriver)
+class EvioNetPort;
+class EvioNetDriver : public IOEthernetController {
+	OSDeclareDefaultStructors(EvioNetDriver)
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -91,7 +107,15 @@ public:
 	virtual const OSString *newVendorString() const APPLE_KEXT_OVERRIDE;
 	virtual const OSString *newModelString() const APPLE_KEXT_OVERRIDE;
 	virtual IOOutputQueue *createOutputQueue() APPLE_KEXT_OVERRIDE;
+	/* Phase H: hot-added evio-net ports (PORT_ADD/REMOVE on the evio control plane). */
+	static const int kMaxPorts = 8;
+	bool addPort(UInt32 port, const UInt8 *mac);
+	bool removePort(UInt32 port);
+	int txFrame(const UInt8 *frame, size_t len);
+	void portActiveChanged(int delta);
+	EvHalCtx *ctx() const { return fCtx; }
 private:
+	friend class EvioNetPort;
 	static void pollTimerAction(OSObject *owner, IOTimerEventSource *sender);
 	void pollReceive();
 	EvHalCtx *fCtx;
@@ -101,6 +125,8 @@ private:
 	IOWorkLoop *fWorkLoop;
 	IOTimerEventSource *fTimer;
 	bool fEnabled;
+	int fPortEnabled;
+	EvioNetPort *fPorts[kMaxPorts];
 };
 
 /* virtio-input: native IOHIKeyboard subclass bound to 1af4:1052. */
@@ -122,11 +148,44 @@ public:
 	bool fRunning;
 };
 
-struct EvIoGpuMode { uint16_t width, height; };
+/* One hot-added port on the shared virtio-net controller: a child Ethernet
+ * controller with its own MAC and IONetworkInterface; TX/RX go through the
+ * parent controller core, RX frames are demultiplexed by destination MAC. */
+class EvioNetPort : public IOEthernetController {
+	OSDeclareDefaultStructors(EvioNetPort)
+public:
+	bool initWithParent(EvioNetDriver *parent, UInt32 id, const UInt8 *mac);
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void free() APPLE_KEXT_OVERRIDE;
+	virtual IOReturn enable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn disable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
+	virtual UInt32 outputPacket(mbuf_t m, void *param) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn getHardwareAddress(IOEthernetAddress *addr) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setPromiscuousMode(bool active) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setMulticastMode(bool active) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) APPLE_KEXT_OVERRIDE;
+	virtual const OSString *newVendorString() const APPLE_KEXT_OVERRIDE;
+	virtual const OSString *newModelString() const APPLE_KEXT_OVERRIDE;
+	virtual IOOutputQueue *createOutputQueue() APPLE_KEXT_OVERRIDE;
+	UInt32 portId() const { return fPortId; }
+	const UInt8 *macBytes() const { return fMAC.bytes; }
+	IONetworkInterface *netInterface() const { return fInterface; }
+	void inputFrame(mbuf_t m);
+private:
+	EvioNetDriver *fParent;
+	UInt32 fPortId;
+	IOEthernetAddress fMAC;
+	IONetworkInterface *fInterface;
+	bool fEnabled;
+};
+
+#ifndef EVCORE_NO_GPU
+struct EvioGpuMode { uint16_t width, height; };
 
 /* virtio-gpu: 2D linear framebuffer bound to 1af4:1050. */
-class EvIoGpu : public IOFramebuffer {
-	OSDeclareDefaultStructors(EvIoGpu)
+class EvioGpu : public IOFramebuffer {
+	OSDeclareDefaultStructors(EvioGpu)
 public:
 	virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -162,15 +221,17 @@ public:
 	virtual void getBoundingRect(IOGBounds **bounds) APPLE_KEXT_OVERRIDE;
 	void flushTick(void);
 	void vblTick(void);
+	uint32_t displayWidth(void) const { return fWidth; }
+	uint32_t displayHeight(void) const { return fHeight; }
 	/* Re-create the 2D resource at width x height and switch scanout 0 to it.
 	 * Called from setDisplayMode() and from the host-driven RPC SET_DISPLAY. */
 	int resizeDisplay(uint32_t width, uint32_t height);
 	void applyExternalResize(uint32_t width, uint32_t height);
-	static void publishModes(EvIoGpu *gpu);
+	static void publishModes(EvioGpu *gpu);
 private:
 	EvHalCtx *fCtx;
 	uint32_t fWidth, fHeight, fStride;
-	EvIoGpuMode fModes[16];
+	EvioGpuMode fModes[16];
 	uint32_t fModeCount, fModeID;
 	IOFBInterruptProc fVblProc;
 	OSObject *fVblTarget;
@@ -184,7 +245,7 @@ private:
 	uint8_t *fBandDirty;
 	uint32_t fBandCount;
 };
-
+#endif /* EVCORE_NO_GPU */
 
 /* virtio-snd: IOAudioDevice/IOAudioEngine bound to 1af4:1059. */
 class EvAudioEngine : public IOAudioEngine {

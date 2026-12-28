@@ -908,7 +908,7 @@ run_device(struct HalCtx *c, const pci_info *info)
 			r.name, r.has_key, (unsigned long long)r.feats,
 			r.pass ? "PASS" : "FAIL");
 	} else if (type == 16) {
-		struct EvIoGpuTest r;
+		struct EvioGpuTest r;
 		ev_gpu_selftest(&sHal, &bars, &r);
 		report("gpu disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
 			r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
@@ -1027,7 +1027,7 @@ run_all(void)
 
 /* ---- real virtio-blk block device (legacy disk device) ---- */
 
-#define EVIO_BLK_PREFIX "disk/virtual/evio_blk/"
+#define EVIO_BLK_PREFIX "disk/virtual/evio-blk/"
 static const char *sBlkNames[EVIO_BLK_MAX + 1];
 static int sBlkInst[EVIO_BLK_MAX];
 static uint64 sBlkCap[EVIO_BLK_MAX];
@@ -1243,16 +1243,16 @@ evio_blk_attach(struct BarMap *bars)
 static struct {
 	int inst;
 	sem_id link_sem;
-} sEvIoNet;
-static int sEvIoNetInst = -1;
+} sEvioNet;
+static int sEvioNetInst = -1;
 
 static status_t
 evio_net_open(const char *name, uint32 flags, void **cookie)
 {
 	(void)name; (void)flags;
-	if (sEvIoNetInst < 0)
+	if (sEvioNetInst < 0)
 		return B_ENTRY_NOT_FOUND;
-	*cookie = &sEvIoNet;
+	*cookie = &sEvioNet;
 	return B_OK;
 }
 
@@ -1274,12 +1274,12 @@ static status_t
 evio_net_read(void *cookie, off_t pos, void *buf, size_t *len)
 {
 	(void)cookie; (void)pos;
-	if (sEvIoNetInst < 0)
+	if (sEvioNetInst < 0)
 		return B_BAD_VALUE;
 	uint8 frame[2048];
 	int n;
 	for (;;) {
-		n = virtio_net_rx_inst(sEvIoNetInst, frame, sizeof(frame));
+		n = virtio_net_rx_inst(sEvioNetInst, frame, sizeof(frame));
 		if (n > 0)
 			break;
 		snooze(2000);
@@ -1295,7 +1295,7 @@ static status_t
 evio_net_write(void *cookie, off_t pos, const void *buf, size_t *len)
 {
 	(void)cookie; (void)pos;
-	if (sEvIoNetInst < 0)
+	if (sEvioNetInst < 0)
 		return B_BAD_VALUE;
 	uint8 frame[2048];
 	size_t n = *len;
@@ -1303,7 +1303,7 @@ evio_net_write(void *cookie, off_t pos, const void *buf, size_t *len)
 		return B_BAD_VALUE;
 	if (user_memcpy(frame, buf, n) != B_OK)
 		return B_BAD_ADDRESS;
-	int rc = virtio_net_tx_inst(sEvIoNetInst, frame, n);
+	int rc = virtio_net_tx_inst(sEvioNetInst, frame, n);
 	if (rc < 0)
 		return B_IO_ERROR;
 	return B_OK;
@@ -1318,7 +1318,7 @@ evio_net_control(void *cookie, uint32 op, void *buf, size_t len)
 		return B_OK;
 	case ETHER_GETADDR: {
 		uint8 mac[6];
-		if (virtio_net_mac_inst(sEvIoNetInst, mac) != 0 ||
+		if (virtio_net_mac_inst(sEvioNetInst, mac) != 0 ||
 		    (mac[0] == 0 && mac[1] == 0 && mac[2] == 0 &&
 		     mac[3] == 0 && mac[4] == 0 && mac[5] == 0)) {
 			mac[0] = 0x52; mac[1] = 0x54; mac[2] = 0x00;
@@ -1337,13 +1337,13 @@ evio_net_control(void *cookie, uint32 op, void *buf, size_t len)
 		return user_memcpy(buf, &fs, sizeof(fs));
 	}
 	case ETHER_SET_LINK_STATE_SEM:
-		if (user_memcpy(&sEvIoNet.link_sem, buf, sizeof(sem_id)) != B_OK)
+		if (user_memcpy(&sEvioNet.link_sem, buf, sizeof(sem_id)) != B_OK)
 			return B_BAD_ADDRESS;
 		return B_OK;
 	case ETHER_GET_LINK_STATE: {
 		ether_link_state_t st;
 		st.media = IFM_ETHER | IFM_1000_T | IFM_FULL_DUPLEX;
-		if (virtio_net_link_up_inst(sEvIoNetInst))
+		if (virtio_net_link_up_inst(sEvioNetInst))
 			st.media |= IFM_ACTIVE;
 		st.quality = 1000;
 		st.speed = 1000000000ULL;
@@ -1371,7 +1371,7 @@ static device_hooks sNetHooks = {
 static int
 evio_net_attach(struct BarMap *bars)
 {
-	if (sEvIoNetInst >= 0)
+	if (sEvioNetInst >= 0)
 		return 0;
 	int inst = virtio_net_alloc_inst();
 	if (inst < 0)
@@ -1381,9 +1381,9 @@ evio_net_attach(struct BarMap *bars)
 		virtio_net_free_inst(inst);
 		return -1;
 	}
-	sEvIoNetInst = inst;
-	sEvIoNet.inst = inst;
-	sEvIoNet.link_sem = -1;
+	sEvioNetInst = inst;
+	sEvioNet.inst = inst;
+	sEvioNet.link_sem = -1;
 	uint8 mac[6];
 	if (virtio_net_mac_inst(inst, mac) != 0 ||
 	    (mac[0] == 0 && mac[1] == 0 && mac[2] == 0 &&
@@ -1995,7 +1995,7 @@ publish_devices(void)
 {
 	int n = 1;
 	sDeviceNames[0] = EVCORE_DEVICE_NAME;
-	if (sEvIoNetInst >= 0)
+	if (sEvioNetInst >= 0)
 		sDeviceNames[n++] = "net/evio-net";
 	if (sEvSndPresent)
 		sDeviceNames[n++] = "audio/hmulti/evcore/0";
@@ -2010,7 +2010,7 @@ find_device(const char *name)
 {
 	if (strcmp(name, EVCORE_DEVICE_NAME) == 0)
 		return &sHooks;
-	if (sEvIoNetInst >= 0 && strcmp(name, "net/evio-net") == 0)
+	if (sEvioNetInst >= 0 && strcmp(name, "net/evio-net") == 0)
 		return &sNetHooks;
 	if (sEvSndPresent && strcmp(name, "audio/hmulti/evcore/0") == 0)
 		return &sSndHooks;

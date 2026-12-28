@@ -1517,7 +1517,7 @@ evio_net_detach(struct evcore_softc *sc)
 
 	sc->net_stop = 1;
 	for (i = 0; i < 200 && !sc->net_done && sc->net_td != NULL; i++)
-		tsleep(sc, 0, "evio_netw", 1);
+		tsleep(sc, 0, "evio-netw", 1);
 	if (sc->net_if != NULL) {
 		ether_ifdetach(sc->net_if);
 		if_free(sc->net_if);
@@ -2328,7 +2328,7 @@ evcore_attach(device_t dev)
 		return 0;
 	}
 	if (pci_get_device(dev) == 0x1050) {
-		struct EvIoGpuTest t;
+		struct EvioGpuTest t;
 
 		ev_gpu_selftest(&sc->hal, &bars, &t);
 		if (t.init_rc != 0) {

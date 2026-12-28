@@ -2551,7 +2551,7 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		return;
 	}
 	if (PCI_PRODUCT(pa->pa_id) == 0x1050) {
-		struct EvIoGpuTest t;
+		struct EvioGpuTest t;
 
 		ev_gpu_selftest(&sc->hal, &bars, &t);
 		if (t.init_rc != 0) {
