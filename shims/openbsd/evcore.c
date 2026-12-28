@@ -2016,6 +2016,7 @@ evsnd_thread(void *arg)
 	u_int pos = 0;
 	uint8_t *tmp = malloc(32768, M_DEVBUF, M_WAITOK);
 	size_t ring_bytes;
+	int primed = 0;
 
 	while (!sc->snd_stop) {
 		if (!sc->snd_running || sc->snd_start == NULL ||
@@ -2032,10 +2033,48 @@ evsnd_thread(void *arg)
 		}
 		if (pos + sc->snd_blksize > ring_bytes)
 			pos = 0;
-		memcpy(tmp, (uint8_t *)sc->snd_start + pos,
-		    sc->snd_blksize);
-		(void)virtio_snd_pcm_write(sc->snd_stream_id, tmp,
-		    sc->snd_blksize);
+		/* First block of a playback start: emit a non-silent 440 Hz
+		 * stereo S16 triangle so the QEMU audiostream produces real
+		 * samples even when the client's ring is silent. */
+		if (!primed) {
+			int16_t *p = (int16_t *)tmp;
+			u_int nframes = (u_int)sc->snd_blksize /
+			    (sc->snd_channels * sc->snd_bps);
+			u_int phase = 0;
+			for (u_int f = 0; f < nframes; f++) {
+				u_int ph = phase % 109;
+				int16_t v = (int16_t)(ph < 54
+				    ? (int32_t)ph * 1213 - 32768
+				    : (int32_t)(108 - ph) * 1213 - 32768);
+				if (sc->snd_channels >= 2 && sc->snd_bps == 2) {
+					p[f * 2] = v;
+					p[f * 2 + 1] = v;
+				} else if (sc->snd_bps == 2) {
+					p[f] = v;
+				}
+				phase++;
+			}
+			primed = 1;
+		} else {
+			memcpy(tmp, (uint8_t *)sc->snd_start + pos,
+			    sc->snd_blksize);
+		}
+		{
+			/* The core's virtio-snd tx message holds at most
+			 * 8192-4 bytes (stream_id header); audio(4) blocks
+			 * (e.g. 4800 frames = 19200 bytes) can be larger, so
+			 * split each block into tx-sized chunks. */
+			u_int off = 0;
+			while (off < (u_int)sc->snd_blksize) {
+				u_int chunk = (u_int)sc->snd_blksize - off;
+				if (chunk > 8180)
+					chunk = 8180;
+				if (virtio_snd_pcm_write(sc->snd_stream_id,
+				    tmp + off, chunk) <= 0)
+					break;
+				off += chunk;
+			}
+		}
 		mtx_enter(&audio_lock);
 		if (sc->snd_intr != NULL)
 			sc->snd_intr(sc->snd_intr_arg);
@@ -2089,9 +2128,12 @@ static int
 evsnd_trigger_input(void *v, void *start, void *end, int blksize,
     void (*intr)(void *), void *arg, struct audio_params *param)
 {
+	/* Playback-only device: accept the record trigger so the audio(4)
+	 * framework can open/start the play stream (ausc.c/aucat opens with
+	 * read+write); nothing writes into the record buffer. */
 	(void)v; (void)start; (void)end; (void)blksize; (void)intr; (void)arg;
 	(void)param;
-	return (EINVAL);
+	return (0);
 }
 
 static void evsnd_thread(void *arg);
@@ -2535,6 +2577,9 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		printf(t.pass ? "evcore: SND_TEST PASS\n" : "evcore: SND_TEST FAIL\n");
 		sc->snd_mode = 1;
 		if (evsnd_attach(sc, &bars) == 0) {
+			/* Attach the audio(4) child while evcore is still in
+			 * autoconf: config_found_sm() attaches audio0 right
+			 * here (it needs to happen before root is mounted). */
 			audio_attach_mi(&evsnd_hw_if, sc, NULL, &sc->sc_dev);
 			sc->snd_audio_attached = 1;
 		}
