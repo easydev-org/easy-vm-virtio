@@ -1952,6 +1952,266 @@ impl Balloon {
     }
 }
 
+/* ---- native Redox audio scheme (/scheme/audio) on virtio-snd ---- */
+
+/// Native Redox audio device: registers the OS-visible `audio` scheme (the same
+/// v2 scheme interface that `audiod` exposes for Redox audio clients) backed by
+/// the shared core's virtio-snd driver.  Supports the `/scheme/audio` PCM stream
+/// (S16LE stereo 48 kHz, raw i16 pairs) and `/scheme/audio/volume`.
+#[derive(Clone, Copy)]
+struct SndDev {
+    bus: u8,
+    dev: u8,
+    func: u8,
+    stream_id: u32,
+}
+
+fn register_native_snd(devs: &[PciDev]) -> Option<SndDev> {
+    let dev = devs.iter().copied().find(|d| d.device_id == 0x1059)?;
+    let ctx = Box::new(HalCtx { bus: dev.bus, dev: dev.dev, func: dev.func });
+    let ctx_ptr = Box::into_raw(ctx);
+    let c = unsafe { &*ctx_ptr };
+    let hal: &'static HalTable = Box::leak(Box::new(make_hal(ctx_ptr)));
+    let mut bars = BarMap::default();
+    if !map_bars(c, &dev, &mut bars) {
+        eprintln!("evcore-redox: snd BAR map failed");
+        return None;
+    }
+    let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
+    unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
+    let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+        virtio_core::snd_dev::virtio_snd_init_pci(hal as *const HalTable, &bars)
+    });
+    if rc != 0 {
+        eprintln!("evcore-redox: virtio-snd init failed rc={}", rc);
+        unsafe { drop(Box::from_raw(ctx_ptr)); }
+        return None;
+    }
+    let (mut jacks, mut streams, mut chmaps, mut controls) = (0u32, 0u32, 0u32, 0u32);
+    with_core(dev.bus, dev.dev, dev.func, || unsafe {
+        virtio_core::snd_dev::virtio_snd_counts(&mut jacks, &mut streams, &mut chmaps, &mut controls)
+    });
+    let mut stream_id = 0u32;
+    let mut found = false;
+    for i in 0..streams.min(8) {
+        let mut d = 0u8;
+        let mut pf = 0u32;
+        let mut fm = 0u64;
+        let mut rt = 0u64;
+        let mut cmin = 0u8;
+        let mut cmax = 0u8;
+        let got = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+            virtio_core::snd_dev::virtio_snd_pcm_info(i, &mut d, &mut pf, &mut fm, &mut rt, &mut cmin, &mut cmax)
+        });
+        if got == 0 && d == 0 {
+            stream_id = i;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        with_core(dev.bus, dev.dev, dev.func, || unsafe { virtio_core::snd_dev::virtio_snd_shutdown() });
+        eprintln!("evcore-redox: virtio-snd has no playback stream");
+        return None;
+    }
+    let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+        virtio_core::snd_dev::virtio_snd_pcm_setup(stream_id, 32768, 1920, 2, 5 /* S16LE */, 7 /* 48000 */)
+    });
+    if rc != 0 {
+        eprintln!("evcore-redox: virtio-snd pcm_setup failed rc={}", rc);
+        with_core(dev.bus, dev.dev, dev.func, || unsafe { virtio_core::snd_dev::virtio_snd_shutdown() });
+        return None;
+    }
+    let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+        virtio_core::snd_dev::virtio_snd_pcm_start(stream_id, 1)
+    });
+    if rc != 0 {
+        eprintln!("evcore-redox: virtio-snd pcm_start failed rc={}", rc);
+        with_core(dev.bus, dev.dev, dev.func, || unsafe { virtio_core::snd_dev::virtio_snd_shutdown() });
+        return None;
+    }
+    eprintln!("evcore-redox: virtio-snd registered as native Redox /scheme/audio (stream={} 48kHz stereo S16LE)", stream_id);
+    Some(SndDev { bus: dev.bus, dev: dev.dev, func: dev.func, stream_id })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AudioHandle {
+    Stream,
+    Volume,
+}
+
+fn serve_audio(fd: i32, d: SndDev) {
+    let mut handles: std::collections::BTreeMap<usize, AudioHandle> = std::collections::BTreeMap::new();
+    let mut next_id: usize = 1;
+    let mut volume: i32 = 50;
+    let mut total_bytes = 0u64;
+    loop {
+        let mut req = Sqe::default();
+        if !read_sqe(fd, false, &mut req) {
+            continue;
+        }
+        let op = req.opcode;
+        let a0 = req.args[0] as usize;
+        let a1 = req.args[1];
+        let a2 = req.args[2] as usize;
+        let a3 = req.args[3];
+        match op {
+            OP_OPEN => {
+                let path = match sqe_path(&req) {
+                    Some(p) => p,
+                    None => { reply(fd, &req, Err(ERR_EINVAL), 0); continue; }
+                };
+                let p = path.trim_matches('/');
+                let kind = if p.is_empty() {
+                    AudioHandle::Stream
+                } else if p == "volume" {
+                    AudioHandle::Volume
+                } else {
+                    reply(fd, &req, Err(ERR_ENOENT), 0);
+                    continue;
+                };
+                let id = next_id;
+                next_id += 1;
+                handles.insert(id, kind);
+                reply(fd, &req, Ok(id), NEWFD_POSITIONED);
+            }
+            OP_CLOSE => {
+                handles.remove(&a0);
+                reply(fd, &req, Ok(0), 0);
+            }
+            OP_READ => {
+                match handles.get(&a0) {
+                    Some(AudioHandle::Volume) => {
+                        let text = format!("{}", volume);
+                        let off = a3 as usize;
+                        let bytes = text.as_bytes();
+                        let src = bytes.get(off..).unwrap_or(&[]);
+                        let n = src.len().min(a2);
+                        let r = copy_to_user(a1, &src[..n]).map(|_| n);
+                        reply(fd, &req, r, 0);
+                    }
+                    Some(AudioHandle::Stream) => reply(fd, &req, Err(ERR_EBADF), 0),
+                    None => reply(fd, &req, Err(ERR_EBADF), 0),
+                }
+            }
+            OP_WRITE => {
+                match handles.get(&a0) {
+                    Some(AudioHandle::Stream) => {
+                        if a1 == 0 || a2 == 0 {
+                            reply(fd, &req, Err(ERR_EINVAL), 0);
+                            continue;
+                        }
+                        let src = unsafe { core::slice::from_raw_parts(a1 as *const u8, a2) };
+                        let mut done = 0usize;
+                        let mut err = false;
+                        while done < a2 {
+                            let chunk = (a2 - done).min(8184);
+                            let rc = with_core(d.bus, d.dev, d.func, || unsafe {
+                                virtio_core::snd_dev::virtio_snd_pcm_write(d.stream_id, src.as_ptr().add(done), chunk)
+                            });
+                            if rc <= 0 {
+                                err = true;
+                                break;
+                            }
+                            done += rc as usize;
+                        }
+                        if done > 0 {
+                            total_bytes += done as u64;
+                            if total_bytes <= 32768 || (total_bytes & 0x7fff) < 4096 {
+                                eprintln!("evcore-redox: audio write {} bytes (total={} rc={})", done, total_bytes, if err { -5 } else { 0 });
+                            }
+                        }
+                        let r = if done > 0 { Ok(done) } else if err { Err(ERR_EIO) } else { Ok(0) };
+                        reply(fd, &req, r, 0);
+                    }
+                    Some(AudioHandle::Volume) => {
+                        let data = if a1 != 0 && a2 > 0 {
+                            unsafe { core::slice::from_raw_parts(a1 as *const u8, a2) }
+                        } else { &[] };
+                        if let Ok(text) = core::str::from_utf8(data) {
+                            if let Ok(v) = text.trim().parse::<i32>() {
+                                if (0..=100).contains(&v) {
+                                    volume = v;
+                                    reply(fd, &req, Ok(a2), 0);
+                                    continue;
+                                }
+                            }
+                        }
+                        reply(fd, &req, Err(ERR_EINVAL), 0);
+                    }
+                    None => reply(fd, &req, Err(ERR_EBADF), 0),
+                }
+            }
+            OP_FSIZE => match handles.get(&a0) {
+                Some(AudioHandle::Stream) => reply(fd, &req, Err(ERR_ESPIPE), 0),
+                Some(AudioHandle::Volume) => reply(fd, &req, Ok(format!("{}", volume).len()), 0),
+                None => reply(fd, &req, Err(ERR_EBADF), 0),
+            },
+            OP_FSTAT => {
+                let r = match handles.get(&a0) {
+                    Some(AudioHandle::Stream) => fill_stat(a1, a2 as u64, MODE_FILE | 0o666, 0, 0),
+                    Some(AudioHandle::Volume) => fill_stat(a1, a2 as u64, MODE_FILE | 0o666, format!("{}", volume).len() as u64, 0),
+                    None => Err(ERR_EBADF),
+                };
+                reply(fd, &req, r, 0);
+            }
+            OP_FSTATVFS => {
+                if a1 == 0 || a2 < core::mem::size_of::<RStatVfs>() {
+                    reply(fd, &req, Err(ERR_EINVAL), 0);
+                } else {
+                    let v = RStatVfs { f_bsize: 4096, f_blocks: 0, f_bfree: 0, f_bavail: 0 };
+                    unsafe { core::ptr::write(a1 as *mut RStatVfs, v) };
+                    reply(fd, &req, Ok(0), 0);
+                }
+            }
+            OP_FPATH => {
+                let suffix = match handles.get(&a0) {
+                    Some(AudioHandle::Stream) => "",
+                    Some(AudioHandle::Volume) => "volume",
+                    None => { reply(fd, &req, Err(ERR_EBADF), 0); continue; }
+                };
+                let full = format!("audio:{}", suffix);
+                let bytes = full.as_bytes();
+                let n = bytes.len().min(a2);
+                let r = copy_to_user(a1, &bytes[..n]).map(|_| n);
+                reply(fd, &req, r, 0);
+            }
+            OP_FCNTL => reply(fd, &req, Ok(0), 0),
+            OP_FEVENT => reply(fd, &req, Ok(0), 0),
+            OP_FSYNC => {
+                let r = with_core(d.bus, d.dev, d.func, || unsafe {
+                    virtio_core::snd_dev::virtio_snd_pcm_start(d.stream_id, 0)
+                });
+                let r2 = with_core(d.bus, d.dev, d.func, || unsafe {
+                    virtio_core::snd_dev::virtio_snd_pcm_start(d.stream_id, 1)
+                });
+                reply(fd, &req, if r == 0 && r2 == 0 { Ok(0) } else { Err(ERR_EIO) }, 0);
+            }
+            OP_FTRUNCATE => reply(fd, &req, Ok(0), 0),
+            OP_FUTIMENS => reply(fd, &req, Ok(0), 0),
+            OP_DUP => reply(fd, &req, Err(ERR_EINVAL), 0),
+            OP_CANCEL => {}
+            _ => reply(fd, &req, Err(ERR_ENOSYS), 0),
+        }
+    }
+}
+
+fn start_snd_scheme(snd: Option<SndDev>) {
+    if let Some(d) = snd {
+        let fd = open_scheme("audio", false);
+        if fd >= 0 {
+            eprintln!("evcore-redox: registered native /scheme/audio");
+            std::thread::spawn(move || {
+                acquire_ioport_rights();
+                serve_audio(fd, d);
+            });
+        } else {
+            eprintln!("evcore-redox: failed to register audio scheme (errno {})",
+                std::io::Error::last_os_error());
+        }
+    }
+}
+
 fn start_schemes(blk: Option<BlkCfg>, net: Option<NetCfg>) {
     if let Some(b) = blk {
         let fd = open_scheme("disk.evio-blk", false);
@@ -2028,6 +2288,8 @@ fn main() {
                 let _ = register_native_rng(&devs);
                 let mut input = register_native_input(&devs);
                 let mut balloon = register_native_balloon(&devs);
+                let snd = register_native_snd(&devs);
+                start_snd_scheme(snd);
                 let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal_for_native());
                 start_schemes(blk_cfg, net_cfg);
                 let mut prod_fd = -1;
@@ -2115,6 +2377,8 @@ fn main() {
     }
     let _ = register_native_rng(&devs);
     let mut balloon = register_native_balloon(&devs);
+    let snd = register_native_snd(&devs);
+    start_snd_scheme(snd);
     let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal);
     start_schemes(blk_cfg, net_cfg);
     let mut balloon_tick = 0u32;
