@@ -148,12 +148,19 @@ public:
 	const UInt8 *macBytes() const { return fMAC.bytes; }
 	IONetworkInterface *netInterface() const { return fInterface; }
 	void inputFrame(mbuf_t m);
+	/* Attach the IONetworkInterface once the parent has BSD attach (IONetworkStack
+	 * is ready by then) and report the BSD name once IONetworkStack has named it. */
+	bool ensureInterface();
+	void reportIfnetOnce();
+	static void nameTimerAction(OSObject *owner, IOTimerEventSource *sender);
 private:
 	EvioNetDriver *fParent;
 	UInt32 fPortId;
 	IOEthernetAddress fMAC;
 	IONetworkInterface *fInterface;
+	IOTimerEventSource *fNameTimer;
 	bool fEnabled;
+	bool fReportedName;
 };
 
 #ifndef EVCORE_NO_GPU

@@ -1653,9 +1653,22 @@ void EvioNetDriver::pollTimerAction(OSObject *owner, IOTimerEventSource *sender)
 {
 	EvioNetDriver *self = OSDynamicCast(EvioNetDriver, owner);
 	if (!self) return;
+	for (int i = 1; i < EvioNetDriver::kMaxPorts; i++)
+		if (self->fPorts[i]) {
+			self->fPorts[i]->ensureInterface();
+			self->fPorts[i]->reportIfnetOnce();
+		}
 	self->pollReceive();
 	if ((self->fEnabled || self->fPortEnabled > 0) && sender)
 		sender->setTimeoutMS(5);
+	else if (sender) {
+		bool pending = false;
+		for (int i = 1; i < EvioNetDriver::kMaxPorts; i++)
+			if (self->fPorts[i] && !self->fPorts[i]->netInterface())
+				pending = true;
+		if (pending)
+			sender->setTimeoutMS(50);
+	}
 }
 
 void EvioNetDriver::pollReceive()
@@ -1737,6 +1750,11 @@ bool EvioNetDriver::addPort(UInt32 port, const UInt8 *mac)
 	 * to a BSD ifnet (the parent does the same in its start). */
 	p->registerService();
 	fPorts[port] = p;
+	/* Arm the poll timer so ensureInterface() can attach the port interface as soon
+	 * as the parent (en0) finishes its BSD attach; the timer otherwise only runs
+	 * while an interface is enabled. */
+	if (fTimer)
+		fTimer->setTimeoutMS(5);
 	ev_report("evio-net: PORT_ADD id=%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
 	    (unsigned)port, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 	return true;
@@ -1829,7 +1847,9 @@ bool EvioNetPort::initWithParent(EvioNetDriver *parent, UInt32 id, const UInt8 *
 	memset(fMAC.bytes, 0, sizeof(fMAC.bytes));
 	memcpy(fMAC.bytes, mac, 6);
 	fInterface = NULL;
+	fNameTimer = NULL;
 	fEnabled = false;
+	fReportedName = false;
 	char nm[32];
 	snprintf(nm, sizeof(nm), "evio-net-port%u", (unsigned)id);
 	setName(nm);
@@ -1853,17 +1873,42 @@ bool EvioNetPort::start(IOService *provider)
 	}
 	if (medium) medium->release();
 	if (dict) dict->release();
-	if (!attachInterface((IONetworkInterface **)&fInterface, true)) {
-		ev_report("evio-net: port%u attachInterface failed\n", (unsigned)fPortId);
-		return false;
-	}
+	/* The parent interface (en0) attaches to BSD only once IONetworkStack has
+	 * started; publishing the port interface earlier would be missed by the
+	 * stack. ensureInterface() runs from the parent poll timer until the parent
+	 * is attached, then attaches this port interface. */
 	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, getCurrentMedium());
-	registerService();
+	/* Poll for the BSD interface name (set asynchronously by IONetworkStack after
+	 * attachToDataLinkLayer) and report it once, independent of interface up. */
+	IOWorkLoop *wl = fParent ? fParent->getWorkLoop() : NULL;
+	if (wl) {
+		fNameTimer = IOTimerEventSource::timerEventSource(this, &EvioNetPort::nameTimerAction);
+		if (fNameTimer && wl->addEventSource(fNameTimer) == kIOReturnSuccess)
+			fNameTimer->setTimeoutMS(100);
+	}
 	return true;
+}
+
+void EvioNetPort::nameTimerAction(OSObject *owner, IOTimerEventSource *sender)
+{
+	EvioNetPort *self = OSDynamicCast(EvioNetPort, owner);
+	if (!self)
+		return;
+	self->reportIfnetOnce();
+	if (!self->fReportedName && sender)
+		sender->setTimeoutMS(100);
 }
 
 void EvioNetPort::stop(IOService *provider)
 {
+	if (fNameTimer) {
+		fNameTimer->cancelTimeout();
+		IOWorkLoop *wl = fParent ? fParent->getWorkLoop() : NULL;
+		if (wl)
+			wl->removeEventSource(fNameTimer);
+		fNameTimer->release();
+		fNameTimer = NULL;
+	}
 	if (fInterface) {
 		detachInterface(fInterface, true);
 		fInterface->release();
@@ -1939,6 +1984,38 @@ IOReturn EvioNetPort::setMulticastList(IOEthernetAddress *addrs, UInt32 count)
 const OSString *EvioNetPort::newVendorString() const { return OSString::withCString("Easy Hypervisor"); }
 const OSString *EvioNetPort::newModelString() const { return OSString::withCString("evio-net"); }
 IOOutputQueue *EvioNetPort::createOutputQueue() { return NULL; }
+
+bool EvioNetPort::ensureInterface()
+{
+	if (fInterface)
+		return true;
+	if (!fParent || !fParent->fInterface)
+		return false;
+	ifnet_t parentIf = fParent->fInterface->getIfnet();
+	if (!parentIf)
+		return false;
+	if (!attachInterface((IONetworkInterface **)&fInterface, true)) {
+		ev_report("evio-net: port%u attachInterface failed\n", (unsigned)fPortId);
+		return false;
+	}
+	ev_report("evio-net: port%u interface attached\n", (unsigned)fPortId);
+	registerService();
+	if (fNameTimer)
+		fNameTimer->setTimeoutMS(100);
+	return true;
+}
+
+void EvioNetPort::reportIfnetOnce()
+{
+	if (fReportedName || !fInterface)
+		return;
+	OSObject *o = fInterface->getProperty("BSD Name");
+	OSString *nm = OSDynamicCast(OSString, o);
+	if (!nm)
+		return;
+	fReportedName = true;
+	ev_report("evio-net: PORT_UP id=%u if=%s\n", (unsigned)fPortId, nm->getCStringNoCopy());
+}
 
 void EvioNetPort::inputFrame(mbuf_t m)
 {
