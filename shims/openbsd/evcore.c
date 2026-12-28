@@ -2415,14 +2415,15 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		cmd |= PCI_COMMAND_INTERRUPT_DISABLE;
 		pci_conf_write(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG, cmd);
 		if (pci_get_capability(pa->pa_pc, pa->pa_tag, PCI_CAP_MSIX, &moff, NULL)) {
-			pcireg_t ctl = pci_conf_read(pa->pa_pc, pa->pa_tag, moff + 2);
-			ctl |= 0x00004000; ctl &= ~0x00008000;
-			pci_conf_write(pa->pa_pc, pa->pa_tag, moff + 2, ctl);
+			pcireg_t ctl = pci_conf_read(pa->pa_pc, pa->pa_tag, moff & ~3);
+			ctl |= 0x00004000 << ((moff & 3) * 8);
+			ctl &= ~(0x00008000 << ((moff & 3) * 8));
+			pci_conf_write(pa->pa_pc, pa->pa_tag, moff & ~3, ctl);
 		}
 		if (pci_get_capability(pa->pa_pc, pa->pa_tag, PCI_CAP_MSI, &moff, NULL)) {
-			pcireg_t ctl = pci_conf_read(pa->pa_pc, pa->pa_tag, moff + 2);
-			ctl &= ~0x0001;
-			pci_conf_write(pa->pa_pc, pa->pa_tag, moff + 2, ctl);
+			pcireg_t ctl = pci_conf_read(pa->pa_pc, pa->pa_tag, moff & ~3);
+			ctl &= ~(0x0001 << ((moff & 3) * 8));
+			pci_conf_write(pa->pa_pc, pa->pa_tag, moff & ~3, ctl);
 		}
 	}
 
