@@ -740,6 +740,35 @@ static int32_t d_proc_spawn(void *c, const uint8_t *shell, size_t shell_len,
 	int slot = -1;
 	for (int i = 0; i < 16; i++)
 		if (!sProcs[i].used) { slot = i; break; }
+	if (slot < 0) {
+		/* Reclaim a slot whose process already finished (reported or killed): the
+		 * host only polls until exited and sends KILL on timeout, and a killed
+		 * process never writes its rc file, so also test liveness via proc_find. */
+		for (int i = 0; i < 16; i++) {
+			if (!sProcs[i].used)
+				continue;
+			if (sProcs[i].reaped) { slot = i; break; }
+			char rb[8];
+			int32_t rn = d_read_file(nullptr, (const uint8_t *)sProcs[i].rc_path,
+			    strlen(sProcs[i].rc_path), 0, (uint8_t *)rb, 1);
+			if (rn > 0) { slot = i; break; }
+			char pb[32];
+			int32_t pn = d_read_file(nullptr, (const uint8_t *)sProcs[i].pid_path,
+			    strlen(sProcs[i].pid_path), 0, (uint8_t *)pb, sizeof(pb) - 1);
+			if (pn > 0) {
+				pb[pn] = 0;
+				int pidv = 0;
+				for (char *q = pb; *q >= 0x30 && *q <= 0x39; q++)
+					pidv = pidv * 10 + (*q - 0x30);
+				if (pidv > 1) {
+					proc_t pr = proc_find(pidv);
+					if (pr)
+						proc_rele(pr);
+					else { slot = i; break; }
+				}
+			}
+		}
+	}
 	if (slot < 0)
 		return -12;
 	uint32_t seq = ++sSpawnSeq;
