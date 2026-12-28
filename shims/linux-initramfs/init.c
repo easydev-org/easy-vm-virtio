@@ -943,6 +943,17 @@ int main(void) {
                             const char *gw = "GUEST-SHMEM-E2E-PAYLOAD-0123456789";
                             memcpy(win + 0x1000, gw, strlen(gw) + 1);
                             int nrc = evio_shmem_notify(0x1000, (uint64_t)strlen(gw) + 1);
+                            {
+                                /* Phase I: batch doorbell - 3 NOTIFY messages in one queue notify. */
+                                uint32_t bops[3] = {1u, 1u, 1u};
+                                uint64_t boff[3] = {0x1000u, 0x1100u, 0x1200u};
+                                uint64_t blen[3] = {64u, 64u, 64u};
+                                int brc = evio_shmem_notify_batch(bops, boff, blen, 3);
+                                char lb[96]; char *qb = lb;
+                                qb = app(qb, "SHIM: shmem_e2e batch_notify rc=");
+                                qb = fmt_u64(qb, (unsigned long long)(brc < 0 ? 0 : brc));
+                                qb = app(qb, "\n"); *qb = 0; console_write(lb);
+                            }
                             if (memcmp(win + 0x1000, gw, strlen(gw)) != 0)
                                 console_write("SHIM: shmem_e2e WARNING: readback mismatch\n");
                             else

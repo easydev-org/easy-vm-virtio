@@ -22,6 +22,8 @@ pub enum ShmemTransportCfg {
 }
 
 const Q_SIZE: u16 = 16;
+/// Phase I: maximum doorbell messages coalesced into one queue notify round-trip.
+pub const MAX_BATCH: usize = 8;
 
 struct ShmemState {
     hal: HalPtr,
@@ -87,7 +89,7 @@ impl ShmemState {
             q
         };
         self.q = Some(q);
-        let Some(mb) = (unsafe { self.hal.dma_alloc(MSG_LEN, 64) }) else {
+        let Some(mb) = (unsafe { self.hal.dma_alloc(MAX_BATCH * MSG_LEN, 64) }) else {
             return false;
         };
         self.msg_buf = Some(mb);
@@ -95,27 +97,67 @@ impl ShmemState {
     }
 
     fn submit(&mut self, msg: &ShmemMsg) -> i32 {
-        let Some(mb) = self.msg_buf else { return -19 };
-        let Some(q) = self.q.as_mut() else { return -19 };
-        let enc = msg.encode();
-        unsafe {
-            core::ptr::copy_nonoverlapping(enc.as_ptr(), mb.virt, MSG_LEN);
-            self.hal.dma_sync_for_device(&mb);
+        self.submit_batch(core::slice::from_ref(msg))
+    }
+
+    /// Phase I: batch doorbell. Post up to `MAX_BATCH` messages and ring the queue ONCE so the
+    /// host drains all of them in a single notify round-trip. Returns 0 when all messages were
+    /// acknowledged, or the first negative error.
+    fn submit_batch(&mut self, msgs: &[ShmemMsg]) -> i32 {
+        if msgs.is_empty() {
+            return 0;
         }
-        let Some(head) = q.alloc_desc() else { return -16 };
-        q.set_desc(head, mb.dma, MSG_LEN as u32, 0, u16::MAX);
-        unsafe { q.publish(&self.hal, head) };
+        if msgs.len() > MAX_BATCH {
+            return -22;
+        }
+        let Some(mb) = self.msg_buf else { return -19 };
+        if self.q.is_none() {
+            return -19;
+        }
+        // The single DMA msg_buf holds MAX_BATCH contiguous messages.
+        let need = msgs.len() * MSG_LEN;
+        if mb.len < need {
+            return -12;
+        }
+        for (i, msg) in msgs.iter().enumerate() {
+            let enc = msg.encode();
+            unsafe {
+                core::ptr::copy_nonoverlapping(enc.as_ptr(), mb.virt.add(i * MSG_LEN), MSG_LEN);
+            }
+        }
+        unsafe { self.hal.dma_sync_for_device(&mb) };
+        let mut heads = [0u16; MAX_BATCH];
+        let mut posted = 0usize;
+        for (i, _) in msgs.iter().enumerate() {
+            let Some(head) = self.q.as_mut().and_then(|q| q.alloc_desc()) else { break };
+            let Some(q) = self.q.as_mut() else { break };
+            q.set_desc(head, mb.dma + (i * MSG_LEN) as u64, MSG_LEN as u32, 0, u16::MAX);
+            heads[i] = head;
+            posted += 1;
+        }
+        if posted == 0 {
+            return -16;
+        }
+        // Publish all descriptors, then a single notify.
+        if let Some(q) = self.q.as_mut() {
+            unsafe {
+                for h in heads.iter().take(posted) {
+                    q.publish(&self.hal, *h);
+                }
+            }
+        }
         if let Some(t) = transport(&self.hal, &self.cfg) {
             t.notify(0);
         }
+        let mut done = 0usize;
         let mut spins = 0u32;
-        loop {
+        while done < posted {
             if let Some((id, _)) = self.q.as_mut().and_then(|q| q.pop_used(&self.hal)) {
                 if let Some(q) = self.q.as_mut() {
                     q.free_chain(id as u16);
                 }
-                self.notify_count = self.notify_count.wrapping_add(1);
-                return 0;
+                done += 1;
+                continue;
             }
             spins += 1;
             if spins > 5_000_000 {
@@ -123,6 +165,8 @@ impl ShmemState {
             }
             self.hal.delay_us(50);
         }
+        self.notify_count = self.notify_count.wrapping_add(posted as u32);
+        if posted == msgs.len() { 0 } else { -16 }
     }
 }
 
@@ -190,6 +234,30 @@ pub unsafe extern "C" fn evio_shmem_size() -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn evio_shmem_notify(offset: u64, len: u64) -> i32 {
     with_dev(|d| d.submit(&ShmemMsg { op: OP_NOTIFY, flags: 0, offset, len })).unwrap_or(-1)
+}
+
+/// C ABI: submit up to `MAX_BATCH` doorbell messages in one batch (one queue notify).
+/// `ops`/`offsets`/`lens` are arrays of `count` entries. Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_notify_batch(
+    ops: *const u32,
+    offsets: *const u64,
+    lens: *const u64,
+    count: usize,
+) -> i32 {
+    if ops.is_null() || offsets.is_null() || lens.is_null() || count == 0 || count > MAX_BATCH {
+        return -22;
+    }
+    let mut msgs = [ShmemMsg { op: 0, flags: 0, offset: 0, len: 0 }; MAX_BATCH];
+    for i in 0..count {
+        msgs[i] = ShmemMsg {
+            op: *ops.add(i),
+            flags: 0,
+            offset: *offsets.add(i),
+            len: *lens.add(i),
+        };
+    }
+    with_dev(|d| d.submit_batch(&msgs[..count])).unwrap_or(-1)
 }
 
 /// C ABI: ask the host to sync a file-backed window.

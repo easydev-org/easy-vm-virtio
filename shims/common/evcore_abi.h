@@ -190,6 +190,8 @@ extern uint64_t evio_shmem_features(void);
 extern uint64_t evio_shmem_base(void);
 extern uint64_t evio_shmem_size(void);
 extern int32_t evio_shmem_notify(uint64_t offset, uint64_t len);
+extern int32_t evio_shmem_notify_batch(const uint32_t *ops, const uint64_t *offsets,
+    const uint64_t *lens, size_t count);
 extern int32_t evio_shmem_sync(void);
 extern void evio_shmem_shutdown(void);
 extern int32_t evio_shmem_win_init(uint8_t *buf, size_t len, uint32_t ring_entries,
