@@ -8,3 +8,4 @@
 /needed.txt
 /used.txt
 /virtio_core_kmod.o
+/kernel_syms.sorted

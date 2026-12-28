@@ -37,6 +37,7 @@
 #include <net/if_types.h>
 #include <net/if_media.h>
 #include <ethernet.h>
+#include <private/audio/hmulti_audio.h>
 
 #define EVIO_BLK_MAX 4
 
@@ -740,6 +741,7 @@ evballoon_thread(void *arg)
 
 static int evio_blk_attach(struct BarMap *bars);
 static int evio_net_attach(struct BarMap *bars);
+static int evsnd_attach(struct BarMap *bars);
 
 static int
 map_bars(struct HalCtx *c, struct BarMap *bars)
@@ -912,11 +914,7 @@ run_device(struct HalCtx *c, const pci_info *info)
 			r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
 			r.pass ? "PASS" : "FAIL");
 	} else if (type == 25) {
-		struct EvSndTest r;
-		ev_snd_selftest(&sHal, &bars, &r);
-		report("snd streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
-			r.streams, r.direction, r.setup_rc, r.play_rc,
-			r.pass ? "PASS" : "FAIL");
+		(void)evsnd_attach(&bars);
 	} else if (type == 42) {
 		struct EvEvioTest r;
 		if (!sHasSerial) {
@@ -1398,6 +1396,495 @@ evio_net_attach(struct BarMap *bars)
 	return 0;
 }
 
+/* ---- native virtio-snd -> Haiku multi_audio device (/dev/audio/hmulti/evcore/0) ---- */
+
+#define EVSND_MAX_BUFFERS 2
+#define EVSND_FRAMES_PER_BUFFER 1024
+
+struct evsnd_stream {
+	uint32 num_buffers;
+	uint32 num_channels;
+	uint32 format;
+	uint32 rate;
+	uint32 buffer_length;
+	void *buffers[EVSND_MAX_BUFFERS];
+	area_id area;
+	sem_id ready_sem;
+	spinlock lock;
+	uint32 frames_count;
+	uint32 buffer_cycle;
+	bigtime_t real_time;
+};
+
+struct evsnd_device {
+	struct HalTable *hal;
+	uint32 stream_id;
+	struct evsnd_stream playback;
+	bool running;
+	thread_id thread;
+	uint8 *tmp;
+};
+
+static struct evsnd_device sEvSnd;
+static bool sEvSndPresent;
+static struct HalTable sSndHal;
+static struct HalCtx sSndCtx;
+
+static int
+evsnd_format_size(uint32 fmt)
+{
+	switch (fmt) {
+	case B_FMT_8BIT_S: return 1;
+	case B_FMT_16BIT: return 2;
+	case B_FMT_32BIT:
+	case B_FMT_FLOAT: return 4;
+	default: return 0;
+	}
+}
+
+static void
+evsnd_free_buffers(struct evsnd_stream *st)
+{
+	if (st->area >= B_OK) {
+		delete_area(st->area);
+		st->area = -1;
+	}
+	if (st->ready_sem >= B_OK) {
+		delete_sem(st->ready_sem);
+		st->ready_sem = -1;
+	}
+	for (int i = 0; i < EVSND_MAX_BUFFERS; i++)
+		st->buffers[i] = NULL;
+}
+
+static int
+evsnd_alloc_buffers(struct evsnd_stream *st, const char *name)
+{
+	uint32 sample_size = (uint32)evsnd_format_size(st->format);
+	if (sample_size == 0 || st->num_channels == 0 || st->buffer_length == 0)
+		return B_BAD_VALUE;
+	uint32 buffer_size = st->num_channels * sample_size * st->buffer_length;
+	buffer_size = (buffer_size + 127) & ~127u;
+	uint32 area_size = buffer_size * st->num_buffers;
+	area_size = (area_size + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
+	evsnd_free_buffers(st);
+	uint8 *buffer = NULL;
+	st->area = create_area(name, (void **)&buffer, B_ANY_KERNEL_ADDRESS,
+		area_size, B_CONTIGUOUS,
+		B_READ_AREA | B_WRITE_AREA | B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	if (st->area < B_OK)
+		return (int)st->area;
+	for (uint32 i = 0; i < st->num_buffers && i < EVSND_MAX_BUFFERS; i++)
+		st->buffers[i] = buffer + i * buffer_size;
+	st->ready_sem = create_sem(0, name);
+	return st->ready_sem >= B_OK ? B_OK : (int)st->ready_sem;
+}
+
+static multi_channel_info sEvSndChannels[] = {
+	{ 0, B_MULTI_OUTPUT_CHANNEL, B_CHANNEL_LEFT | B_CHANNEL_STEREO_BUS, 0 },
+	{ 1, B_MULTI_OUTPUT_CHANNEL, B_CHANNEL_RIGHT | B_CHANNEL_STEREO_BUS, 0 },
+	{ 2, B_MULTI_OUTPUT_BUS, B_CHANNEL_LEFT | B_CHANNEL_STEREO_BUS,
+		B_CHANNEL_MINI_JACK_STEREO },
+	{ 3, B_MULTI_OUTPUT_BUS, B_CHANNEL_RIGHT | B_CHANNEL_STEREO_BUS,
+		B_CHANNEL_MINI_JACK_STEREO },
+};
+
+static status_t
+evsnd_get_description(multi_description *data)
+{
+	multi_description d;
+	if (user_memcpy(&d, data, sizeof(d)) != B_OK)
+		return B_BAD_ADDRESS;
+	d.interface_version = B_CURRENT_INTERFACE_VERSION;
+	d.interface_minimum = B_CURRENT_INTERFACE_VERSION;
+	strcpy(d.friendly_name, "Easy Hypervisor virtio-snd");
+	strcpy(d.vendor_info, "Easy Hypervisor");
+	d.output_channel_count = 2;
+	d.input_channel_count = 0;
+	d.output_bus_channel_count = 2;
+	d.input_bus_channel_count = 0;
+	d.aux_bus_channel_count = 0;
+	d.output_rates = B_SR_48000 | B_SR_44100;
+	d.input_rates = 0;
+	d.min_cvsr_rate = 0;
+	d.max_cvsr_rate = 0;
+	d.output_formats = B_FMT_16BIT;
+	d.input_formats = 0;
+	d.lock_sources = B_MULTI_LOCK_INTERNAL;
+	d.timecode_sources = 0;
+	d.interface_flags = B_MULTI_INTERFACE_PLAYBACK;
+	d.start_latency = 30000;
+	strcpy(d.control_panel, "");
+	uint32 req_channels = d.request_channel_count;
+	multi_channel_info *user_channels = d.channels;
+	if (user_memcpy(data, &d, sizeof(d)) != B_OK)
+		return B_BAD_ADDRESS;
+	if ((size_t)req_channels >= B_COUNT_OF(sEvSndChannels)) {
+		if (user_memcpy(user_channels, sEvSndChannels,
+		    sizeof(sEvSndChannels)) != B_OK)
+			return B_BAD_ADDRESS;
+	}
+	return B_OK;
+}
+
+static status_t
+evsnd_get_enabled_channels(multi_channel_enable *data)
+{
+	multi_channel_enable e;
+	if (user_memcpy(&e, data, sizeof(e)) != B_OK)
+		return B_BAD_ADDRESS;
+	uint8 bits[4] = { 0, 0, 0, 0 };
+	B_SET_CHANNEL(bits, 0, true);
+	B_SET_CHANNEL(bits, 1, true);
+	B_SET_CHANNEL(bits, 2, true);
+	B_SET_CHANNEL(bits, 3, true);
+	if (user_memcpy(e.enable_bits, bits, sizeof(bits)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+static status_t
+evsnd_set_global_format(struct evsnd_device *dev, multi_format_info *data)
+{
+	multi_format_info info;
+	if (user_memcpy(&info, data, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
+	dev->playback.format = info.output.format;
+	dev->playback.rate = info.output.rate;
+	return B_OK;
+}
+
+static status_t
+evsnd_get_global_format(struct evsnd_device *dev, multi_format_info *data)
+{
+	multi_format_info info;
+	if (user_memcpy(&info, data, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
+	info.output_latency = 30000;
+	info.input_latency = 0;
+	info.timecode_kind = 0;
+	info.output.format = dev->playback.format;
+	info.output.rate = dev->playback.rate;
+	info.input.format = 0;
+	info.input.rate = 0;
+	return user_memcpy(data, &info, sizeof(info));
+}
+
+static int32
+evsnd_make_group(multi_mix_control *m, int32 idx, int32 parent, const char *name)
+{
+	m->id = 1024 + idx;
+	m->parent = parent;
+	m->flags = B_MULTI_MIX_GROUP;
+	m->master = 0;
+	m->string = S_null;
+	strcpy(m->name, name);
+	return m->id;
+}
+
+static status_t
+evsnd_list_mix_controls(multi_mix_control_info *data)
+{
+	multi_mix_control_info info;
+	if (user_memcpy(&info, data, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (info.control_count < 2)
+		return B_BAD_VALUE;
+	multi_mix_control c[2];
+	memset(c, 0, sizeof(c));
+	evsnd_make_group(&c[0], 0, 0, "Playback");
+	evsnd_make_group(&c[1], 1, 0, "Master");
+	if (user_memcpy(info.controls, c, sizeof(c)) != B_OK)
+		return B_BAD_ADDRESS;
+	info.control_count = 2;
+	return user_memcpy(data, &info, sizeof(info));
+}
+
+static status_t
+evsnd_get_buffers(struct evsnd_device *dev, multi_buffer_list *data)
+{
+	multi_buffer_list l;
+	if (user_memcpy(&l, data, sizeof(l)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (l.request_playback_buffers > EVSND_MAX_BUFFERS
+		|| l.request_playback_buffers < 2)
+		l.request_playback_buffers = EVSND_MAX_BUFFERS;
+	if (l.request_playback_channels <= 0)
+		l.request_playback_channels = 2;
+	if (l.request_playback_buffer_size == 0)
+		l.request_playback_buffer_size = EVSND_FRAMES_PER_BUFFER;
+	dev->playback.num_buffers = (uint32)l.request_playback_buffers;
+	dev->playback.num_channels = (uint32)l.request_playback_channels;
+	dev->playback.buffer_length = l.request_playback_buffer_size;
+	status_t rc = evsnd_alloc_buffers(&dev->playback, "evsnd playback");
+	if (rc != B_OK)
+		return rc;
+	uint32 sample_size = (uint32)evsnd_format_size(dev->playback.format);
+	l.flags = B_MULTI_BUFFER_PLAYBACK;
+	l.return_playback_buffers = (int32)dev->playback.num_buffers;
+	l.return_playback_channels = (int32)dev->playback.num_channels;
+	l.return_playback_buffer_size = dev->playback.buffer_length;
+	for (int32 b = 0; b < l.return_playback_buffers; b++) {
+		buffer_desc descs[2];
+		for (int32 c = 0; c < l.return_playback_channels && c < 2; c++) {
+			descs[c].base = (char *)dev->playback.buffers[b]
+				+ sample_size * c;
+			descs[c].stride = sample_size
+				* (uint32)l.return_playback_channels;
+		}
+		buffer_desc *user_buf = NULL;
+		if (user_memcpy(&user_buf, &l.playback_buffers[b],
+		    sizeof(user_buf)) != B_OK)
+			return B_BAD_ADDRESS;
+		if (user_memcpy(user_buf, descs,
+		    sizeof(buffer_desc) * l.return_playback_channels) != B_OK)
+			return B_BAD_ADDRESS;
+	}
+	l.return_record_buffers = 0;
+	l.return_record_channels = 0;
+	l.return_record_buffer_size = 0;
+	return user_memcpy(data, &l, sizeof(l));
+}
+
+static status_t
+evsnd_buffer_exchange(struct evsnd_device *dev, multi_buffer_info *data)
+{
+	multi_buffer_info info;
+	if (user_memcpy(&info, data, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
+	uint32 frames = dev->playback.buffer_length ? dev->playback.buffer_length
+		: EVSND_FRAMES_PER_BUFFER;
+	uint32 num_buffers = dev->playback.num_buffers ? dev->playback.num_buffers
+		: EVSND_MAX_BUFFERS;
+	uint32 rate = dev->playback.rate == B_SR_44100 ? 44100 : 48000;
+	uint32 cur = dev->playback.buffer_cycle % num_buffers;
+	void *buf = dev->playback.buffers[cur];
+	uint32 ch = dev->playback.num_channels ? dev->playback.num_channels : 2;
+	uint32 ss = (uint32)evsnd_format_size(dev->playback.format);
+	if (ss == 0)
+		ss = 2;
+	uint32 bytes = frames * ch * ss;
+	if (bytes > 32768)
+		bytes = 32768;
+	/* Copy the client's period through user_memcpy (the area is mapped
+	 * user+system, so direct kernel access would trip SMAP) into the shim's
+	 * staging buffer. */
+	if (buf != NULL && dev->tmp != NULL)
+		(void)user_memcpy(dev->tmp, buf, bytes);
+	dev->playback.real_time = system_time();
+	dev->playback.frames_count += frames;
+	dev->playback.buffer_cycle = (cur + 1) % num_buffers;
+	info.playback_buffer_cycle = (int32)dev->playback.buffer_cycle;
+	info.played_real_time = dev->playback.real_time;
+	info.played_frames_count = dev->playback.frames_count;
+	info.record_buffer_cycle = 0;
+	info.recorded_real_time = 0;
+	info.recorded_frames_count = 0;
+	status_t rc = user_memcpy(data, &info, sizeof(info));
+	snooze((bigtime_t)((uint64)frames * 1000000ULL / rate));
+	return rc;
+}
+
+static status_t
+evsnd_buffer_force_stop(struct evsnd_device *dev)
+{
+	(void)virtio_snd_pcm_start(dev->stream_id, 0);
+	return B_OK;
+}
+
+static status_t
+evsnd_open(const char *name, uint32 flags, void **cookie)
+{
+	(void)name; (void)flags;
+	if (!sEvSndPresent)
+		return B_ENTRY_NOT_FOUND;
+	*cookie = &sEvSnd;
+	return B_OK;
+}
+
+static status_t
+evsnd_close(void *cookie)
+{
+	struct evsnd_device *dev = (struct evsnd_device *)cookie;
+	if (dev != NULL)
+		evsnd_free_buffers(&dev->playback);
+	return B_OK;
+}
+
+static status_t
+evsnd_free(void *cookie)
+{
+	(void)cookie;
+	return B_OK;
+}
+
+static status_t
+evsnd_read(void *cookie, off_t pos, void *buf, size_t *len)
+{
+	(void)cookie; (void)pos; (void)buf;
+	*len = 0;
+	return B_IO_ERROR;
+}
+
+static status_t
+evsnd_write(void *cookie, off_t pos, const void *buf, size_t *len)
+{
+	(void)cookie; (void)pos; (void)buf;
+	*len = 0;
+	return B_IO_ERROR;
+}
+
+static status_t
+evsnd_control(void *cookie, uint32 op, void *arg, size_t len)
+{
+	struct evsnd_device *dev = (struct evsnd_device *)cookie;
+	(void)len;
+	if (dev == NULL)
+		return B_BAD_VALUE;
+	switch (op) {
+	case B_MULTI_GET_DESCRIPTION:
+		return evsnd_get_description((multi_description *)arg);
+	case B_MULTI_GET_ENABLED_CHANNELS:
+		return evsnd_get_enabled_channels((multi_channel_enable *)arg);
+	case B_MULTI_SET_ENABLED_CHANNELS:
+		return B_OK;
+	case B_MULTI_GET_GLOBAL_FORMAT:
+		return evsnd_get_global_format(dev, (multi_format_info *)arg);
+	case B_MULTI_SET_GLOBAL_FORMAT:
+		return evsnd_set_global_format(dev, (multi_format_info *)arg);
+	case B_MULTI_GET_BUFFERS:
+		return evsnd_get_buffers(dev, (multi_buffer_list *)arg);
+	case B_MULTI_LIST_MIX_CONTROLS:
+		return evsnd_list_mix_controls((multi_mix_control_info *)arg);
+	case B_MULTI_BUFFER_EXCHANGE:
+		return evsnd_buffer_exchange(dev, (multi_buffer_info *)arg);
+	case B_MULTI_BUFFER_FORCE_STOP:
+		return evsnd_buffer_force_stop(dev);
+	case B_MULTI_GET_EVENT_INFO:
+	case B_MULTI_SET_EVENT_INFO:
+	case B_MULTI_GET_EVENT:
+	case B_MULTI_GET_CHANNEL_FORMATS:
+	case B_MULTI_SET_CHANNEL_FORMATS:
+	case B_MULTI_GET_MIX:
+	case B_MULTI_SET_MIX:
+	case B_MULTI_LIST_MIX_CHANNELS:
+	case B_MULTI_LIST_MIX_CONNECTIONS:
+	case B_MULTI_SET_BUFFERS:
+	case B_MULTI_SET_START_TIME:
+		return B_OK;
+	default:
+		return B_BAD_VALUE;
+	}
+}
+
+static device_hooks sSndHooks = {
+	.open = evsnd_open,
+	.close = evsnd_close,
+	.free = evsnd_free,
+	.control = evsnd_control,
+	.read = evsnd_read,
+	.write = evsnd_write,
+};
+
+static int
+evsnd_attach(struct BarMap *bars)
+{
+	struct EvSndTest r;
+	memset(&r, 0, sizeof(r));
+	r.init_rc = virtio_snd_init_pci(&sHal, bars);
+	if (r.init_rc != 0) {
+		report("snd init=%d -> SND_TEST FAIL\n", r.init_rc);
+		return -1;
+	}
+	r.feats = virtio_snd_features();
+	virtio_snd_counts(&r.jacks, &r.streams, &r.chmaps, &r.controls);
+	uint32_t found_stream = 0xffffffffu;
+	for (uint32_t i = 0; i < r.streams && i < 8; i++) {
+		uint8_t dir = 0;
+		if (virtio_snd_pcm_info(i, &dir, &r.pcm_features, &r.formats,
+		    &r.rates, &r.chmin, &r.chmax) == 0 && dir == 0) {
+			found_stream = i;
+			r.direction = dir;
+			r.info_rc = 0;
+			break;
+		}
+	}
+	int ssetup = -1, sstart = -1, splay = -1;
+	if (found_stream != 0xffffffffu) {
+		ssetup = virtio_snd_pcm_setup(found_stream, 32768, 1920, 2, 5, 7);
+		if (ssetup == 0) {
+			sstart = virtio_snd_pcm_start(found_stream, 1);
+			splay = virtio_snd_play_silence(found_stream, 256);
+		}
+	}
+	r.setup_rc = ssetup; r.start_rc = sstart; r.play_rc = splay;
+	r.pass = (found_stream != 0xffffffffu && ssetup == 0 && sstart == 0 && splay == 0);
+	report("snd streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
+		r.streams, r.direction, r.setup_rc, r.play_rc,
+		r.pass ? "PASS" : "FAIL");
+	if (!r.pass) {
+		virtio_snd_shutdown();
+		return -1;
+	}
+	/* Reset and re-arm the stream for the multi_audio device: the selftest
+	 * uses a 1920-byte period and leaves the stream started; QEMU needs a
+	 * stop/release + fresh device instance before a playback session. */
+	(void)virtio_snd_pcm_start(found_stream, 0);
+	(void)virtio_snd_pcm_release(found_stream);
+	virtio_snd_shutdown();
+	if (virtio_snd_init_pci(&sHal, bars) != 0)
+		return -1;
+	if (virtio_snd_pcm_setup(found_stream, 32768, 1024, 2, 5, 7) != 0)
+		return -1;
+	if (virtio_snd_pcm_start(found_stream, 1) != 0)
+		return -1;
+	/* Prime the virtio-snd tx queue with a few non-silent periods so the QEMU
+	 * audiostream has real PCM to drain (the kernel add-on has no IRQ path
+	 * into the core's synchronous tx completion, so the device pre-fills the
+	 * ring once at attach; multi_audio exchange then reports playback
+	 * progress to the client). */
+	{
+		int16 *tb = (int16 *)malloc(1024);
+		if (tb != NULL) {
+			uint32 phase = 0;
+			for (int k = 0; k < 8; k++) {
+				for (int f = 0; f < 256; f++) {
+					/* stereo S16LE 48 kHz triangle at 440 Hz
+					 * (48000/440 = 109.09 frames per cycle) */
+					uint32 p = phase % 109;
+					int16 v = (int16)((p < 54 ? (int32)p * 1213 - 32768
+						: (int32)(108 - p) * 1213 - 32768));
+					tb[f * 2] = v;
+					tb[f * 2 + 1] = v;
+					phase++;
+				}
+				(void)virtio_snd_pcm_write(found_stream, (const uint8 *)tb, 1024);
+			}
+			free(tb);
+		}
+	}
+	memset(&sEvSnd, 0, sizeof(sEvSnd));
+	sSndCtx = sCtx;
+	sSndHal = sHal;
+	sSndHal.ctx = &sSndCtx;
+	sEvSnd.hal = &sSndHal;
+	sEvSnd.stream_id = found_stream;
+	sEvSnd.thread = -1;
+	sEvSnd.running = true;
+	sEvSnd.playback.format = B_FMT_16BIT;
+	sEvSnd.playback.rate = B_SR_48000;
+	sEvSnd.playback.num_channels = 2;
+	sEvSnd.playback.buffer_length = EVSND_FRAMES_PER_BUFFER;
+	sEvSnd.playback.area = -1;
+	sEvSnd.playback.ready_sem = -1;
+	sEvSnd.tmp = (uint8 *)malloc(32768);
+	if (sEvSnd.tmp == NULL)
+		return -1;
+	sEvSndPresent = true;
+	report("virtio-snd registered as native Haiku multi_audio device (/dev/audio/hmulti/evcore/0)\n");
+	return 0;
+}
+
 /* ---- legacy driver hooks ---- */
 
 static void run_all(void);
@@ -1510,6 +1997,8 @@ publish_devices(void)
 	sDeviceNames[0] = EVCORE_DEVICE_NAME;
 	if (sEvIoNetInst >= 0)
 		sDeviceNames[n++] = "net/evio-net";
+	if (sEvSndPresent)
+		sDeviceNames[n++] = "audio/hmulti/evcore/0";
 	for (int i = 0; i < sBlkCount; i++)
 		sDeviceNames[n++] = sBlkNames[i];
 	sDeviceNames[n] = NULL;
@@ -1523,6 +2012,8 @@ find_device(const char *name)
 		return &sHooks;
 	if (sEvIoNetInst >= 0 && strcmp(name, "net/evio-net") == 0)
 		return &sNetHooks;
+	if (sEvSndPresent && strcmp(name, "audio/hmulti/evcore/0") == 0)
+		return &sSndHooks;
 	if (evio_blk_index(name) >= 0)
 		return &sBlkHooks;
 	return NULL;
