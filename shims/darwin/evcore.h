@@ -85,6 +85,7 @@ private:
 };
 
 /* virtio-net: IOKit Ethernet controller bound to 1af4:1041. */
+class EvioNetPort;
 class EvioNetDriver : public IOEthernetController {
 	OSDeclareDefaultStructors(EvioNetDriver)
 public:
@@ -101,7 +102,15 @@ public:
 	virtual const OSString *newVendorString() const APPLE_KEXT_OVERRIDE;
 	virtual const OSString *newModelString() const APPLE_KEXT_OVERRIDE;
 	virtual IOOutputQueue *createOutputQueue() APPLE_KEXT_OVERRIDE;
+	/* Phase H: hot-added evio-net ports (PORT_ADD/REMOVE on the evio control plane). */
+	static const int kMaxPorts = 8;
+	bool addPort(UInt32 port, const UInt8 *mac);
+	bool removePort(UInt32 port);
+	int txFrame(const UInt8 *frame, size_t len);
+	void portActiveChanged(int delta);
+	EvHalCtx *ctx() const { return fCtx; }
 private:
+	friend class EvioNetPort;
 	static void pollTimerAction(OSObject *owner, IOTimerEventSource *sender);
 	void pollReceive();
 	EvHalCtx *fCtx;
@@ -110,6 +119,40 @@ private:
 	IOEthernetInterface *fInterface;
 	IOWorkLoop *fWorkLoop;
 	IOTimerEventSource *fTimer;
+	bool fEnabled;
+	int fPortEnabled;
+	EvioNetPort *fPorts[kMaxPorts];
+};
+
+/* One hot-added port on the shared virtio-net controller: a child Ethernet
+ * controller with its own MAC and IONetworkInterface; TX/RX go through the
+ * parent controller core, RX frames are demultiplexed by destination MAC. */
+class EvioNetPort : public IOEthernetController {
+	OSDeclareDefaultStructors(EvioNetPort)
+public:
+	bool initWithParent(EvioNetDriver *parent, UInt32 id, const UInt8 *mac);
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void free() APPLE_KEXT_OVERRIDE;
+	virtual IOReturn enable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn disable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
+	virtual UInt32 outputPacket(mbuf_t m, void *param) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn getHardwareAddress(IOEthernetAddress *addr) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setPromiscuousMode(bool active) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setMulticastMode(bool active) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) APPLE_KEXT_OVERRIDE;
+	virtual const OSString *newVendorString() const APPLE_KEXT_OVERRIDE;
+	virtual const OSString *newModelString() const APPLE_KEXT_OVERRIDE;
+	virtual IOOutputQueue *createOutputQueue() APPLE_KEXT_OVERRIDE;
+	UInt32 portId() const { return fPortId; }
+	const UInt8 *macBytes() const { return fMAC.bytes; }
+	IONetworkInterface *netInterface() const { return fInterface; }
+	void inputFrame(mbuf_t m);
+private:
+	EvioNetDriver *fParent;
+	UInt32 fPortId;
+	IOEthernetAddress fMAC;
+	IONetworkInterface *fInterface;
 	bool fEnabled;
 };
 

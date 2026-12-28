@@ -971,6 +971,7 @@ static void d_ctrl_get_display(uint32_t *width, uint32_t *height)
 }
 
 static EvioBlkDriver *sBlkDriver;
+static EvioNetDriver *sNetDriver;
 
 /* Phase G: evio control-plane VOLUME_ADD/REMOVE callback. */
 static int32_t d_ctrl_volume(uint32_t volume, uint64_t sectors, uint8_t read_only, uint8_t add)
@@ -986,6 +987,23 @@ static int32_t d_ctrl_volume(uint32_t volume, uint64_t sectors, uint8_t read_onl
 		return drv->addVolume(volume, sectors, read_only != 0) ? 0 : -12;
 	}
 	return drv->removeVolume(volume) ? 0 : -2;
+}
+
+/* Phase H: evio control-plane PORT_ADD/REMOVE callback. Creates/removes a child
+ * EvioNetPort on the shared virtio-net controller (port 0 is the default NIC). */
+static int32_t d_ctrl_port(uint32_t port, const uint8_t *mac, uint8_t add)
+{
+	EvioNetDriver *drv = sNetDriver;
+	if (!drv)
+		return -19;
+	if (port == 0 || port >= (uint32_t)EvioNetDriver::kMaxPorts)
+		return -22;
+	if (add) {
+		if (!mac)
+			return -22;
+		return drv->addPort(port, mac) ? 0 : -12;
+	}
+	return drv->removePort(port) ? 0 : -2;
 }
 
 struct FileOpsTable sRpcOps = {
@@ -1117,7 +1135,7 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 						ev_report("evrp: evio-channel rpc_init=%d\n", (int)rrc);
 					}
 					int32_t crc = evio_ctrl_init(d_ctrl_set_display, d_ctrl_get_display);
-					evio_ctrl_set_hotplug(d_ctrl_volume, NULL);
+					evio_ctrl_set_hotplug(d_ctrl_volume, d_ctrl_port);
 					ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
 					    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
 				}
@@ -1498,6 +1516,9 @@ bool EvioNetDriver::start(IOService *provider)
 	fInst = -1;
 	fInterface = NULL;
 	fEnabled = false;
+	fPortEnabled = 0;
+	for (int i = 0; i < kMaxPorts; i++)
+		fPorts[i] = NULL;
 	struct BarMap bars;
 	memset(&bars, 0, sizeof(bars));
 	if (ev_dev_on(fCtx, &bars, 0x1041) != 0) {
@@ -1547,6 +1568,7 @@ bool EvioNetDriver::start(IOService *provider)
 		fWorkLoop->addEventSource(fTimer);
 	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, getCurrentMedium());
 	registerService();
+	sNetDriver = this;
 	ev_report("evio-net%d: mac=%02x:%02x:%02x:%02x:%02x:%02x\n", fInst,
 	    fMAC.bytes[0], fMAC.bytes[1], fMAC.bytes[2], fMAC.bytes[3], fMAC.bytes[4], fMAC.bytes[5]);
 	return true;
@@ -1554,6 +1576,15 @@ bool EvioNetDriver::start(IOService *provider)
 
 void EvioNetDriver::stop(IOService *provider)
 {
+	if (sNetDriver == this)
+		sNetDriver = NULL;
+	for (int i = 1; i < kMaxPorts; i++) {
+		if (fPorts[i]) {
+			fPorts[i]->terminate();
+			fPorts[i]->release();
+			fPorts[i] = NULL;
+		}
+	}
 	if (fTimer) {
 		fTimer->cancelTimeout();
 		if (fWorkLoop)
@@ -1594,7 +1625,7 @@ void EvioNetDriver::pollTimerAction(OSObject *owner, IOTimerEventSource *sender)
 	EvioNetDriver *self = OSDynamicCast(EvioNetDriver, owner);
 	if (!self) return;
 	self->pollReceive();
-	if (self->fEnabled && sender)
+	if ((self->fEnabled || self->fPortEnabled > 0) && sender)
 		sender->setTimeoutMS(5);
 }
 
@@ -1615,12 +1646,82 @@ void EvioNetDriver::pollReceive()
 			mbuf_pkthdr_setlen(m, (size_t)n);
 			mbuf_setlen(m, (size_t)n);
 		}
-		if (fInterface)
+		EvioNetPort *dstPort = NULL;
+		if (n >= 6) {
+			for (int i = 1; i < kMaxPorts; i++) {
+				if (fPorts[i] && memcmp(fPorts[i]->macBytes(), frame, 6) == 0) {
+					dstPort = fPorts[i];
+					break;
+				}
+			}
+		}
+		if (dstPort) {
+			dstPort->inputFrame(m);
+		} else if (fInterface) {
 			fInterface->inputPacket(m, (UInt32)n, IONetworkInterface::kInputOptionQueuePacket);
-		got = true;
+			got = true;
+		}
 	}
 	if (got && fInterface)
 		fInterface->flushInputQueue();
+}
+
+int EvioNetDriver::txFrame(const UInt8 *frame, size_t len)
+{
+	if (fInst < 0 || !fCtx)
+		return -19;
+	IORecursiveLockLock(fCtx->lock);
+	int rc = virtio_net_tx_inst(fInst, frame, len);
+	IORecursiveLockUnlock(fCtx->lock);
+	return rc;
+}
+
+void EvioNetDriver::portActiveChanged(int delta)
+{
+	fPortEnabled += delta;
+	if (fPortEnabled < 0)
+		fPortEnabled = 0;
+	if (fTimer) {
+		if (fEnabled || fPortEnabled > 0)
+			fTimer->setTimeoutMS(5);
+		else
+			fTimer->cancelTimeout();
+	}
+}
+
+bool EvioNetDriver::addPort(UInt32 port, const UInt8 *mac)
+{
+	if (port == 0 || port >= (UInt32)kMaxPorts || !mac || fInst < 0)
+		return false;
+	if (fPorts[port])
+		return false;
+	EvioNetPort *p = new EvioNetPort;
+	if (!p || !p->initWithParent(this, port, mac)) {
+		if (p) p->release();
+		return false;
+	}
+	if (!p->attach(this) || !p->start(this)) {
+		p->release();
+		return false;
+	}
+	fPorts[port] = p;
+	ev_report("evio-net: PORT_ADD id=%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    (unsigned)port, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	return true;
+}
+
+bool EvioNetDriver::removePort(UInt32 port)
+{
+	if (port == 0 || port >= (UInt32)kMaxPorts)
+		return false;
+	EvioNetPort *p = fPorts[port];
+	if (!p)
+		return false;
+	fPorts[port] = NULL;
+	p->terminate();
+	p->release();
+	ev_report("evio-net: PORT_REMOVE id=%u\n", (unsigned)port);
+	return true;
 }
 
 IOReturn EvioNetDriver::enable(IONetworkInterface *interface)
@@ -1640,7 +1741,7 @@ IOReturn EvioNetDriver::disable(IONetworkInterface *interface)
 	if (!fEnabled)
 		return kIOReturnSuccess;
 	fEnabled = false;
-	if (fTimer)
+	if (fTimer && fPortEnabled <= 0)
 		fTimer->cancelTimeout();
 	return kIOReturnSuccess;
 }
@@ -1682,6 +1783,139 @@ IOReturn EvioNetDriver::setMulticastList(IOEthernetAddress *addrs, UInt32 count)
 const OSString *EvioNetDriver::newVendorString() const { return OSString::withCString("Easy Hypervisor"); }
 const OSString *EvioNetDriver::newModelString() const { return OSString::withCString("evio-net"); }
 IOOutputQueue *EvioNetDriver::createOutputQueue() { return NULL; }
+
+OSDefineMetaClassAndStructors(EvioNetPort, IOEthernetController)
+
+bool EvioNetPort::initWithParent(EvioNetDriver *parent, UInt32 id, const UInt8 *mac)
+{
+	if (!parent || !mac)
+		return false;
+	if (!init(NULL))
+		return false;
+	fParent = parent;
+	fPortId = id;
+	memset(fMAC.bytes, 0, sizeof(fMAC.bytes));
+	memcpy(fMAC.bytes, mac, 6);
+	fInterface = NULL;
+	fEnabled = false;
+	char nm[32];
+	snprintf(nm, sizeof(nm), "evio-net-port%u", (unsigned)id);
+	setName(nm);
+	return true;
+}
+
+bool EvioNetPort::start(IOService *provider)
+{
+	if (!super::start(provider))
+		return false;
+	if (!fParent || !fParent->ctx()) {
+		super::stop(provider);
+		return false;
+	}
+	OSDictionary *dict = OSDictionary::withCapacity(1);
+	IONetworkMedium *medium = IONetworkMedium::medium(kIOMediumEthernetAuto | kIOMediumOptionFullDuplex,
+	    1000000000ULL);
+	if (dict && medium && IONetworkMedium::addMedium(dict, medium) &&
+	    publishMediumDictionary(dict) && setCurrentMedium(medium)) {
+		// ok
+	}
+	if (medium) medium->release();
+	if (dict) dict->release();
+	if (!attachInterface((IONetworkInterface **)&fInterface, true)) {
+		ev_report("evio-net: port%u attachInterface failed\n", (unsigned)fPortId);
+		return false;
+	}
+	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, getCurrentMedium());
+	registerService();
+	return true;
+}
+
+void EvioNetPort::stop(IOService *provider)
+{
+	if (fInterface) {
+		detachInterface(fInterface, true);
+		fInterface->release();
+		fInterface = NULL;
+	}
+	super::stop(provider);
+}
+
+void EvioNetPort::free()
+{
+	fParent = NULL;
+	super::free();
+}
+
+IOReturn EvioNetPort::enable(IONetworkInterface *interface)
+{
+	(void)interface;
+	if (fEnabled)
+		return kIOReturnSuccess;
+	fEnabled = true;
+	if (fParent)
+		fParent->portActiveChanged(1);
+	return kIOReturnSuccess;
+}
+
+IOReturn EvioNetPort::disable(IONetworkInterface *interface)
+{
+	(void)interface;
+	if (!fEnabled)
+		return kIOReturnSuccess;
+	fEnabled = false;
+	if (fParent)
+		fParent->portActiveChanged(-1);
+	return kIOReturnSuccess;
+}
+
+UInt32 EvioNetPort::outputPacket(mbuf_t m, void *param)
+{
+	(void)param;
+	if (!fParent || !fEnabled) {
+		freePacket(m);
+		return kIOReturnOutputDropped;
+	}
+	size_t pktLen = mbuf_pkthdr_len(m);
+	if (pktLen == 0 || pktLen > 1514) {
+		freePacket(m);
+		return kIOReturnOutputDropped;
+	}
+	uint8_t frame[1518];
+	if (mbuf_copydata(m, 0, pktLen, frame) != 0) {
+		freePacket(m);
+		return kIOReturnOutputDropped;
+	}
+	freePacket(m);
+	int rc = fParent->txFrame(frame, pktLen);
+	return rc < 0 ? kIOReturnOutputDropped : kIOReturnOutputSuccess;
+}
+
+IOReturn EvioNetPort::getHardwareAddress(IOEthernetAddress *addr)
+{
+	if (!addr)
+		return kIOReturnBadArgument;
+	*addr = fMAC;
+	return kIOReturnSuccess;
+}
+IOReturn EvioNetPort::setPromiscuousMode(bool active) { (void)active; return kIOReturnSuccess; }
+IOReturn EvioNetPort::setMulticastMode(bool active) { (void)active; return kIOReturnSuccess; }
+IOReturn EvioNetPort::setMulticastList(IOEthernetAddress *addrs, UInt32 count)
+{
+	(void)addrs; (void)count;
+	return kIOReturnSuccess;
+}
+const OSString *EvioNetPort::newVendorString() const { return OSString::withCString("Easy Hypervisor"); }
+const OSString *EvioNetPort::newModelString() const { return OSString::withCString("evio-net"); }
+IOOutputQueue *EvioNetPort::createOutputQueue() { return NULL; }
+
+void EvioNetPort::inputFrame(mbuf_t m)
+{
+	if (fInterface) {
+		fInterface->inputPacket(m, (UInt32)mbuf_pkthdr_len(m),
+		    IONetworkInterface::kInputOptionQueuePacket);
+		fInterface->flushInputQueue();
+	}
+}
 
 #ifndef EVCORE_NO_GPU
 #undef super
