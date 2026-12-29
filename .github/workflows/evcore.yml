@@ -78,7 +78,8 @@ jobs:
           set -eu
           sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
           sudo apt-get update
-          sudo apt-get install -y build-essential clang lld llvm bmake cpio gcc-mingw-w64-x86-64
+          sudo apt-get install -y build-essential clang lld llvm bmake cpio gcc-mingw-w64-x86-64 \
+            libelf-dev libdw-dev zstd libzstd-dev bc flex bison
           rustup toolchain install nightly --profile minimal --component rust-src
           rustup target add x86_64-pc-windows-gnu --toolchain nightly
           rustup target add x86_64-unknown-redox --toolchain nightly
@@ -104,11 +105,13 @@ jobs:
           curl -fsSL -o haiku-src.tar.gz \
             "https://github.com/haiku/haiku/archive/d82ab10606e61dbd2d41ace9c8108778e9180134.tar.gz"
           tar xzf haiku-src.tar.gz
-          H="$(ls -d haiku-*)/headers"
+          # `haiku-src.tar.gz` also matches haiku-*; pick the extracted source directory only.
+          H="$PWD/$(find . -maxdepth 1 -type d -name 'haiku-*' | head -1)/headers"
+          test -f "$H/os/drivers/Drivers.h" || { echo "Drivers.h missing under $H"; ls "$H" | head; exit 1; }
           gh release download kernels-v1 -R easydev-org/easy-vm-filemod \
             -p 'haiku-haiku-kernel_x86_64' -D . --clobber
           cd "$GITHUB_WORKSPACE/shims/haiku"
-          HAIKU_HEADERS="$GITHUB_WORKSPACE/work/haiku/$H" \
+          HAIKU_HEADERS="$H" \
             KERNEL_BIN="$GITHUB_WORKSPACE/work/haiku/haiku-haiku-kernel_x86_64" ./build.sh
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp evcore "$GITHUB_WORKSPACE/dist/evcore-haiku-amd64"
@@ -129,7 +132,7 @@ jobs:
           RUSTFLAGS="-C linker=rust-lld -C link-arg=-static -C link-arg=-no-pie \
             -C link-arg=$L/crt0.o -C link-arg=$L/crti.o -C link-arg=$L/crtn.o -C link-arg=-L$L" \
             RUSTC_BOOTSTRAP=1 \
-            cargo +nightly build --release --target x86_64-unknown-redox --offline --bin evcore09
+            cargo +nightly build --release --target x86_64-unknown-redox --bin evcore09
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp target/x86_64-unknown-redox/release/evcore09 \
              "$GITHUB_WORKSPACE/dist/evcore-redox09-amd64"
@@ -172,12 +175,36 @@ jobs:
           SRC="$PWD/src/usr/src"
           OBJ="$PWD/obj"
           mkdir -p "$OBJ"
-          # kernel-toolchain builds FreeBSD's own clang/lld/config (slow, ~30 min). The shim only
-          # needs the generated headers and `config`, so build the toolchain once.
+          # Host glue (same as easy-vm-filemod's freebsd-toolchain.py): glibc's
+          # <bits/struct_mutex.h> uses a member named __unused that FreeBSD's cdefs.h turns into
+          # an attribute; a wrapper header undefines it, and g++ 15 needs -fpermissive for the
+          # cross-build headers.
+          LINUX="$SRC/tools/build/cross-build/include/linux"
+          mkdir -p "$LINUX/bits"
+          cat > "$LINUX/bits/struct_mutex.h" <<'EOF_MUTEX'
+          #ifdef __unused
+          #undef __unused
+          #define __easyfsmod_unused_undefd 1
+          #endif
+          #include_next <bits/struct_mutex.h>
+          #ifdef __easyfsmod_unused_undefd
+          #undef __easyfsmod_unused_undefd
+          #define __unused __attribute__((unused))
+          #endif
+          EOF_MUTEX
+          mkdir -p "$PWD/hostcc"
+          printf '#!/bin/sh\nexec gcc "$@"\n' > "$PWD/hostcc/cc"
+          printf '#!/bin/sh\nexec gcc "$@"\n' > "$PWD/hostcc/gcc"
+          printf '#!/bin/sh\nexec g++ -fpermissive "$@"\n' > "$PWD/hostcc/cxx"
+          printf '#!/bin/sh\nexec g++ -fpermissive "$@"\n' > "$PWD/hostcc/g++"
+          chmod +x "$PWD/hostcc/cc" "$PWD/hostcc/gcc" "$PWD/hostcc/cxx" "$PWD/hostcc/g++"
           export TARGET=amd64 TARGET_ARCH=amd64 MAKEOBJDIRPREFIX="$OBJ" KERNCONF=GENERIC LC_ALL=C
-          export PATH="$OBJ/$(ls "$OBJ" 2>/dev/null | head -1)/legacy/bin:$PATH"
+          export CC=cc CXX=cxx
+          export PATH="$PWD/hostcc:$PATH"
           cd "$SRC"
           bmake -j"$(nproc)" kernel-toolchain
+          LEGACY="$(find "$OBJ" -type d -path '*legacy/bin' | head -1)"
+          [ -n "$LEGACY" ] && export PATH="$LEGACY:$PATH"
           bmake -j"$(nproc)" buildkernel KERNCONF=GENERIC NO_MODULES=yes
           KB="$(find "$OBJ" -type d -path '*sys/GENERIC' | head -1)"
           test -n "$KB"

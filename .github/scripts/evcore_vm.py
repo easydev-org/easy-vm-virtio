@@ -86,7 +86,10 @@ class VM:
         raise SystemExit("guest ssh never came up")
 
     def run(self, cmd, timeout=900):
-        r = subprocess.run(self.ssh_base() + [cmd], capture_output=True, text=True, timeout=timeout)
+        # Feed the script on stdin to a POSIX `sh -s`: the builder images' login shell is csh/tcsh
+        # (DragonFly) which rejects `2>&1` / heredocs as "Ambiguous output redirect".
+        r = subprocess.run(self.ssh_base() + ["sh -s"], input=cmd, capture_output=True,
+                           text=True, timeout=timeout)
         return r.returncode, (r.stdout or "") + (r.stderr or "")
 
     def read(self, remote, local):
@@ -180,9 +183,17 @@ def build_illumos(shim, core, out):
         scp(vm.port, key, shim.parent / "common" / "evcore_abi.h", "/tmp/evcore_abi.h")
         scp(vm.port, key, core, "/tmp/virtio_core_kmod.o")
         scp(vm.port, key, shim / "Makefile", "/tmp/Makefile")
-        rc, o = vm.run("mkdir -p /tmp/ilbuild && cp /tmp/evcore.c /tmp/evio_net.c /tmp/evcore_abi.h /tmp/virtio_core_kmod.o /tmp/Makefile /tmp/ilbuild/ && "
-                       "cd /tmp/ilbuild && mkdir -p include && cp -r /tmp/ilbuild/../ilbuild /tmp/ilbuild 2>/dev/null; "
-                       "make -f /tmp/ilbuild/Makefile CC=/opt/gcc-14/bin/gcc LD=/usr/bin/ld evcore 2>&1 | tail -8", timeout=1800)
+        inc_tgz = work / "illumos-include.tgz"
+        subprocess.run(["tar", "-czf", str(inc_tgz), "-C", str(shim), "include"], check=True)
+        scp(vm.port, key, inc_tgz, "/tmp/illumos-include.tgz")
+        rc, o = vm.run("rm -rf /tmp/ilbuild && mkdir -p /tmp/ilbuild && "
+                       "cp /tmp/evcore.c /tmp/evio_net.c /tmp/evcore_abi.h /tmp/virtio_core_kmod.o /tmp/Makefile /tmp/ilbuild/ && "
+                       "tar xzf /tmp/illumos-include.tgz -C /tmp/ilbuild && "
+                       "cd /tmp/ilbuild && "
+                       # illumos /usr/bin/make is Sun make (not GNU make) and rejects the GNU
+                       # CFLAGS line continuation in the shim Makefile; use gmake.
+                       "GMAKE=$(command -v gmake || echo /usr/bin/gmake); "
+                       "$GMAKE -f /tmp/ilbuild/Makefile CC=/opt/gcc-14/bin/gcc LD=/usr/bin/ld evcore 2>&1 | tail -8", timeout=1800)
         say("evcore build rc=%d %s" % (rc, (o or "").strip()[-300:]))
         rc, o = vm.run("test -s /tmp/ilbuild/evcore && echo KO_YES || echo KO_NO")
         if "KO_YES" not in (o or ""):
