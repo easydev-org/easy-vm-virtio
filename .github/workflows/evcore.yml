@@ -278,6 +278,8 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           FREEBDS_SRC="$SRC" KBUILD="$KB" OUT="$GITHUB_WORKSPACE/dist/evcore-freebsd-amd64.ko" \
             bash ./build-ko.sh
+          # build-ko.sh also leaves the intermediate evcore-freebsd-amd64.o next to OUT.
+          rm -f "$GITHUB_WORKSPACE/dist/evcore-freebsd-amd64.o"
           ls -la "$GITHUB_WORKSPACE/dist"
 
       # ---- NetBSD MISC module ------------------------------------------------------------
