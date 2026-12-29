@@ -219,19 +219,83 @@ Develop.md                 # 本开发者文档
 ## 6. 环境与关键路径（kvmfs pod）
 
 - kubernetes namespace：`sandbox`，pod：`kvmfs`、`evio-dev`。
-- 主仓库：`/root/easy-vm-virtio`（本地在宿主机/当前环境；`feat/evio` = `4c5d4de`）。
+- 主仓库：`/root/easy-vm-virtio`（本地在宿主机/当前环境；`feat/evio` = `c9c0efe`）。
 - easy-hypervisor 源码：`/root/work/easy-hypervisor`（`feat/evio`）；
   二进制在 kvmfs：`/root/kvmfs_test/ehyp_b248`（`serve --standalone --config ... --listen 127.0.0.1:PORT`）。
-- QEMU 测试盘/镜像（kvmfs）：
-  - `/disks/osimages/reactos.iso`、`/disks/osimages/rosdbg/`
-  - `/disks/easyfsmod/fromghcr/FileOS-1.0-*.raw`（Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos）
+- QEMU 测试盘/镜像（kvmfs）的**下载来源**（kvmfs 上已有本地缓存，丢失后按此重新获取）：
+
+  **1) 官方发布的 FileOS 盘：从 `easy-vm-filemod` 的 ghcr.io OCI artifact 拉取**
+
+  - 仓库：`https://github.com/easydev-org/easy-vm-filemod`
+  - 镜像：`ghcr.io/easydev-org/easy-vm-filemod:disk-<os>`
+  - 可用 tag（`ghcr.io/v2/easydev-org/easy-vm-filemod/tags/list` 实测）：
+    `disk-linux`、`disk-netbsd`、`disk-openbsd`、`disk-freebsd`、`disk-dragonfly`、
+    `disk-illumos`、`disk-darwin`、`disk-redox`、`disk-haiku`（另有 `disk-solaris` 非 10 OS 范围）。
+  - 拉取方式（二选一）：
+    - 用 `easy-vm-filemod` 自带 CLI：`cd /root/easy-vm-filemod && go build -o vmfilemod ./cmd/vmfilemod && ./vmfilemod pull <os>`
+      （默认仓库 `ghcr.io/easydev-org/easy-vm-filemod`，缓存目录 `VMFILEMOD_CACHE`，默认
+      `/var/cache/easy-vm-filemod`）。
+    - 手动 OCI 拉取（免登录 token）：
+      ```sh
+      TOK=$(curl -s "https://ghcr.io/token?scope=repository:easydev-org/easy-vm-filemod:pull" \
+            | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+      curl -sL -H "Authorization: Bearer $TOK" \
+           -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+           "https://ghcr.io/v2/easydev-org/easy-vm-filemod/manifests/disk-linux"
+      # 取 layers[0].digest，再下载 blob：
+      curl -sL -H "Authorization: Bearer $TOK" \
+           "https://ghcr.io/v2/easydev-org/easy-vm-filemod/blobs/<digest>" -o img.zst
+      zstd -d -q -f --sparse img.zst -o disk.raw
+      ```
+      每个镜像只有一层，layer 是 `.raw.zst`；解压后是整盘 raw（FileOS 9 OS，512 MiB 统一几何）。
+  - 参考实现：`easy-vm-filemod/.github/workflows/e2e-fileos.yml` 的“拉取+解压 FileOS raw”步骤。
+  - kvmfs 上现有缓存位置：`/disks/easyfsmod/fromghcr/FileOS-1.0-<os>-amd64.raw`
+    （Linux/FreeBSD/NetBSD/OpenBSD/DragonFly/illumos），对应旧 `disks-v1` release 资产
+    `linux_rust.zst` 等（`gh release download disks-v1 -R easydev-org/easy-vm-filemod`，
+    或从 ghcr 拉取最新 `disk-<os>`）。
+
+  **2) 各 OS 支撑包 / 内核 / 其他盘：GitHub Releases（`easydev-org/easy-vm-filemod`）**
+
+  - `scratch-support-v2`：`haiku-support.tar.zst`、`redox-support.tar.zst`、
+    `darwin-support.tar.zst`、`illumos-support.tar.zst`、`freebsd-support.tar.zst`、
+    `netbsd-support.tar.zst`、`openbsd-support.tar.zst`、`dragonfly-support.tar.zst`、
+    `linux-support.tar.zst`，以及 `freebsd-makefs-linux-amd64`、`netbsd-mount_ffs-linux-amd64`、
+    `openbsd-mount_ffs-linux-amd64`、`dragonfly-mount_ufs-linux-amd64`。
+    下载：
+    `gh release download scratch-support-v2 -R easydev-org/easy-vm-filemod -D <dir> -p '<asset>'`
+  - `kernels-v1`：`linux-microvm-bzImage`、`linux-full-bzImage`、`netbsd-netbsd-GENERIC`、
+    `freebsd-freebsd-GENERIC`、`openbsd-bsd`、`dragonfly-kernel`、`illumos-unix`、
+    `redox-redox-kernel`、`haiku-haiku-kernel_x86_64` 等（Linux 测试 `shims/linux-initramfs/run_qemu.sh`
+    和一些 `fileos_scratch.py` 构建会下载）。
+  - `evcore-serial-v1`：`puredarwin-kernel-evrp.zst` 等（PureDarwin 相关内核/固件支持）。
+  - 以上 release 列表可通过 `gh release list -R easydev-org/easy-vm-filemod` 查看。
+
+  **3) kvmfs 上已有的具体测试盘/镜像（可直接用，或按上面来源重建）**
+
+  - `/disks/osimages/reactos.iso`（ReactOS x64 boot CD 镜像）、`/disks/osimages/rosdbg/`
+    （ReactOS 0.4.17-dev x64 调试 ISO；ReactOS 官方 nightly/发布源，或本地已有的
+    `/root/kvmfs_test/rx.raw`）。ReactOS 没有 FileOS 盘，`reactos.iso` 用于
+    `shims/windows/evcore_reactos_test.py`（可用 `EVCORE_ROS_ISO` 指定）。
+  - `/disks/easyfsmod/fromghcr/FileOS-1.0-*.raw`（来源见上 1）
+  - `/disks/work/haiku_evcore.raw.zst`、`/disks/work/redox_disk.raw.zst`、
+    `/disks/work/redox_scratch.raw.zst`、`/disks/work/pd_evcore.raw.zst`、
+    `/disks/work/hurd_scratch.raw.zst`：kvmfs 上历史工作盘缓存（由 scratch-support 包 +
+    对应内核构建/注入得到；`haiku_evcore.raw.zst` 和 `pd_evcore.raw.zst` 是旧版测试盘，
+    Haiku 已改用下面注入新 `evcore` 的盘）。
   - `/disks/easyfsmod/kbtest/il/omnios-r151060-build.qcow2` + `omnios-r151060-build-host.id_rsa`
-  - `/root/kvmfs_test/haiku_c9_w/disk.raw`（注入新 evcore 的 Haiku 测试盘）
-  - `/root/kvmfs_test/redox_support/`（`tools/redoxfs-ar`、`redox-initfs-ar`、`redoxlibs`、`boot`、`initfs`、`root`）、
-    `/root/kvmfs_test/redox_c9.raw`、`/root/kvmfs_test/redorig/`
-  - `/root/kvmfs_test/df_ehyp_c9b.py` + `c9_df_ehyp2/disk.raw`
-  - `/root/kvmfs_test/pd_c9.raw` + `evcore_kext_c9.tgz`
-  - `/root/kvmfs_test/c9_il/evcore` + `evio_net`（illumos 合并后构建产物）
+    （illumos/OmniOS builder 盘，kvmfs 本地已有，不从 ghcr 拉）。
+  - `/root/kvmfs_test/haiku_c9_w/disk.raw`（由 `/disks/work/haiku_evcore.raw.zst` 解压后在
+    Haiku 系统里注入新 `evcore`；测试盘，非发布盘）。
+  - `/root/kvmfs_test/redox_support/`（从 `redox-support.tar.zst` 解压得到：
+    `tools/redoxfs-ar`、`redox-initfs-ar`、`redoxlibs`、`boot`、`initfs`、`root`）、
+    `/root/kvmfs_test/redox_c9.raw`、`/root/kvmfs_test/redorig/`（Redox 测试盘，由
+    `redox_disk.raw.zst` / `redox-support` 注入 `evcore09` 构建）。
+  - `/root/kvmfs_test/df_ehyp_c9b.py` + `c9_df_ehyp2/disk.raw`（DragonFly ehyp 测试盘：
+    FileOS DragonFly 盘 + 注入 `sound.ko` + `evcore.ko`）
+  - `/root/kvmfs_test/pd_c9.raw` + `evcore_kext_c9.tgz`（PureDarwin 新 kext 测试盘：
+    由 `/disks/work/pd_evcore.raw.zst` 解压 + 注入 `evcore.kext`）
+  - `/root/kvmfs_test/c9_il/evcore` + `evio_net`（illumos 合并后构建产物，源码在
+    `shims/illumos/`，在 OmniOS builder VM 内编译）
 - 旧 SDK：`/root/kvmfs_test/ef6_old`（含 `fileos.agent.ReverseAgentServer` /
   `fileos.launch.Appliance`）；`/root/kvmfs_test/ef6` 只有 `builder`（SshVM）。
 - 测试脚本多在 kvmfs 的 `/root/kvmfs_test/`（`ob_ehyp.py`、`df_ehyp_c9b.py`、
