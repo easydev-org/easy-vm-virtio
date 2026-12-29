@@ -22,13 +22,18 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
   - `balloon.rs` / `balloon_dev.rs` — virtio-balloon protocol + PCI/MMIO device driver with C ABI
   - `net.rs` / `net_dev.rs` — virtio-net protocol + PCI/MMIO device driver with C ABI
   - `serial_rpc.rs` / `rpc_server.rs` — in-kernel EVRP RPC server (files + jobs)
-  - `vsock.rs` / `vsock_dev.rs` — virtio-vsock wire protocol + PCI/MMIO driver (stream connect/send/recv)
   - `input.rs` / `input_dev.rs` — virtio-input (keyboard/tablet) protocol + driver (config name/ids/evbits, eventq)
-  - `p9.rs` / `p9_dev.rs` — 9P2000.L protocol + virtio-9p driver (version/attach/walk/lopen/read/write/getattr/readdir/statfs)
-  - `scsi.rs` / `scsi_dev.rs` — virtio-scsi protocol + driver (INQUIRY/READ CAPACITY/READ10/WRITE10/SYNC CACHE)
   - `gpu.rs` / `gpu_dev.rs` — virtio-gpu 2D (pure software linear framebuffer, no 3D/virgl)
   - `snd.rs` / `snd_dev.rs` — virtio-snd protocol + driver (controlq PCM info/setup/start/stop, txq playback)
+  - `evio_channel.rs` / `evio_channel_dev.rs` / `evio_channel_rpc.rs` — private evio-channel device
+    (type 42, PCI 1af4:106a): control-plane byte channel (EVRP, evio-ctrl hotplug, display)
+  - `evio_shmem.rs` / `evio_shmem_dev.rs` — private evio-shmem device (type 43, PCI 1af4:106b):
+    shared-memory data plane (v1 window protocol, doorbell queue)
+  - `evio_ctrl.rs` — evio control-plane messages (HELLO/CAPS, VOLUME/PORT hotplug, STATS, snapshot)
   - `rpc.rs` — private "extra" host↔guest frame protocol (EVRP, replaces the userspace agent)
+
+  `virtio-vsock`, `virtio-9p` and `virtio-scsi` were removed from the core (EVRP `FS_*` and
+  evio-channel replace them).
 
 - `shims/linux/` — Linux loadable PCI driver `evcore.ko`: EVRP over virtio-serial, plus real
   `blk-mq` block devices (`/dev/evio-blkN`, 1af4:1042) and `net_device` NICs (`evio-netN`, 1af4:1041)
@@ -46,8 +51,9 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
 - `shims/darwin/` — Darwin/PureDarwin IOKit kext shim (shared core selftests + EVRP)
 - `shims/windows/` — Windows x64 WDM driver shim `evcore.sys` (also ReactOS x64; x86_64 only; selftests + EVRP)
 - `shims/redox/` — Redox userspace driver shim (`evcore`, Rust binary linking the shared core; selftests + EVRP)
-- Every OS shim serves the same EVRP protocol over the virtio-serial `fileos` port (files, exec/job/kill, shutdown),
-  so the driver can replace a userspace guest agent; see `docs/shims.md`.
+- Every OS shim serves the same EVRP protocol over evio-channel (or the virtio-serial `fileos` port as
+  fallback) — files, exec/job/kill, shutdown — so the driver can replace a userspace guest agent;
+  see `docs/shims.md`.
 - `shims/linux-initramfs/` — Phase-1 Linux shim: static musl `init` + QEMU microvm/q35 tests
   (`qemu_test.py` for the raw port, `rpc_test.py` for the private RPC protocol; `PCI=1` selects
   the virtio-pci modern transport on q35).
@@ -57,10 +63,10 @@ Haiku, Darwin, Windows x64 / ReactOS x64).  (Hurd is not a target.)
 
 EVRP is **our own application protocol** (`rpc.rs` / `rpc_server.rs`: `"EVRP"` header + kind/seq/len +
 payload). It is not part of the virtio specification and is independent of the hypervisor's cloud
-desktop protocol. The current transport is **EVRP over virtio-serial** (`serial_rpc.rs`): the
-standard virtio-serial device (1af4:1043, `virtserialport` named `fileos`) is only the byte-stream
-carrier; the RPC server is transport-neutral, so a faster or multiplexed transport can reuse the
-same protocol and server with a small adapter.
+desktop protocol. The primary transport is **EVRP over evio-channel** (`evio_channel_rpc.rs`,
+private device 1af4:106a); the standard virtio-serial device (1af4:1043, `virtserialport` named
+`fileos`) remains as console / fallback carrier (`serial_rpc.rs`). The RPC server is
+transport-neutral, so either carrier reuses the same protocol and server with a small adapter.
 
 Current EVRP operations are the control plane: `PING/INFO/AUTH`, `FS_READ/FS_WRITE/FS_STAT/FS_LIST/
 FS_DELETE`, `EXEC/JOB/EXEC_STATUS/KILL`, `SHUTDOWN`. Large file transfer uses `FS_READ`/`FS_WRITE`
@@ -88,27 +94,23 @@ removed) can still do **everything the VM needs**:
 - **Memory balloon**: virtio-balloon managed by our driver (own physical pages + PFN inflate/
   deflate + config polling) — required for host memory reclaim; no OS balloon framework needed.
 
-Not required for the "fully interactive without native virtio" goal:
+Not required for the "fully interactive without native virtio" goal (and no longer in the core):
 
-- **virtio-scsi**: disks already go through virtio-blk; CD-ROM/ISO and multi-LUN/passthrough are
-  not needed in the standard VM. Keep the core driver and self-test, skip OS registration.
-- **virtio-9p**: host file access is done through EVRP `FS_*`; no VFS 9p mount is needed. Keep
-  the core driver and self-test, skip OS registration.
-- **virtio-vsock**: not required for basic interaction; only useful as an optional alternative
-  EVRP/media transport or socket service. Keep core + self-test; OS registration optional.
+- **virtio-scsi / virtio-9p / virtio-vsock**: removed from `virtio-core`; host file access goes
+  through EVRP `FS_*`, bulk/control traffic goes through evio-channel / evio-shmem.
 - **VGA/xHCI/PS2/IDE/SATA**: not virtio; the firmware/OS can use them for boot or fallback, but
   they are not part of our virtio driver set.
 
-So of the 11 virtio device types, the **required per-OS set is 8**: blk, net, serial (EVRP),
-input, gpu, snd, rng, balloon. scsi, 9p and vsock can be left as core-only (self-test) for now.
-The current repo already has blk/net/serial registered on most OSes; input/gpu/snd/rng/balloon
-are the remaining per-OS work.
+So of the 11 virtio device types, the **required per-OS set is 8**: blk, net, serial (console /
+fallback), input, gpu, snd, rng, balloon — plus the two private evio devices (evio-channel for
+EVRP/control, evio-shmem for bulk data). scsi, 9p and vsock were removed from the core. See
+`docs/shims.md` for the current 10-OS verification matrix.
 
 ### How to implement the remaining devices
 
-1. **Core side**: `virtio-core` already has PCI/MMIO drivers and C ABIs for all 11 devices,
-   including input (`virtio_input_*`), gpu (`virtio_gpu_*`), snd (`virtio_snd_*`), rng and
-   balloon. What is missing is mostly:
+1. **Core side**: `virtio-core` already has PCI/MMIO drivers and C ABIs for the 8 standard
+   devices (including input `virtio_input_*`, gpu `virtio_gpu_*`, snd `virtio_snd_*`, rng and
+   balloon) and the two private evio devices. What remains is mostly:
    - multi-instance / stream-style APIs where the OS needs concurrent access (e.g. snd PCM
      playback with periodic buffers, gpu dirty-rect/scanout, input event delivery);
    - interrupt or event-driven wakeups (currently polling) for low latency and low idle CPU;
@@ -128,8 +130,8 @@ are the remaining per-OS work.
 3. **EVRP extension for input/display/audio**: if the host must inject input or receive video/
    audio through EVRP rather than through the emulated devices, extend EVRP with media/input frame
    kinds and a capability handshake. This is separate from the OS registration above and can reuse
-   the transport-neutral `RpcServer`. A faster carrier (vsock/net) is recommended for media
-   streams; serial remains the control/agent channel.
+   the transport-neutral `RpcServer`. evio-channel / evio-shmem are the intended carriers for
+   control and bulk media; virtio-serial remains the fallback.
 
 ## Phase 1 result
 
