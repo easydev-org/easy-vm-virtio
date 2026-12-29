@@ -1172,6 +1172,14 @@ ops_proc_poll(void *ctx, uint64_t pid, uint8_t *out, size_t outcap, size_t *outl
 		*exited = (uint8_t)pr->reaped;
 		*code = pr->code;
 		*sig = pr->sig;
+		if (pr->reaped) {
+			/* Release the table slot once the caller has observed the exit status.
+			 * The job table in the Rust core drops the job right after this poll, so
+			 * no further poll/kill for this pid is expected; keeping the slot would
+			 * exhaust the 16-entry table after 16 EXEC requests. */
+			pr->used = 0;
+			pr->pid = 0;
+		}
 	} else {
 		*exited = 1;
 		*code = -1;
