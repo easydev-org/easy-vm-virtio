@@ -102,6 +102,12 @@ channel 0 HELLO/CAPS 协商 + VOLUME_ADD/REMOVE、PORT_ADD/REMOVE 热插拔；`e
 - OpenBSD：合并后新内建内核（含 evio/audio）实测 GPU/BALLOON/RNG/INPUT/SND 全 PASS 且完整启动；
   修复：core 纯轮询，需屏蔽 MSI-X/MSI 并禁用 INTx，否则 pc 机器上 5 个 evcore 功能与 uhci0 共享
   GSI 11 造成中断风暴，启动卡死在 `uhci_intr1`（commits `b5c628b`、`0613a92`）。
+  合并后 easy-hypervisor 实测（i440fx + BIOS + `bios_rsdp_loader=true` + `[virtio.evio-channel]
+  listen="evrp:"` + `[virtio.evio-shmem]`）：`evcore2 ... 106a` 打印 `EVRP RPC server running on
+  evio-channel`，evio-channel/evio-shmem 两个功能附着，EVRP `/healthz` `/info`
+  （`fileos-openbsd-1`）`/exec`（`OB_EVRP_OK`）`/put` `/get` 全 PASS。注意 ehyp 上必须
+  `[irq] allow_msi = true`（AHCI 走 MSI）；`allow_msi=false` 时 AHCI 回退 INTx 而
+  `allow_intx_fallback=false` 会让 `ahci0: unable to map interrupt` 导致启动挂起。
 - DragonFly：合并后新 `evcore.ko` 实测 RNG/BALLOON/INPUT/evdev 注册 PASS；修复 evdev 位图
   越界（commit `2ac80fa`）。追加实测：`virtio-blk /dev/evio-blk0 cap=8192 bs=512`、GPU
   `gpu disp=1280x800 fb=64x32 flush=0 -> GPU_TEST PASS`、`pcm0: <Easy Hypervisor virtio-snd PCM>
