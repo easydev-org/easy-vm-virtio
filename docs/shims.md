@@ -109,7 +109,11 @@ channel 0 HELLO/CAPS 协商 + VOLUME_ADD/REMOVE、PORT_ADD/REMOVE 热插拔；`e
   `[irq] allow_msi = true`（AHCI 走 MSI）；`allow_msi=false` 时 AHCI 回退 INTx 而
   `allow_intx_fallback=false` 会让 `ahci0: unable to map interrupt` 导致启动挂起。
 - DragonFly：合并后新 `evcore.ko` 实测 RNG/BALLOON/INPUT/evdev 注册 PASS；修复 evdev 位图
-  越界（commit `2ac80fa`）。追加实测：`virtio-blk /dev/evio-blk0 cap=8192 bs=512`、GPU
+  越界（commit `2ac80fa`）。合并后 easy-hypervisor 实测（`[storage] controller =
+  "virtio-blk-legacy"` 才能找到根盘，`[virtio.evio-channel] listen="evrp:"` +
+  `[virtio.evio-shmem]`，同时加载 `sound.ko` 与 `evcore.ko`）：`evcore0 ... 106a` 打印
+  `EVRP RPC server running on evio-channel`、`evcore1 ... 106b` 附着，EVRP `/healthz`
+  `/info`（`fileos-dragonfly-1`）`/exec`（`DF_EVRP_OK`）`/put` `/get` 全 PASS。追加实测：`virtio-blk /dev/evio-blk0 cap=8192 bs=512`、GPU
   `gpu disp=1280x800 fb=64x32 flush=0 -> GPU_TEST PASS`、`pcm0: <Easy Hypervisor virtio-snd PCM>
   on evcore1` + `pcm0: virtio-snd registered as sound(4) PCM`、`evio-net0: MAC address
   52:54:00:12:34:57` 原生 ifnet 注册。注意 FileOS DragonFly 盘用 virtio-net 作 agent 网卡时，
