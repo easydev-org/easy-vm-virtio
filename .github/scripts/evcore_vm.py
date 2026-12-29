@@ -151,19 +151,15 @@ def build_dragonfly(shim, core, out):
                        "make -j4 WERROR= KERNEL=kernel 2>&1 | tail -5", timeout=3600)
         say("kernel build rc=%d %s" % (rc, (o or "").strip()[-200:]))
         # DragonFly's base binutils ld (2.17-era) segfaults linking evcore.o + the Rust core
-        # ("collect2: fatal error: ld terminated with signal 11"). Link with the toolchain's
-        # binutils 2.34 ld.bfd (installed as /usr/bin/ld earlier, but bsd.kmod.mk uses LD?=ld
-        # which may pick /usr/bin/ld; force LD to the 2.34 binary explicitly).
-        # DragonFly's base binutils ld (2.17-era) segfaults linking evcore.o + the Rust core
-        # ("collect2: fatal error: ld terminated with signal 11"). The toolchain unpack put
-        # binutils 2.34's ld.bfd in /usr/libexec/binutils234/elf/; gcc invokes `collect2` which
-        # searches PATH for `ld`, so run make with a PATH whose ld/as are the 2.34 binaries.
+        # ("collect2: fatal error: ld terminated with signal 11"). bsd.kmod.mk links with `cc`,
+        # which runs collect2 -> ld from its search path. Wrap cc so gcc is told to look for ld/as
+        # in the toolchain's binutils 2.34 dir (-B), and pass that wrapper as both CC and LD.
         rc, o = vm.run("mkdir -p /tmp/evbuild /tmp/evbin && cp /tmp/evcore.c /tmp/evcore_abi.h /tmp/virtio_core_kmod.o /tmp/evcore-Makefile /tmp/evbuild/ && "
-                       "ln -sf /usr/libexec/binutils234/elf/ld.bfd /tmp/evbin/ld && "
-                       "ln -sf /usr/libexec/binutils234/elf/as /tmp/evbin/as && "
+                       "printf '#!/bin/sh\\nexec /usr/bin/cc -B/usr/libexec/binutils234/elf \"$@\"\\n' > /tmp/evbin/cc && "
+                       "chmod +x /tmp/evbin/cc && "
                        "cd /tmp/evbuild && mv evcore-Makefile Makefile && "
-                       "export PATH=/tmp/evbin:$PATH; which ld as; ld --version 2>&1 | head -1; "
-                       "make KERNBUILDDIR=/usr/obj/usr/src/sys/EASYFSMOD64 WERROR= 2>&1 | tail -8", timeout=1800)
+                       "make KERNBUILDDIR=/usr/obj/usr/src/sys/EASYFSMOD64 WERROR= CC=/tmp/evbin/cc LD=/tmp/evbin/cc > /tmp/evbuild/make.log 2>&1; "
+                       "tail -8 /tmp/evbuild/make.log", timeout=1800)
         say("evcore build rc=%d %s" % (rc, (o or "").strip()[-300:]))
         rc, o = vm.run("test -s /tmp/evbuild/evcore.ko && echo KO_YES || echo KO_NO")
         if "KO_YES" not in (o or ""):
