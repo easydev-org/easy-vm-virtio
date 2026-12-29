@@ -268,6 +268,7 @@ jobs:
           #    kernel include paths + -mcmodel=kernel, asserts there are no R_X86_64_32 relocs).
           cd "$GITHUB_WORKSPACE/shims/freebsd"
           ./build-rust.sh
+          mkdir -p "$GITHUB_WORKSPACE/dist"
           FREEBDS_SRC="$SRC" KBUILD="$KB" OUT="$GITHUB_WORKSPACE/dist/evcore-freebsd-amd64.ko" \
             bash ./build-ko.sh
           ls -la "$GITHUB_WORKSPACE/dist"
