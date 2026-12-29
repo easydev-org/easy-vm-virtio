@@ -235,6 +235,16 @@ jobs:
           # the EASYFSMOD kernel config lives in easy-vm-filemod; fetch it
           curl -fsSL -o sys/arch/amd64/conf/EASYFSMOD \
             "https://raw.githubusercontent.com/easydev-org/easy-vm-filemod/main/fileos/builder/netbsd-appliance.conf"
+          # evcore.c's native audio(4) + wscons keyboard registration needs these in the config
+          # (docs/shims.md "NetBSD"): audio* at audiobus?, pseudo-device pad, pckbc/pckbd/wskbd/wsmux.
+          cat >> sys/arch/amd64/conf/EASYFSMOD <<'EOF_NB'
+          pseudo-device   pad
+          audio*          at audiobus?
+          pckbc0          at isa?                         # PC keyboard controller
+          pckbd*          at pckbc?                       # PC keyboard
+          wskbd*          at pckbd? console ? mux 1       # /dev/wskbd*
+          wsmux*          at pckbd? mux 1
+          EOF_NB
           ./build.sh -m amd64 -U -u -j"$(nproc)" -O "$OBJ" kernel=EASYFSMOD
           TD="$(ls -d "$OBJ"/tooldir.*)/bin"
           KB="$OBJ/sys/arch/amd64/compile/EASYFSMOD"

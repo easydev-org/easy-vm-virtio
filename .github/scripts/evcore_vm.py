@@ -150,9 +150,19 @@ def build_dragonfly(shim, core, out):
                        "make -j1 WERROR= genassym.o assym.s >/dev/null 2>&1 && "
                        "make -j4 WERROR= KERNEL=kernel 2>&1 | tail -5", timeout=3600)
         say("kernel build rc=%d %s" % (rc, (o or "").strip()[-200:]))
-        rc, o = vm.run("mkdir -p /tmp/evbuild && cp /tmp/evcore.c /tmp/evcore_abi.h /tmp/virtio_core_kmod.o /tmp/evcore-Makefile /tmp/evbuild/ && "
+        # DragonFly's base binutils ld (2.17-era) segfaults linking evcore.o + the Rust core
+        # ("collect2: fatal error: ld terminated with signal 11"). Link with the toolchain's
+        # binutils 2.34 ld.bfd (installed as /usr/bin/ld earlier, but bsd.kmod.mk uses LD?=ld
+        # which may pick /usr/bin/ld; force LD to the 2.34 binary explicitly).
+        # DragonFly's base binutils ld (2.17-era) segfaults linking evcore.o + the Rust core
+        # ("collect2: fatal error: ld terminated with signal 11"). The toolchain unpack put
+        # binutils 2.34's ld.bfd in /usr/libexec/binutils234/elf/; bsd.kmod.mk links through
+        # `cc`, so make `ld` on PATH resolve to the 2.34 ld.bfd.
+        rc, o = vm.run("mkdir -p /tmp/evbuild /tmp/evbin && cp /tmp/evcore.c /tmp/evcore_abi.h /tmp/virtio_core_kmod.o /tmp/evcore-Makefile /tmp/evbuild/ && "
+                       "ln -sf /usr/libexec/binutils234/elf/ld.bfd /tmp/evbin/ld && "
+                       "ln -sf /usr/libexec/binutils234/elf/as /tmp/evbin/as && "
                        "cd /tmp/evbuild && mv evcore-Makefile Makefile && "
-                       "make KERNBUILDDIR=/usr/obj/usr/src/sys/EASYFSMOD64 WERROR= 2>&1 | tail -8", timeout=1800)
+                       "PATH=/tmp/evbin:$PATH make KERNBUILDDIR=/usr/obj/usr/src/sys/EASYFSMOD64 WERROR= 2>&1 | tail -8", timeout=1800)
         say("evcore build rc=%d %s" % (rc, (o or "").strip()[-300:]))
         rc, o = vm.run("test -s /tmp/evbuild/evcore.ko && echo KO_YES || echo KO_NO")
         if "KO_YES" not in (o or ""):
