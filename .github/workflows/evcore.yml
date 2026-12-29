@@ -207,7 +207,14 @@ jobs:
           PY
           LEGACY="$(find "$OBJ" -type d -path '*legacy/bin' | head -1)"
           test -n "$LEGACY"
-          export PATH="$LEGACY:$PATH"
+          # kernel-toolchain also built the cross compiler into WORLDTMP (tmp/usr/bin/cc is the
+          # FreeBSD-targeting clang); the `depend` phase compiles genoffset.o with -mcmodel=kernel,
+          # which the host gcc rejects ("code model kernel does not support PIC mode").
+          TMPBIN="$(find "$OBJ" -type d -path '*tmp/usr/bin' | head -1)"
+          test -n "$TMPBIN"
+          export PATH="$TMPBIN:$LEGACY:$PATH"
+          export CC=cc
+          command -v cc; cc --version 2>&1 | head -1
           # 2. config + depend only (generates opt_*.h, bus_if.h, ...): no full kernel compile.
           #    The module links against the running kernel's symbols at load time.
           CONFIG="$LEGACY/config"
