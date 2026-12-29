@@ -65,6 +65,10 @@ device = "none"
 sercon = true
 [acpi]
 tables = true
+[virtio]
+# the evio driver negotiates EVIO_MANAGED so a non-zero reserved volume id stays
+# authoritative after VOLUME_REMOVE (see easy-hypervisor virtio_pci_blk_proto.rs)
+evio_offer = true
 [virtio.evio-channel]
 enabled = true
 transport = "auto"
