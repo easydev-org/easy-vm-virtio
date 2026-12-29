@@ -217,6 +217,8 @@ static int32_t ops_proc_poll(void *c, uint64_t pid,
     if (!p) return -3;
     ssize_t n = 0;
     size_t o = 0, e = 0;
+    /* Drain any data the child already wrote BEFORE reaping: once the child has exited, its pipe
+     * write ends are gone and a later read returns 0, losing buffered output. */
     if (p->out_fd >= 0) {
         n = read(p->out_fd, out, outcap);
         if (n > 0) o = (size_t)n;
@@ -234,7 +236,19 @@ static int32_t ops_proc_poll(void *c, uint64_t pid,
             else if (WIFSIGNALED(st)) { p->code = -1; p->sig = WTERMSIG(st); }
         }
     }
-    if (p->reaped) proc_close_fds(p);
+    /* The child may have written between the reads above and the waitpid; drain again while the
+     * pipe still has data, then close the fds once the process is gone. */
+    if (p->reaped) {
+        if (p->out_fd >= 0 && o < outcap) {
+            n = read(p->out_fd, out + o, outcap - o);
+            if (n > 0) o += (size_t)n;
+        }
+        if (p->err_fd >= 0 && e < errcap) {
+            n = read(p->err_fd, err + e, errcap - e);
+            if (n > 0) e += (size_t)n;
+        }
+        proc_close_fds(p);
+    }
     *outlen = o; *errlen = e;
     *exited = (uint8_t)p->reaped;
     *code = p->code; *sig = p->sig;
@@ -569,7 +583,7 @@ static int32_t port_cb(uint32_t port, const uint8_t *mac, uint8_t add)
 }
 
 int main(void) {
-    mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
+    mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755); mkdir("/tmp", 01777);
     mount("proc", "/proc", "proc", 0, 0);
     mount("sysfs", "/sys", "sysfs", 0, 0);
     mount("devtmpfs", "/dev", "devtmpfs", 0, 0);

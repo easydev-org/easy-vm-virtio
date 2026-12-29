@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""QEMU q35 tests for the six newer virtio drivers in the Linux initramfs shim:
-virtio-input, virtio-9p, virtio-scsi, virtio-gpu (2D), virtio-snd and virtio-vsock.
+"""QEMU q35 tests for the newer virtio drivers in the Linux initramfs shim:
+virtio-input, virtio-gpu (2D) and virtio-snd.
+
+virtio-9p / virtio-scsi / virtio-vsock were removed from virtio-core (EVRP FS_* and evio-channel
+replace them), so they are no longer tested here.
 
 Each device is attached modern non-transitional (or with disable-legacy=on) and the guest
-selftest is selected with a kernel command line flag (input=1, p9=1, scsi=1, gpu=1, snd=1).
+selftest is selected with a kernel command line flag (input=1, gpu=1, snd=1).
 """
 import os, pathlib, subprocess, sys
 
-KERNEL = os.environ.get("KERNEL", "/tmp/blktest/linux-microvm-bzImage")
+ACCEL = os.environ.get("ACCEL", "kvm")
+WORK = os.environ.get("WORK", "/tmp/virtio_test")
+
+KERNEL = os.environ.get("KERNEL", os.path.join(WORK, "linux-microvm-bzImage"))
 INITRD = os.environ.get("INITRD", os.path.join(os.path.dirname(os.path.abspath(__file__)), "initrd.cpio.gz"))
 CPU = os.environ.get("CPU", "Skylake-Client-v4")
-WORK = pathlib.Path(os.environ.get("WORK", "/tmp/linux-new-drivers-test"))
+WORK = pathlib.Path(os.environ.get("WORK", os.path.join(WORK, "linux-new-drivers-test")))
 
 
 def run(name, extra, cmdline, timeout=90):
     WORK.mkdir(parents=True, exist_ok=True)
     con = WORK / (name + ".log")
     con.unlink(missing_ok=True)
-    cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off", "-cpu", CPU,
+    cmd = ["qemu-system-x86_64", "-machine", "q35,accel=%s,vmport=off" % ACCEL, "-cpu", CPU,
            "-smp", "1", "-m", "1024", "-display", "none", "-no-reboot",
            "-serial", "file:%s" % con, "-kernel", KERNEL, "-initrd", INITRD,
            "-append", "console=ttyS0 rdinit=/init panic=-1 pci=1 %s initcall_blacklist=virtio_pci_driver" % cmdline]
@@ -36,19 +42,8 @@ def run(name, extra, cmdline, timeout=90):
 
 
 def main():
-    share = WORK / "share"
-    share.mkdir(parents=True, exist_ok=True)
-    (share / "hello.txt").write_text("hello from 9p host\n")
-    blk = WORK / "scsi.raw"
-    with open(blk, "wb") as f:
-        f.truncate(4 * 1024 * 1024)
     res = {}
     res["input"] = run("input", ["-device", "virtio-keyboard-pci,disable-legacy=on"], "input=1")
-    res["scsi"] = run("scsi", ["-device", "virtio-scsi-pci-non-transitional,id=scsi0",
-                               "-drive", "file=%s,if=none,format=raw,id=sd0" % blk,
-                               "-device", "scsi-hd,drive=sd0,bus=scsi0.0"], "scsi=1")
-    res["p9"] = run("p9", ["-fsdev", "local,path=%s,security_model=none,id=p9dev" % share,
-                           "-device", "virtio-9p-pci-non-transitional,fsdev=p9dev,mount_tag=evtest"], "p9=1")
     res["gpu"] = run("gpu", ["-device", "virtio-gpu-pci,disable-legacy=on"], "gpu=1")
     res["snd"] = run("snd", ["-audiodev", "none,id=a0",
                              "-device", "virtio-sound-pci,audiodev=a0,disable-legacy=on"], "snd=1")

@@ -7,10 +7,13 @@ AUTH (wrong token refused, right token accepted) and SHUTDOWN (guest actually po
 """
 import os, pathlib, socket, struct, subprocess, sys, time
 
-KERNEL = os.environ.get("KERNEL", "/tmp/virtio_test/linux-microvm-bzImage")
+ACCEL = os.environ.get("ACCEL", "kvm")
+WORK = os.environ.get("WORK", "/tmp/virtio_test")
+
+KERNEL = os.environ.get("KERNEL", os.path.join(WORK, "linux-microvm-bzImage"))
 INITRD = os.environ.get("INITRD", os.path.join(os.path.dirname(os.path.abspath(__file__)), "initrd.cpio.gz"))
-SOCK = os.environ.get("SOCK", "/tmp/virtio_test/serial.sock")
-CONSOLE = os.environ.get("CONSOLE", "/tmp/virtio_test/evrp_console.log")
+SOCK = os.environ.get("SOCK", os.path.join(WORK, "serial.sock"))
+CONSOLE = os.environ.get("CONSOLE", os.path.join(WORK, "evrp_console.log"))
 CPU = os.environ.get("CPU", "Skylake-Client-v4")
 
 MAGIC = b"EVRP"
@@ -103,7 +106,7 @@ def main():
     srv.listen(1)
     cmd = [
         "qemu-system-x86_64",
-        "-machine", "microvm,accel=kvm,acpi=on,pic=on,rtc=on,pcie=off,graphics=off",
+        "-machine", "microvm,accel=%s,acpi=on,pic=on,rtc=on,pcie=off,graphics=off" % ACCEL,
         "-cpu", CPU, "-smp", "1", "-m", "512",
         "-display", "none", "-no-reboot",
         "-serial", "file:%s" % CONSOLE,

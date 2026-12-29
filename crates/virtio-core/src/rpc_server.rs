@@ -686,11 +686,17 @@ fn dispatch_inner(
         rpc::kind::KILL => {
             let pid = d.u64()?;
             let rc = ops.proc_kill(pid);
-            // A host-side EXEC timeout sends KILL after abandoning the job. Release the job
-            // slot so repeated timeouts do not exhaust the static job table (the next EXEC
-            // would otherwise fail with -ENOMEM / -12).
+            // A host-side EXEC timeout sends KILL after abandoning the job. Mark the tracked job
+            // as exited (code != 0, signal 9) instead of erasing it: a following JOB/EXEC_STATUS
+            // must still report "exited" + non-zero code, and the slot is released when that
+            // result is consumed. EXEC can also reuse an exited slot, so repeated timeouts do not
+            // exhaust the static job table (the next EXEC would otherwise fail with -ENOMEM / -12).
             if let Some(idx) = jobs.iter().position(|j| j.used && j.pid == pid) {
-                jobs[idx] = Job::empty();
+                if rc == 0 {
+                    jobs[idx].exited = true;
+                    jobs[idx].code = -1;
+                    jobs[idx].signal = 9; // SIGKILL
+                }
             }
             e.i32(rc)?;
             Some(e.len())

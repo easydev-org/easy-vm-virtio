@@ -7,10 +7,13 @@ round-trip (SHIM: BLK_TEST PASS).
 """
 import os, pathlib, subprocess, sys, time
 
-KERNEL = os.environ.get("KERNEL", "/tmp/virtio_test/linux-microvm-bzImage")
+ACCEL = os.environ.get("ACCEL", "kvm")
+WORK = os.environ.get("WORK", "/tmp/virtio_test")
+
+KERNEL = os.environ.get("KERNEL", os.path.join(WORK, "linux-microvm-bzImage"))
 INITRD = os.environ.get("INITRD", os.path.join(os.path.dirname(os.path.abspath(__file__)), "initrd.cpio.gz"))
-CONSOLE = os.environ.get("CONSOLE", "/tmp/virtio_test/blk_console.log")
-DISK = os.environ.get("DISK", "/tmp/virtio_test/blk.raw")
+CONSOLE = os.environ.get("CONSOLE", os.path.join(WORK, "blk_console.log"))
+DISK = os.environ.get("DISK", os.path.join(WORK, "blk.raw"))
 CPU = os.environ.get("CPU", "Skylake-Client-v4")
 
 
@@ -19,7 +22,7 @@ def main():
     pathlib.Path(DISK).write_bytes(b"\0" * (1024 * 1024))
     cmd = [
         "qemu-system-x86_64",
-        "-machine", "q35,accel=kvm,vmport=off",
+        "-machine", "q35,accel=%s,vmport=off" % ACCEL,
         "-cpu", CPU, "-smp", "1", "-m", "512",
         "-display", "none", "-no-reboot",
         "-serial", "file:%s" % CONSOLE,

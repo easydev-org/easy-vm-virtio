@@ -7,9 +7,12 @@ checks the guest's SHIM console lines for a real inflate+deflate round-trip on a
 """
 import os, pathlib, subprocess, sys
 
-KERNEL = os.environ.get("KERNEL", "/tmp/virtio_test/linux-microvm-bzImage")
+ACCEL = os.environ.get("ACCEL", "kvm")
+WORK = os.environ.get("WORK", "/tmp/virtio_test")
+
+KERNEL = os.environ.get("KERNEL", os.path.join(WORK, "linux-microvm-bzImage"))
 INITRD = os.environ.get("INITRD", os.path.join(os.path.dirname(os.path.abspath(__file__)), "initrd.cpio.gz"))
-CONSOLE = os.environ.get("CONSOLE", "/tmp/virtio_test/balloon_console.log")
+CONSOLE = os.environ.get("CONSOLE", os.path.join(WORK, "balloon_console.log"))
 CPU = os.environ.get("CPU", "Skylake-Client-v4")
 
 
@@ -17,7 +20,7 @@ def main():
     pathlib.Path(CONSOLE).unlink(missing_ok=True)
     cmd = [
         "qemu-system-x86_64",
-        "-machine", "q35,accel=kvm,vmport=off",
+        "-machine", "q35,accel=%s,vmport=off" % ACCEL,
         "-cpu", CPU, "-smp", "1", "-m", "512",
         "-display", "none", "-no-reboot",
         "-serial", "file:%s" % CONSOLE,

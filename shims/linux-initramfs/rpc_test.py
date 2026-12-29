@@ -7,10 +7,13 @@ the host. This script connects to the QEMU chardev socket, sends EVRP frames and
 """
 import os, pathlib, socket, struct, subprocess, sys, time
 
-KERNEL = os.environ.get("KERNEL", "/tmp/virtio_test/linux-microvm-bzImage")
-INITRD = os.environ.get("INITRD", "/tmp/virtio_test/initrd.cpio.gz")
-SOCK = os.environ.get("SOCK", "/tmp/virtio_test/serial.sock")
-CONSOLE = os.environ.get("CONSOLE", "/tmp/virtio_test/console.log")
+ACCEL = os.environ.get("ACCEL", "kvm")
+WORK = os.environ.get("WORK", "/tmp/virtio_test")
+
+KERNEL = os.environ.get("KERNEL", os.path.join(WORK, "linux-microvm-bzImage"))
+INITRD = os.environ.get("INITRD", os.path.join(WORK, "initrd.cpio.gz"))
+SOCK = os.environ.get("SOCK", os.path.join(WORK, "serial.sock"))
+CONSOLE = os.environ.get("CONSOLE", os.path.join(WORK, "console.log"))
 CPU = os.environ.get("CPU", "Skylake-Client-v4")
 PCI = os.environ.get("PCI", "0") == "1"
 
@@ -78,7 +81,7 @@ def main():
     srv.listen(1)
     cmd = [
         "qemu-system-x86_64",
-        "-machine", "microvm,accel=kvm,acpi=on,pic=on,rtc=on,pcie=off,graphics=off",
+        "-machine", "microvm,accel=%s,acpi=on,pic=on,rtc=on,pcie=off,graphics=off" % ACCEL,
         "-cpu", CPU, "-smp", "1", "-m", "512",
         "-display", "none", "-no-reboot",
         "-serial", "file:%s" % CONSOLE,
@@ -92,7 +95,7 @@ def main():
     if PCI:
         cmd = [
             "qemu-system-x86_64",
-            "-machine", "q35,accel=kvm,vmport=off",
+            "-machine", "q35,accel=%s,vmport=off" % ACCEL,
             "-cpu", CPU, "-smp", "1", "-m", "512",
             "-display", "none", "-no-reboot",
             "-serial", "file:%s" % CONSOLE,
@@ -102,7 +105,8 @@ def main():
             "-chardev", "socket,id=ser0,path=%s,server=off" % SOCK,
             "-device", "virtserialport,chardev=ser0,name=fileos",
         ]
-    errlog = pathlib.Path("/tmp/virtio_test/qemu.stderr.log")
+    pathlib.Path(WORK).mkdir(parents=True, exist_ok=True)
+    errlog = pathlib.Path(os.path.join(WORK, "qemu.stderr.log"))
     errf = open(errlog, "wb")
     proc = subprocess.Popen(cmd, stderr=errf, stdout=errf)
     srv.settimeout(20)

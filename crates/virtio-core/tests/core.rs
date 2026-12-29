@@ -424,6 +424,77 @@ fn rpc_server_dispatch_inner() {
     assert_eq!(f.seq, 99);
 }
 
+/// FileOps mock with a single process slot: spawn returns pid 42 (running), poll reports the
+/// process as exited once `killed` is set, kill sets `killed` and returns 0.
+struct ProcFs {
+    killed: std::cell::Cell<bool>,
+}
+impl ProcFs {
+    fn new() -> Self { Self { killed: std::cell::Cell::new(false) } }
+}
+impl virtio_core::rpc_server::FileOps for ProcFs {
+    fn read_file(&self, _path: &[u8], _offset: u64, _buf: &mut [u8]) -> i32 { -2 }
+    fn write_file(&self, _path: &[u8], _offset: u64, _data: &[u8]) -> i32 { -38 }
+    fn stat_file(&self, _path: &[u8]) -> Result<virtio_core::rpc_server::Stat, i32> { Err(-2) }
+    fn list_dir(&self, _path: &[u8], _out: &mut [u8]) -> i32 { -38 }
+    fn proc_spawn(&self, _req: &virtio_core::rpc_server::ExecRequest<'_>) -> Result<u64, i32> {
+        self.killed.set(false);
+        Ok(42)
+    }
+    fn proc_poll(&self, _pid: u64, _out: &mut [u8], _err: &mut [u8]) -> Result<virtio_core::rpc_server::ProcPoll, i32> {
+        Ok(virtio_core::rpc_server::ProcPoll {
+            out_len: 0,
+            err_len: 0,
+            exited: self.killed.get(),
+            code: if self.killed.get() { -1 } else { 0 },
+            signal: if self.killed.get() { 9 } else { 0 },
+        })
+    }
+    fn proc_kill(&self, _pid: u64) -> i32 {
+        self.killed.set(true);
+        0
+    }
+}
+
+#[test]
+fn rpc_kill_marks_job_exited() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            use virtio_core::rpc;
+            use virtio_core::rpc_server::RpcServer;
+            let fs = ProcFs::new();
+            let mut s = RpcServer::new(&fs, "testos", "1.0");
+            // EXEC -> pid 42
+            let exec_req = build(|enc| {
+                enc.string("sleep 30").unwrap();
+                enc.u32(0).unwrap(); // argc
+                enc.string("").unwrap(); // cwd
+                enc.u32(0).unwrap(); // envc
+                enc.u32(60).unwrap(); // timeout
+                Some(())
+            });
+            let (_, _, p) = rpc_call(&mut s, rpc::kind::EXEC, 1, &exec_req);
+            let mut d = Decoder::new(&p);
+            assert_eq!(d.i32(), Some(0));
+            assert_eq!(d.u64(), Some(42));
+            // KILL -> rc 0
+            let kill_req = build(|enc| { enc.u64(42).unwrap(); Some(()) });
+            let (_, _, p) = rpc_call(&mut s, rpc::kind::KILL, 2, &kill_req);
+            assert_eq!(Decoder::new(&p).i32(), Some(0));
+            // JOB after KILL must still report the job as exited with a non-zero code
+            let job_req = build(|enc| { enc.u64(42).unwrap(); enc.u8(1).unwrap(); Some(()) });
+            let (_, _, p) = rpc_call(&mut s, rpc::kind::JOB, 3, &job_req);
+            let mut d = Decoder::new(&p);
+            assert_eq!(d.i32(), Some(0));
+            assert_eq!(d.string(), Some("exited"));
+            assert_ne!(d.i32(), Some(0));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[test]
 fn pci_device_type_mapping() {
     use virtio_core::pci::virtio_device_type;
