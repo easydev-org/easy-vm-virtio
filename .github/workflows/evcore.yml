@@ -245,6 +245,10 @@ jobs:
           TMPBIN="$(find "$OBJ" -type d -path '*tmp/usr/bin' | head -1)"
           test -n "$TMPBIN"
           test -x "$TMPBIN/cc"
+          # Only the kernel`depend` phase uses the FreeBSD-targeting cc; restore the host PATH
+          # before cargo (build-rust.sh) and build-ko.sh, or the host build scripts would try to
+          # link with the FreeBSD-targeting clang.
+          HOST_PATH="$PATH"
           export PATH="$TMPBIN:$LEGACY:$PATH"
           export CC=cc
           command -v cc; cc --version 2>&1 | head -1
@@ -258,6 +262,8 @@ jobs:
           ( cd "$KB" && bmake -m "$SRC/share/mk" SRCTOP="$SRC" SYSDIR="$SRC/sys" \
               MACHINE=amd64 MACHINE_ARCH=amd64 -j"$(nproc)" depend )
           test -f "$KB/opt_global.h"
+          export PATH="$HOST_PATH"
+          unset CC
           # 3. compile + relocatable link with the host clang (build-ko.sh: explicit FreeBSD
           #    kernel include paths + -mcmodel=kernel, asserts there are no R_X86_64_32 relocs).
           cd "$GITHUB_WORKSPACE/shims/freebsd"
