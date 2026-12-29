@@ -123,7 +123,12 @@ channel 0 HELLO/CAPS 协商 + VOLUME_ADD/REMOVE、PORT_ADD/REMOVE 热插拔；`e
   virtio-snd`，`/dev/dsp0` 写入 `PLAY_OK`，WAV sink 17581 非零采样）。
 - Haiku：合并后新 `evcore`（PIC core + `evcore.o` 统一 `evio-blk` 前缀）实测
   `BLK/RNG/BALLOON/INPUT/SND_TEST PASS`，`disk/virtual/evio-blk/0/raw` 与
-  `/dev/audio/hmulti/evcore/0` 原生注册。
+  `/dev/audio/hmulti/evcore/0` 原生注册。合并后 easy-hypervisor 实测（`machine = "q35"` +
+  `firmware = "bios"` + `[storage] controller = "ahci"` + `[display] device = "stdvga"`，
+  `[virtio.evio-channel] listen="evrp:"` + `[virtio.evio-shmem]`，使用已注入新 `evcore` 的
+  `haiku_c9_w/disk.raw`）：q35 可正常启动，evio-channel 建立 EVRP 会话，`/healthz` 与
+  `/info`（`fileos-haiku-1`）PASS；`/put` `/exec` `/list` 在 evio-channel 上超时（尚未解决，
+  QEMU 下 virtio-serial 的 EVRP 仍为 PASS）。
 - Darwin：合并后的 `evcore.kext` 编译通过（`macho2kext evcore: binds=3207 relocs=3206`）；修复
   合并残留的 `char todo[160]` 重复声明（commit `d9c6764`）。
 - Redox：合并后 `evcore09` 实测 BLK/RNG/BALLOON/NET/INPUT/GPU/SND PASS；easy-hypervisor 下
