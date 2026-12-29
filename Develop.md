@@ -1,7 +1,7 @@
-# develop.md — 仓库交接文档（easy-vm-virtio）
+# Develop.md — easy-vm-virtio 开发者文档
 
-> 面向接手的同事：说明仓库的定位、目标、范围、架构、当前进度、实测证据、遗留阻塞、
-> 环境与测试入口，以及下一步建议。最后更新：2026-12-29。
+> 本文档面向 `easy-vm-virtio` 仓库 / `feat/evio` 分支的开发者，说明仓库定位、目标、范围、
+> 架构、当前进度、实测证据、遗留阻塞、环境与测试入口，以及下一步建议。最后更新：2026-12-29。
 
 ## 1. 仓库概况
 
@@ -12,11 +12,11 @@
   = `4c5d4dec2ae0...`），工作区干净。
 - 其他分支（均已推送到 GitHub，仅作历史/待处理参考）：
   - `origin/main` = `6758b98f`；本地 `main` 为 `b2f2396`（领先 38 个提交，是 `feat/evio`
-    的祖先，未单独推送，本次交接未改动 `main`）。
+    的祖先，未单独推送；本文档编写时未改动 `main`）。
   - `origin/feat/darwin-gpu` = `c29a478`，已通过合并提交 `c9dc75d` 合入 `feat/evio`。
   - `origin/fix/evcore-proc-slots` = `2e1e1d7`（**未合入 `feat/evio`**，注意：其中包含
     FreeBSD/Darwin EVRP proc 槽位在 poll 后释放、FreeBSD `kern_close` 移出 `evproc_mtx`、
-    FreeBSD Makefile `-I../common` 等修复，接手后需评估是否 cherry-pick/合并）。
+    FreeBSD Makefile `-I../common` 等修复，后续开发需评估是否 cherry-pick/合并）。
   - `origin/serial-only` = `53e8c1f`（与 `fix/evcore-proc-slots` 有历史交叉；本地 `serial-only`
     为 `2006638`，相同内容已包含在 `fix/evcore-proc-slots`）。
   - 本地 `winpnp` = `675d41a`（与 `origin/main` 相同，未单独推送，是 Windows PnP 历史分支）、
@@ -102,7 +102,7 @@ shims/
 docs/
   phase1.md                # Phase 1 设计与模块说明
   shims.md                 # 10 OS × 设备矩阵、构建/测试方法、bring-up 注意事项（最重要）
-develop.md                 # 本交接文档
+Develop.md                 # 本开发者文档
 ```
 
 ## 4. 工作进度（截至 `4c5d4de`，合并 `feat/darwin-gpu` 后）
@@ -128,7 +128,7 @@ develop.md                 # 本交接文档
 历史全量矩阵（含各 OS 原生设备注册、ALSA/evdev/pcm/audio/input 等细节）见 `docs/shims.md`
 的“驱动验证矩阵”及“设备驱动”章节；本文件不复制全部长表格以免过期，以 `docs/shims.md` 为准。
 
-## 5. 遗留问题 / 阻塞（交接重点）
+## 5. 遗留问题 / 阻塞（开发重点）
 
 ### 5.1 illumos 合并后完整实测（进行中）
 
@@ -274,7 +274,7 @@ cd shims/<os> && ./build-rust.sh     # -> virtio_core_kmod.o（需 nightly + rus
 - ReactOS ehyp 注意：`machine="i440fx"`、`firmware="bios"`、`[acpi] bios_rsdp_loader=true`，
   ISO `freeldr.ini` 的 LiveImg Options 加 `/NODEBUG`。
 
-## 8. 交接后的建议顺序
+## 8. 后续开发建议顺序
 
 1. **ReactOS + easy-hypervisor**（用户优先级最高）：用 `/root/work/easy-hypervisor` 复现
    `0x69 IO1_INITIALIZATION_FAILED`，查 AHCI/中断路径；用 `KeDelayExecutionThread`/定时器
@@ -282,7 +282,7 @@ cd shims/<os> && ./build-rust.sh     # -> virtio_core_kmod.o（需 nightly + rus
 2. **illumos 合并后完整 8+2+EVRP**：修复测试环境的 QEMU 设备组合导致 SSH 不上的问题，
    分批挂设备完成全量实测并更新 `docs/shims.md`。
 3. **Haiku ehyp EVRP**：定位 `/put`/`/exec` 超时根因（evio-channel 收包/RPC 线程阻塞），
-   完成后更新 `docs/shims.md` 与 `develop.md`。
+   完成后更新 `docs/shims.md` 与 `Develop.md`。
 4. **DragonFly 多设备同挂**：定位 input 初始化挂起（softc/中断/资源冲突）。
 5. **PureDarwin INPUT/GPU/SND**：按 `docs/shims.md` 用 `kc-builder` 重建 boot KC 做完整回归。
 6. 每次实测结果及时更新 `docs/shims.md`，代码与文档提交并推送到 `origin/feat/evio`。
