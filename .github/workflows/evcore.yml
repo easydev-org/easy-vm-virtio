@@ -1,13 +1,15 @@
 name: evcore
 
-# Build the per-OS `evcore` guest drivers (the easy-vm-virtio shims) on GitHub Actions and
-# upload them as workflow artifacts (and, on a `v*` tag / manual publish, as a release).
+# Build the per-OS `evcore` guest drivers (the easy-vm-virtio shims) on GitHub Actions.
+# Every run uploads one artifact per OS (evcore-<os>); a push of a tag matching `v*` /
+# `evcore-*`, or a manual run with `release_tag` set, additionally publishes them as a
+# GitHub release.
 #
 #   cross  (ubuntu-26.04, no nested VM):  windows, haiku, redox, linux, freebsd, netbsd
 #   vm     (nested anyvm builder VM on a KVM runner): openbsd, dragonfly, illumos
-#   darwin (best-effort: needs the PureDarwin Kernel.framework/IOKit headers; fails soft)
+#   darwin is not built here (needs the PureDarwin Kernel.framework/IOKit headers).
 #
-# Asset names match the `evcore-v1` release consumed by easy-vm-filemod:
+# Release asset names match the `evcore-v1` release consumed by easy-vm-filemod:
 #   evcore-windows-amd64.sys  evcore-haiku-amd64  evcore-redox09-amd64  evcore-linux-amd64.ko
 #   evcore-freebsd-amd64.ko   evcore-netbsd-amd64.kmod
 #   evcore-openbsd-virtio_core_kmod.o  evcore-dragonfly-amd64.ko  evcore-illumos-amd64
@@ -16,6 +18,10 @@ on:
     inputs:
       os:
         description: "single OS (empty = all)"
+        required: false
+        default: ""
+      release_tag:
+        description: "publish the built artifacts as this release tag (empty = do not publish)"
         required: false
         default: ""
   push:
@@ -27,6 +33,7 @@ on:
       - "shims/**"
       - "Cargo.toml"
       - "Cargo.lock"
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -388,3 +395,49 @@ jobs:
           name: evcore-${{ matrix.os }}
           path: dist/*
           if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------------------
+  # Publish: only on a `v*` tag push or a workflow_dispatch with `release_tag` set. The
+  # assets use the exact names easy-vm-filemod's fileos/builder/fileos_agent.py downloads
+  # (evcore-<os>-amd64...), so a release can be consumed directly.
+  # ---------------------------------------------------------------------------------------
+  publish:
+    needs: [plan, cross, vm]
+    if: ${{ !cancelled() && needs.cross.result != 'failure' && needs.vm.result != 'failure' && (inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/evcore-')) }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all evcore artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+          OS_INPUT: ${{ inputs.os }}
+        run: |
+          set -eu
+          ls -la dist
+          if [ -z "${OS_INPUT:-}" ]; then
+            for f in \
+              evcore-windows-amd64.sys \
+              evcore-haiku-amd64 \
+              evcore-redox09-amd64 \
+              evcore-linux-amd64.ko \
+              evcore-freebsd-amd64.ko \
+              evcore-netbsd-amd64.kmod \
+              evcore-openbsd-virtio_core_kmod.o \
+              evcore-dragonfly-amd64.ko \
+              evcore-illumos-amd64; do
+              test -s "dist/$f" || { echo "::error::missing artifact dist/$f"; exit 1; }
+            done
+          fi
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" \
+              --notes "evcore guest drivers built by .github/workflows/evcore.yml from $GITHUB_SHA."
+          fi
+          gh release upload "$TAG" dist/* -R "$GITHUB_REPOSITORY" --clobber
