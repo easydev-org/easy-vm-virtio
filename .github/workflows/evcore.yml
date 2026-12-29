@@ -312,8 +312,15 @@ jobs:
           wskbd*          at pckbd? console ? mux 1       # /dev/wskbd*
           EOF_NB
           ./build.sh -m amd64 -U -u -j"$(nproc)" -O "$OBJ" kernel=EASYFSMOD
+          # Also build the stock GENERIC kernel: it has audio(4)/wscons (audio_attach_mi,
+          # wskbd_input, ...) that evcore.c's native registration needs, and it is what a
+          # netbsd-netbsd-GENERIC appliance boots. Build evcore against GENERIC's opt_*.h so
+          # the module's _KERNEL_OPT_* ABS symbols match the running kernel (a module built
+          # against another config's opt headers fails kobj_checksyms: "global symbol
+          # `_KERNEL_OPT_COMPAT_50' redefined").
+          ./build.sh -m amd64 -U -u -j"$(nproc)" -O "$OBJ" kernel=GENERIC
           TD="$(ls -d "$OBJ"/tooldir.*)/bin"
-          KB="$OBJ/sys/arch/amd64/compile/EASYFSMOD"
+          KB="$OBJ/sys/arch/amd64/compile/GENERIC"
           cd "$GITHUB_WORKSPACE/shims/netbsd"
           ./build-rust.sh
           make -f Makefile N="$GITHUB_WORKSPACE/work/netbsd" TD="$TD" S="$SRCDIR/sys" OBJ="$KB" \
