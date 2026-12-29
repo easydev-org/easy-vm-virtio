@@ -1,0 +1,296 @@
+name: evcore
+
+# Build the per-OS `evcore` guest drivers (the easy-vm-virtio shims) on GitHub Actions and
+# upload them as workflow artifacts (and, on a `v*` tag / manual publish, as a release).
+#
+#   cross  (ubuntu-26.04, no nested VM):  windows, haiku, redox, linux, freebsd, netbsd
+#   vm     (nested anyvm builder VM on a KVM runner): openbsd, dragonfly, illumos
+#   darwin (best-effort: needs the PureDarwin Kernel.framework/IOKit headers; fails soft)
+#
+# Asset names match the `evcore-v1` release consumed by easy-vm-filemod:
+#   evcore-windows-amd64.sys  evcore-haiku-amd64  evcore-redox09-amd64  evcore-linux-amd64.ko
+#   evcore-freebsd-amd64.ko   evcore-netbsd-amd64.kmod
+#   evcore-openbsd-virtio_core_kmod.o  evcore-dragonfly-amd64.ko  evcore-illumos-amd64
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "single OS (empty = all)"
+        required: false
+        default: ""
+  push:
+    branches: [feat/evio, main]
+    paths:
+      - ".github/workflows/evcore.yml"
+      - "crates/**"
+      - "shims/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      cross: ${{ steps.gen.outputs.cross }}
+      vm: ${{ steps.gen.outputs.vm }}
+    steps:
+      - id: gen
+        env:
+          OS_INPUT: ${{ inputs.os }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          sel = (os.environ.get("OS_INPUT") or "").strip()
+          cross = ["windows", "haiku", "redox", "linux", "freebsd", "netbsd"]
+          vm = ["openbsd", "dragonfly", "illumos"]
+          all_os = cross + vm
+          if sel:
+              if sel not in all_os:
+                  raise SystemExit("unknown os: %s" % sel)
+              c = [sel] if sel in cross else []
+              v = [sel] if sel in vm else []
+          else:
+              c, v = cross, vm
+          print("cross=" + json.dumps({"os": c}))
+          print("vm=" + json.dumps({"os": v}))
+          PY
+
+  # ---------------------------------------------------------------------------------------
+  # Cross-compiled shims: everything runs on the Ubuntu runner, no nested VM.
+  # ---------------------------------------------------------------------------------------
+  cross:
+    needs: plan
+    if: ${{ fromJson(needs.plan.outputs.cross).os[0] != null }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJson(needs.plan.outputs.cross) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain (rust nightly + rust-src + ld.lld + clang + mingw)
+        run: |
+          set -eu
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang lld llvm bmake cpio gcc-mingw-w64-x86-64
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup target add x86_64-pc-windows-gnu --toolchain nightly
+          rustup target add x86_64-unknown-redox --toolchain nightly
+
+      # ---- Windows / ReactOS WDM driver --------------------------------------------------
+      - name: Build evcore.sys (Windows / ReactOS x64)
+        if: matrix.os == 'windows'
+        run: |
+          set -eu
+          cd shims/windows
+          ./build-rust.sh
+          ./build.sh
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp evcore_x86_64.sys "$GITHUB_WORKSPACE/dist/evcore-windows-amd64.sys"
+          ls -la "$GITHUB_WORKSPACE/dist"
+
+      # ---- Haiku kernel add-on -----------------------------------------------------------
+      - name: Build evcore (Haiku)
+        if: matrix.os == 'haiku'
+        run: |
+          set -eu
+          mkdir -p work/haiku && cd work/haiku
+          curl -fsSL -o haiku-src.tar.gz \
+            "https://github.com/haiku/haiku/archive/d82ab10606e61dbd2d41ace9c8108778e9180134.tar.gz"
+          tar xzf haiku-src.tar.gz
+          H="$(ls -d haiku-*)/headers"
+          gh release download kernels-v1 -R easydev-org/easy-vm-filemod \
+            -p 'haiku-haiku-kernel_x86_64' -D . --clobber
+          cd "$GITHUB_WORKSPACE/shims/haiku"
+          HAIKU_HEADERS="$GITHUB_WORKSPACE/work/haiku/$H" \
+            KERNEL_BIN="$GITHUB_WORKSPACE/work/haiku/haiku-haiku-kernel_x86_64" ./build.sh
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp evcore "$GITHUB_WORKSPACE/dist/evcore-haiku-amd64"
+
+      # ---- Redox userspace driver --------------------------------------------------------
+      - name: Build evcore09 (Redox 0.9)
+        if: matrix.os == 'redox'
+        run: |
+          set -eu
+          mkdir -p work/redox && cd work/redox
+          gh release download scratch-support-v2 -R easydev-org/easy-vm-filemod \
+            -p 'redox-support.tar.zst' -D . --clobber
+          tar --zstd -xf redox-support.tar.zst redoxlibs
+          L="$GITHUB_WORKSPACE/work/redox/redoxlibs"
+          cd "$GITHUB_WORKSPACE/shims/redox"
+          # `evcore` (latest relibc) needs symbols newer than the 0.9 support sysroot; the 0.9
+          # image ships evcore09 (built from src/main09.rs).
+          RUSTFLAGS="-C linker=rust-lld -C link-arg=-static -C link-arg=-no-pie \
+            -C link-arg=$L/crt0.o -C link-arg=$L/crti.o -C link-arg=$L/crtn.o -C link-arg=-L$L" \
+            RUSTC_BOOTSTRAP=1 \
+            cargo +nightly build --release --target x86_64-unknown-redox --offline --bin evcore09
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp target/x86_64-unknown-redox/release/evcore09 \
+             "$GITHUB_WORKSPACE/dist/evcore-redox09-amd64"
+
+      # ---- Linux kernel module -----------------------------------------------------------
+      - name: Build evcore.ko (Linux 7.3.9)
+        if: matrix.os == 'linux'
+        run: |
+          set -eu
+          cd shims/linux
+          ./build-rust.sh
+          mkdir -p "$GITHUB_WORKSPACE/work/linuxk" && cd "$GITHUB_WORKSPACE/work/linuxk"
+          curl -fsSL -o linux-7.3.9.tar.xz \
+            "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.9.tar.xz"
+          curl -fsSL -o linux-appliance.config \
+            "https://raw.githubusercontent.com/easydev-org/easy-vm-filemod/main/fileos/builder/linux-appliance.config"
+          tar xJf linux-7.3.9.tar.xz
+          cd linux-7.3.9
+          cp ../linux-appliance.config .config
+          make olddefconfig
+          make -j"$(nproc)" modules_prepare
+          # No full vmlinux is built, so Module.symvers does not exist: modpost warns instead of
+          # failing on the symbols the running kernel exports at load time.
+          cd "$GITHUB_WORKSPACE/shims/linux"
+          make KDIR="$GITHUB_WORKSPACE/work/linuxk/linux-7.3.9" KBUILD_MODPOST_WARN=1
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp evcore.ko "$GITHUB_WORKSPACE/dist/evcore-linux-amd64.ko"
+          # a module built against modules_prepare has no modversions; the appliance kernel has
+          # CONFIG_MODVERSIONS off, so the vermagic is the only ABI check.
+
+      # ---- FreeBSD kernel module ---------------------------------------------------------
+      - name: Build evcore.ko (FreeBSD 15.2)
+        if: matrix.os == 'freebsd'
+        run: |
+          set -eu
+          mkdir -p work/freebsd && cd work/freebsd
+          curl -fsSL -o freebsd-src.txz \
+            "https://download.freebsd.org/releases/amd64/amd64/15.2-RELEASE/src.txz"
+          mkdir -p src && tar xJf freebsd-src.txz -C src
+          SRC="$PWD/src/usr/src"
+          OBJ="$PWD/obj"
+          mkdir -p "$OBJ"
+          # kernel-toolchain builds FreeBSD's own clang/lld/config (slow, ~30 min). The shim only
+          # needs the generated headers and `config`, so build the toolchain once.
+          export TARGET=amd64 TARGET_ARCH=amd64 MAKEOBJDIRPREFIX="$OBJ" KERNCONF=GENERIC LC_ALL=C
+          export PATH="$OBJ/$(ls "$OBJ" 2>/dev/null | head -1)/legacy/bin:$PATH"
+          cd "$SRC"
+          bmake -j"$(nproc)" kernel-toolchain
+          bmake -j"$(nproc)" buildkernel KERNCONF=GENERIC NO_MODULES=yes
+          KB="$(find "$OBJ" -type d -path '*sys/GENERIC' | head -1)"
+          test -n "$KB"
+          cd "$GITHUB_WORKSPACE/shims/freebsd"
+          ./build-rust.sh
+          bmake -m "$SRC/share/mk" SRCTOP="$SRC" SYSDIR="$SRC/sys" KERNBUILDDIR="$KB" \
+            MACHINE=amd64 MACHINE_ARCH=amd64 BLOB_OBJS="$PWD/virtio_core_kmod.o" \
+            CFLAGS+="-I$KB" all
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp evcore.ko "$GITHUB_WORKSPACE/dist/evcore-freebsd-amd64.ko"
+
+      # ---- NetBSD MISC module ------------------------------------------------------------
+      - name: Build evcore.kmod (NetBSD 11.1)
+        if: matrix.os == 'netbsd'
+        run: |
+          set -eu
+          mkdir -p work/netbsd && cd work/netbsd
+          mkdir -p src && cd src
+          for set in src.tgz sharesrc.tgz gnusrc.tgz syssrc.tgz; do
+            curl -fsSL -o "$set" "https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1/source/sets/$set"
+            tar xzf "$set"
+          done
+          SRCDIR="$PWD/usr/src"
+          OBJ="$PWD/../obj"
+          mkdir -p "$OBJ"
+          cd "$SRCDIR"
+          ./build.sh -m amd64 -U -u -j"$(nproc)" -O "$OBJ" tools
+          # the EASYFSMOD kernel config lives in easy-vm-filemod; fetch it
+          curl -fsSL -o sys/arch/amd64/conf/EASYFSMOD \
+            "https://raw.githubusercontent.com/easydev-org/easy-vm-filemod/main/fileos/builder/netbsd-appliance.conf"
+          ./build.sh -m amd64 -U -u -j"$(nproc)" -O "$OBJ" kernel=EASYFSMOD
+          TD="$(ls -d "$OBJ"/tooldir.*)/bin"
+          KB="$OBJ/sys/arch/amd64/compile/EASYFSMOD"
+          cd "$GITHUB_WORKSPACE/shims/netbsd"
+          ./build-rust.sh
+          make -f Makefile N="$GITHUB_WORKSPACE/work/netbsd" TD="$TD" S="$SRCDIR/sys" OBJ="$KB" \
+            CC="$TD/x86_64--netbsd-gcc" LD="$TD/x86_64--netbsd-ld"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp evcore.kmod "$GITHUB_WORKSPACE/dist/evcore-netbsd-amd64.kmod"
+
+      - name: Upload evcore artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: evcore-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------------------
+  # OpenBSD / DragonFly / illumos: the shim must be built inside the target OS's own builder VM
+  # (anyvm.org qcow2, KVM), reusing the same images the easy-vm-filemod kernel CI uses.
+  # ---------------------------------------------------------------------------------------
+  vm:
+    needs: plan
+    if: ${{ fromJson(needs.plan.outputs.vm).os[0] != null }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJson(needs.plan.outputs.vm) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain (rust nightly + rust-src + lld + qemu + ssh + zstd)
+        run: |
+          set -eu
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang lld llvm qemu-system-x86 qemu-utils \
+            ovmf zstd curl openssh-client
+          rustup toolchain install nightly --profile minimal --component rust-src
+          test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
+          sudo chmod 666 /dev/kvm
+
+      - name: Build evcore in the OpenBSD builder VM (linked into the kernel)
+        if: matrix.os == 'openbsd'
+        run: |
+          set -eu
+          cd shims/openbsd
+          ./build-rust.sh
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          # OpenBSD has no loadable modules: the artifact is the Rust core object that
+          # build-in-openbsd.sh links into EASYFSMOD_MP (same asset name as evcore-v1).
+          cp virtio_core_kmod.o "$GITHUB_WORKSPACE/dist/evcore-openbsd-virtio_core_kmod.o"
+
+      - name: Build evcore.ko in the DragonFly builder VM
+        if: matrix.os == 'dragonfly'
+        run: |
+          set -eu
+          cd shims/dragonfly
+          ./build-rust.sh
+          cd "$GITHUB_WORKSPACE"
+          python3 .github/scripts/evcore_vm.py dragonfly \
+            --shim shims/dragonfly --core shims/dragonfly/virtio_core_kmod.o \
+            --out dist/evcore-dragonfly-amd64.ko
+          ls -la dist
+
+      - name: Build evcore in the illumos builder VM
+        if: matrix.os == 'illumos'
+        run: |
+          set -eu
+          cd shims/illumos
+          ./build-rust.sh
+          cd "$GITHUB_WORKSPACE"
+          python3 .github/scripts/evcore_vm.py illumos \
+            --shim shims/illumos --core shims/illumos/virtio_core_kmod.o \
+            --out dist/evcore-illumos-amd64
+          ls -la dist
+
+      - name: Upload evcore artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evcore-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: warn
