@@ -151,15 +151,14 @@ def build_dragonfly(shim, core, out):
                        "make -j4 WERROR= KERNEL=kernel 2>&1 | tail -5", timeout=3600)
         say("kernel build rc=%d %s" % (rc, (o or "").strip()[-200:]))
         # DragonFly's base binutils ld (2.17-era) segfaults linking evcore.o + the Rust core
-        # ("collect2: fatal error: ld terminated with signal 11"). bsd.kmod.mk links with `cc`,
-        # which runs collect2 -> ld from its search path. Wrap cc so gcc is told to look for ld/as
-        # in the toolchain's binutils 2.34 dir (-B), and pass that wrapper as both CC and LD.
-        rc, o = vm.run("mkdir -p /tmp/evbuild /tmp/evbin && cp /tmp/evcore.c /tmp/evcore_abi.h /tmp/virtio_core_kmod.o /tmp/evcore-Makefile /tmp/evbuild/ && "
-                       "printf '#!/bin/sh\\nexec /usr/bin/cc -B/usr/libexec/binutils234/elf \"$@\"\\n' > /tmp/evbin/cc && "
-                       "chmod +x /tmp/evbin/cc && "
+        # ("collect2: fatal error: ld terminated with signal 11"). bsd.kmod.mk's final link runs
+        # `cc -nostdlib ... -r`, i.e. gcc's collect2. Compile evcore.o with make, then do the
+        # relocatable link directly with the toolchain's binutils 2.34 ld.bfd (no collect2).
+        rc, o = vm.run("mkdir -p /tmp/evbuild && cp /tmp/evcore.c /tmp/evcore_abi.h /tmp/virtio_core_kmod.o /tmp/evcore-Makefile /tmp/evbuild/ && "
                        "cd /tmp/evbuild && mv evcore-Makefile Makefile && "
-                       "make KERNBUILDDIR=/usr/obj/usr/src/sys/EASYFSMOD64 WERROR= CC=/tmp/evbin/cc LD=/tmp/evbin/cc > /tmp/evbuild/make.log 2>&1; "
-                       "tail -8 /tmp/evbuild/make.log", timeout=1800)
+                       "make KERNBUILDDIR=/usr/obj/usr/src/sys/EASYFSMOD64 WERROR= evcore.o > /tmp/evbuild/make.log 2>&1; "
+                       "tail -4 /tmp/evbuild/make.log; "
+                       "/usr/libexec/binutils234/elf/ld.bfd -r -o evcore.ko evcore.o virtio_core_kmod.o && echo LINK_OK || echo LINK_FAIL", timeout=1800)
         say("evcore build rc=%d %s" % (rc, (o or "").strip()[-300:]))
         rc, o = vm.run("test -s /tmp/evbuild/evcore.ko && echo KO_YES || echo KO_NO")
         if "KO_YES" not in (o or ""):
