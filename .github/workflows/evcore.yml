@@ -325,6 +325,10 @@ jobs:
           ./build-rust.sh
           make -f Makefile N="$GITHUB_WORKSPACE/work/netbsd" TD="$TD" S="$SRCDIR/sys" OBJ="$KB" \
             CC="$TD/x86_64--netbsd-gcc" LD="$TD/x86_64--netbsd-ld"
+          # The retpoline thunk emitted by -mindirect-branch=thunk is also defined GLOBAL HIDDEN
+          # by the kernel; a module that exports it fails kobj_checksyms with "global symbol
+          # `__x86_indirect_thunk_rax' redefined". Keep the module's copy local.
+          objcopy --localize-symbol=__x86_indirect_thunk_rax evcore.kmod
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp evcore.kmod "$GITHUB_WORKSPACE/dist/evcore-netbsd-amd64.kmod"
 
