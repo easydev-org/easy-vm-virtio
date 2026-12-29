@@ -824,43 +824,51 @@ static struct FileOpsTable evcore_ops = {
 
 /* ---- worker thread ---- */
 
+/* kthreads inherit kthreadd's fs (usually NULL): adopt the filesystem
+ * context that PID 1 left behind.  Linux 7.3.9 moved this to
+ * userspace_init_fs (init_task.fs stays init_fs, which is the pre-pivot
+ * rootfs); older kernels keep it in init_task.fs.
+ * Both the virtio-serial worker and the evio-channel worker serve EVRP, so
+ * both must call this: without it the evio-channel thread's root is the
+ * empty pre-pivot rootfs and every FS_* RPC returns ENOENT. */
+static void evcore_adopt_init_fs(void)
+{
+	extern struct task_struct init_task;
+	extern struct fs_struct *userspace_init_fs;
+	struct fs_struct *init_fs_ctx = userspace_init_fs;
+	struct path root, pwd;
+
+	if (!init_fs_ctx)
+		init_fs_ctx = init_task.fs;
+	if (!init_fs_ctx || !current->fs)
+		return;
+	read_seqlock_excl(&init_fs_ctx->seq);
+	root = init_fs_ctx->root;
+	pwd = init_fs_ctx->pwd;
+	path_get(&root);
+	path_get(&pwd);
+	read_sequnlock_excl(&init_fs_ctx->seq);
+	write_seqlock(&current->fs->seq);
+	{
+		struct path old_root = current->fs->root;
+		struct path old_pwd = current->fs->pwd;
+
+		current->fs->root = root;
+		current->fs->pwd = pwd;
+		write_sequnlock(&current->fs->seq);
+		if (old_root.dentry)
+			path_put(&old_root);
+		if (old_pwd.dentry)
+			path_put(&old_pwd);
+	}
+	current->fs->umask = 0022;
+}
+
 static int evcore_thread(void *arg)
 {
 	struct evcore_dev *sc = arg;
 
-	/* kthreads inherit kthreadd's fs (usually NULL): adopt the filesystem
-	 * context that PID 1 left behind.  Linux 7.3.9 moved this to
-	 * userspace_init_fs (init_task.fs stays init_fs, which is the pre-pivot
-	 * rootfs); older kernels keep it in init_task.fs. */
-	extern struct task_struct init_task;
-	extern struct fs_struct *userspace_init_fs;
-	struct fs_struct *init_fs_ctx = userspace_init_fs;
-	if (!init_fs_ctx)
-		init_fs_ctx = init_task.fs;
-	if (init_fs_ctx && current->fs) {
-		struct path root, pwd;
-
-		read_seqlock_excl(&init_fs_ctx->seq);
-		root = init_fs_ctx->root;
-		pwd = init_fs_ctx->pwd;
-		path_get(&root);
-		path_get(&pwd);
-		read_sequnlock_excl(&init_fs_ctx->seq);
-		write_seqlock(&current->fs->seq);
-		{
-			struct path old_root = current->fs->root;
-			struct path old_pwd = current->fs->pwd;
-
-			current->fs->root = root;
-			current->fs->pwd = pwd;
-			write_sequnlock(&current->fs->seq);
-			if (old_root.dentry)
-				path_put(&old_root);
-			if (old_pwd.dentry)
-				path_put(&old_pwd);
-		}
-		current->fs->umask = 0022;
-	}
+	evcore_adopt_init_fs();
 	while (!kthread_should_stop()) {
 		virtio_serial_poll();
 		virtio_rpc_poll();
@@ -1721,6 +1729,7 @@ static int evio_thread(void *arg)
 {
 	struct evcore_dev *sc = arg;
 
+	evcore_adopt_init_fs();
 	while (!kthread_should_stop()) {
 		evio_channel_poll();
 		virtio_rpc_poll_evio();
