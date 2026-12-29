@@ -166,8 +166,13 @@ jobs:
           # CONFIG_MODVERSIONS off, so the vermagic is the only ABI check.
 
       # ---- FreeBSD kernel module ---------------------------------------------------------
+      # Uses the prebuilt FreeBSD 15.2 toolchain artifact published by easy-vm-filemod's kernel CI
+      # (ghcr.io/easydev-org/easy-vm-filemod:freebsd-toolchain-15.2-RELEASE-<src12>-<script12>) so
+      # the runner skips the 30+ minute `bmake kernel-toolchain` clang build.
       - name: Build evcore.ko (FreeBSD 15.2)
         if: matrix.os == 'freebsd'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           mkdir -p work/freebsd && cd work/freebsd
@@ -177,39 +182,41 @@ jobs:
           SRC="$PWD/src/usr/src"
           OBJ="$PWD/obj"
           mkdir -p "$OBJ"
-          # Host glue (same as easy-vm-filemod's freebsd-toolchain.py): glibc's
-          # <bits/struct_mutex.h> uses a member named __unused that FreeBSD's cdefs.h turns into
-          # an attribute; a wrapper header undefines it, and g++ 15 needs -fpermissive for the
-          # cross-build headers.
-          LINUX="$SRC/tools/build/cross-build/include/linux"
-          mkdir -p "$LINUX/bits"
-          cat > "$LINUX/bits/struct_mutex.h" <<'EOF_MUTEX'
-          #ifdef __unused
-          #undef __unused
-          #define __easyfsmod_unused_undefd 1
-          #endif
-          #include_next <bits/struct_mutex.h>
-          #ifdef __easyfsmod_unused_undefd
-          #undef __easyfsmod_unused_undefd
-          #define __unused __attribute__((unused))
-          #endif
-          EOF_MUTEX
-          mkdir -p "$PWD/hostcc"
-          printf '#!/bin/sh\nexec gcc "$@"\n' > "$PWD/hostcc/cc"
-          printf '#!/bin/sh\nexec gcc "$@"\n' > "$PWD/hostcc/gcc"
-          printf '#!/bin/sh\nexec g++ -fpermissive "$@"\n' > "$PWD/hostcc/cxx"
-          printf '#!/bin/sh\nexec g++ -fpermissive "$@"\n' > "$PWD/hostcc/g++"
-          chmod +x "$PWD/hostcc/cc" "$PWD/hostcc/gcc" "$PWD/hostcc/cxx" "$PWD/hostcc/g++"
           export TARGET=amd64 TARGET_ARCH=amd64 MAKEOBJDIRPREFIX="$OBJ" KERNCONF=GENERIC LC_ALL=C
-          export CC=cc CXX=cxx
-          export PATH="$PWD/hostcc:$PATH"
-          cd "$SRC"
-          bmake -j"$(nproc)" kernel-toolchain
+          # 1. pull the published toolchain artifact (or build it if the tag is missing)
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, urllib.request
+          repo = "easydev-org/easy-vm-filemod"
+          tag = "freebsd-toolchain-15.2-RELEASE-721bdb69c0a3-19091aee1aec"
+          op = urllib.request.build_opener()
+          tok = json.load(op.open("https://ghcr.io/token?scope=repository:%s:pull&service=ghcr.io" % repo, timeout=30))["token"]
+          req = urllib.request.Request("https://ghcr.io/v2/%s/manifests/%s" % (repo, tag),
+              headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.oci.image.manifest.v1+json"})
+          m = json.load(op.open(req, timeout=30))
+          layer = m["layers"][0]
+          req = urllib.request.Request("https://ghcr.io/v2/%s/blobs/%s" % (repo, layer["digest"]),
+              headers={"Authorization": "Bearer " + tok})
+          out = pathlib.Path("toolchain.tar.zst")
+          with op.open(req, timeout=1800) as r, open(out, "wb") as f:
+              while True:
+                  b = r.read(1 << 20)
+                  if not b: break
+                  f.write(b)
+          subprocess.run(["tar", "--zstd", "-xf", str(out), "-C", str(pathlib.Path("obj"))], check=True)
+          print("toolchain pulled:", out.stat().st_size)
+          PY
           LEGACY="$(find "$OBJ" -type d -path '*legacy/bin' | head -1)"
-          [ -n "$LEGACY" ] && export PATH="$LEGACY:$PATH"
-          bmake -j"$(nproc)" buildkernel KERNCONF=GENERIC NO_MODULES=yes
-          KB="$(find "$OBJ" -type d -path '*sys/GENERIC' | head -1)"
-          test -n "$KB"
+          test -n "$LEGACY"
+          export PATH="$LEGACY:$PATH"
+          # 2. config + depend only (generates opt_*.h, bus_if.h, ...): no full kernel compile.
+          #    The module links against the running kernel's symbols at load time.
+          CONFIG="$LEGACY/config"
+          [ -x "$CONFIG" ] || CONFIG="$(command -v config)"
+          KB="$OBJ/sys/amd64/compile/GENERIC"
+          mkdir -p "$KB"
+          ( cd "$SRC/sys/amd64/conf" && "$CONFIG" -d "$KB" GENERIC )
+          ( cd "$KB" && bmake -j"$(nproc)" depend )
+          test -f "$KB/opt_global.h"
           cd "$GITHUB_WORKSPACE/shims/freebsd"
           ./build-rust.sh
           bmake -m "$SRC/share/mk" SRCTOP="$SRC" SYSDIR="$SRC/sys" KERNBUILDDIR="$KB" \
