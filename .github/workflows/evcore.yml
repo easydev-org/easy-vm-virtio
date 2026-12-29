@@ -109,7 +109,8 @@ jobs:
           # `haiku-src.tar.gz` also matches haiku-*; pick the extracted source directory only.
           H="$PWD/$(find . -maxdepth 1 -type d -name 'haiku-*' | head -1)/headers"
           test -f "$H/os/drivers/Drivers.h" || { echo "Drivers.h missing under $H"; ls "$H" | head; exit 1; }
-          gh release download kernels-v1 -R easydev-org/easy-vm-filemod \
+          # unauthenticated gh hits the API rate limit on shared runners; pass the job token
+          GH_TOKEN="${{ github.token }}" gh release download kernels-v1 -R easydev-org/easy-vm-filemod \
             -p 'haiku-haiku-kernel_x86_64' -D . --clobber
           cd "$GITHUB_WORKSPACE/shims/haiku"
           HAIKU_HEADERS="$H" \
@@ -123,7 +124,7 @@ jobs:
         run: |
           set -eu
           mkdir -p work/redox && cd work/redox
-          gh release download scratch-support-v2 -R easydev-org/easy-vm-filemod \
+          GH_TOKEN="${{ github.token }}" gh release download scratch-support-v2 -R easydev-org/easy-vm-filemod \
             -p 'redox-support.tar.zst' -D . --clobber
           tar --zstd -xf redox-support.tar.zst redoxlibs
           L="$GITHUB_WORKSPACE/work/redox/redoxlibs"
