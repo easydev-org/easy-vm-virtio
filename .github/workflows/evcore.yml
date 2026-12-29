@@ -205,13 +205,46 @@ jobs:
           subprocess.run(["tar", "--zstd", "-xf", str(out), "-C", str(pathlib.Path("obj"))], check=True)
           print("toolchain pulled:", out.stat().st_size)
           PY
+          # The published toolchain artifact was built in a different workspace, so its
+          # symlinks are absolute paths into that builder's tree (freebsd-obj/...,
+          # work-freebsd/freebsd-src/..., work-freebsd/hostcc/...). Rewrite them to this
+          # checkout's paths: otherwise tmp/usr/bin/cc is a dangling link and `cc` resolves
+          # to the host gcc ("code model kernel does not support PIC mode").
+          mkdir -p "$PWD/hostcc"
+          printf '#!/bin/sh\nexec gcc "$@"\n' > "$PWD/hostcc/cc"
+          printf '#!/bin/sh\nexec gcc "$@"\n' > "$PWD/hostcc/gcc"
+          printf '#!/bin/sh\nexec g++ -fpermissive "$@"\n' > "$PWD/hostcc/cxx"
+          printf '#!/bin/sh\nexec g++ -fpermissive "$@"\n' > "$PWD/hostcc/g++"
+          chmod +x "$PWD/hostcc/"*
+          OBJ="$OBJ" SRC="$SRC" HOSTCC="$PWD/hostcc" python3 - <<'PY'
+          import os, pathlib
+          OBJ = pathlib.Path(os.environ["OBJ"]).resolve()
+          SRC = pathlib.Path(os.environ["SRC"]).resolve()
+          HOSTCC = pathlib.Path(os.environ["HOSTCC"]).resolve()
+          fixed = 0
+          for root, dirs, files in os.walk(OBJ):
+              for name in dirs + files:
+                  p = pathlib.Path(root) / name
+                  if not p.is_symlink():
+                      continue
+                  t = os.readlink(p)
+                  new = None
+                  for marker, root_path in (("freebsd-obj/", OBJ), ("work-freebsd/freebsd-src/", SRC),
+                                            ("work-freebsd/hostcc/", HOSTCC)):
+                      if marker in t:
+                          cand = root_path / t.split(marker, 1)[1]
+                          if cand.exists():
+                              new = str(cand)
+                              break
+                  if new:
+                      p.unlink(); p.symlink_to(new); fixed += 1
+          print("symlinks repaired:", fixed)
+          PY
           LEGACY="$(find "$OBJ" -type d -path '*legacy/bin' | head -1)"
           test -n "$LEGACY"
-          # kernel-toolchain also built the cross compiler into WORLDTMP (tmp/usr/bin/cc is the
-          # FreeBSD-targeting clang); the `depend` phase compiles genoffset.o with -mcmodel=kernel,
-          # which the host gcc rejects ("code model kernel does not support PIC mode").
           TMPBIN="$(find "$OBJ" -type d -path '*tmp/usr/bin' | head -1)"
           test -n "$TMPBIN"
+          test -x "$TMPBIN/cc"
           export PATH="$TMPBIN:$LEGACY:$PATH"
           export CC=cc
           command -v cc; cc --version 2>&1 | head -1
@@ -225,13 +258,13 @@ jobs:
           ( cd "$KB" && bmake -m "$SRC/share/mk" SRCTOP="$SRC" SYSDIR="$SRC/sys" \
               MACHINE=amd64 MACHINE_ARCH=amd64 -j"$(nproc)" depend )
           test -f "$KB/opt_global.h"
+          # 3. compile + relocatable link with the host clang (build-ko.sh: explicit FreeBSD
+          #    kernel include paths + -mcmodel=kernel, asserts there are no R_X86_64_32 relocs).
           cd "$GITHUB_WORKSPACE/shims/freebsd"
           ./build-rust.sh
-          bmake -m "$SRC/share/mk" SRCTOP="$SRC" SYSDIR="$SRC/sys" KERNBUILDDIR="$KB" \
-            MACHINE=amd64 MACHINE_ARCH=amd64 BLOB_OBJS="$PWD/virtio_core_kmod.o" \
-            CFLAGS+="-I$KB" all
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp evcore.ko "$GITHUB_WORKSPACE/dist/evcore-freebsd-amd64.ko"
+          FREEBDS_SRC="$SRC" KBUILD="$KB" OUT="$GITHUB_WORKSPACE/dist/evcore-freebsd-amd64.ko" \
+            bash ./build-ko.sh
+          ls -la "$GITHUB_WORKSPACE/dist"
 
       # ---- NetBSD MISC module ------------------------------------------------------------
       - name: Build evcore.kmod (NetBSD 11.1)
