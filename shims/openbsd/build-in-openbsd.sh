@@ -10,7 +10,7 @@ cp "$ABI" /usr/src/sys/dev/pci/evcore_abi.h
 grep -q '^device evcore' /usr/src/sys/conf/files || echo 'device evcore: wskbddev, audio' >> /usr/src/sys/conf/files
 grep -q 'attach.*evcore at pci' /usr/src/sys/dev/pci/files.pci || \
     printf '\nattach\tevcore at pci\nfile\tdev/pci/evcore.c\t\tevcore\n' >> /usr/src/sys/dev/pci/files.pci
-awk 'BEGIN{n=split("inteldrm intagp radeondrm amdgpu iwm iwx athn rtw rtwn bwfm ath uvideo utvfu virtio vioblk vio viomb viornd vioscsi vmmci viocon viogpu",a," ");for(i=1;i<=n;i++)b[a[i]]=1} {line=$0; if (line ~ /^[ \t]*#/ || NF<3) {print line; next} if ($2=="at") {dd=$1; pp=$3; sub(/[0-9?*]+$/,"",dd); sub(/[0-9?*]+$/,"",pp); if (dd in b || pp in b) {print "#" line; next}} print line} END{print ""; print "option MULTIPROCESSOR"; print "cpu* at mainbus?"; print "evcore* at pci?"; print "wskbd* at evcore? mux 1"; print "audio* at evcore?"}' /usr/src/sys/arch/amd64/conf/GENERIC > /usr/src/sys/arch/amd64/conf/EASYFSMOD_MP
+awk 'BEGIN{n=split("inteldrm intagp radeondrm amdgpu iwm iwx athn rtw rtwn bwfm ath uvideo utvfu viocon viogpu",a," ");for(i=1;i<=n;i++)b[a[i]]=1} {line=$0; if (line ~ /^[ \t]*#/ || NF<3) {print line; next} if ($2=="at") {dd=$1; pp=$3; sub(/[0-9?*]+$/,"",dd); sub(/[0-9?*]+$/,"",pp); if (dd in b || pp in b) {print "#" line; next}} print line} END{print ""; print "option MULTIPROCESSOR"; print "cpu* at mainbus?"; print "evcore* at pci?"; print "wskbd* at evcore? mux 1"; print "audio* at evcore?"}' /usr/src/sys/arch/amd64/conf/GENERIC > /usr/src/sys/arch/amd64/conf/EASYFSMOD_MP
 # Register evio_blk in bdevsw slot 19 (was the unused RAIDframe placeholder).
 CONFC=/usr/src/sys/arch/amd64/amd64/conf.c
 if ! grep -q evio_blk_open "$CONFC"; then

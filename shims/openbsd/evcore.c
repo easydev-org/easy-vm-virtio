@@ -2375,9 +2375,20 @@ evcore_match(struct device *parent, void *match, void *aux)
 
 	if (PCI_VENDOR(pa->pa_id) != PCI_VENDOR_QUMRANET)
 		return (0);
-	if (PCI_PRODUCT(pa->pa_id) < 0x1040 || PCI_PRODUCT(pa->pa_id) > 0x107f)
+	/*
+	 * Only claim the functions evcore actually implements: virtio-serial (EVRP,
+	 * 0x1043), evio-channel (0x106a, EVRP over evio-channel) and evio-shmem
+	 * (0x106b).  Leave virtio-blk/net/rng/balloon/scsi (0x1041/0x1042/0x1044/
+	 * 0x1045/0x1004...) to OpenBSD's native virtio/vioblk/vio/viornd/vioscsi
+	 * drivers so the root disk and network keep working (otherwise the root
+	 * device becomes evio-blk0a and /dev/sd0a in fstab/boot.conf is not the
+	 * root disk).
+	 */
+	if (PCI_PRODUCT(pa->pa_id) != 0x1043 &&
+	    PCI_PRODUCT(pa->pa_id) != 0x106a &&
+	    PCI_PRODUCT(pa->pa_id) != 0x106b)
 		return (0);
-	/* Beat the generic virtio_pci / vioblk / vio drivers (return 1) for our functions. */
+	/* Beat the generic virtio_pci driver (return 1) for our functions. */
 	return (2);
 }
 
