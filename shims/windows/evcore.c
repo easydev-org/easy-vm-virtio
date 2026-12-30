@@ -1882,11 +1882,32 @@ ev_rpc_thread(PVOID ctx)
 	for (;;) {
 		evio_channel_poll();
 		virtio_rpc_poll_evio();
-		{
-			LARGE_INTEGER due;
-			due.QuadPart = -20000LL; /* 2 ms */
-			KeDelayExecutionThread(KernelMode, FALSE, &due);
-		}
+		/* Poll in a short spin instead of KeDelayExecutionThread: on ReactOS x64 the
+		 * relative timer wakeup was never observed to fire for a boot-start thread. */
+		KeStallExecutionProcessor(200);
+	}
+}
+
+/* ReactOS x64 detection for the boot-start EVRP workaround: its ntoskrnl does not export
+ * ZwFlushBuffersFile (Windows does). */
+static int ev_is_reactos(void)
+{
+	UNICODE_STRING fn;
+	RtlInitUnicodeString(&fn, L"ZwFlushBuffersFile");
+	return MmGetSystemRoutineAddress(&fn) == NULL;
+}
+
+/* ReactOS x64 + easy-hypervisor: after the boot-start drivers finish, the kernel does not
+ * schedule new system threads (measured: PsCreateSystemThread succeeds but the thread
+ * never runs), so the EVRP server must be driven from the boot-start context itself.
+ * Poll forever here; the guest stays at boot-start but EVRP works. On QEMU/Windows the
+ * thread path is used and this is not entered. */
+static void ev_rpc_poll_forever(void)
+{
+	for (;;) {
+		evio_channel_poll();
+		virtio_rpc_poll_evio();
+		KeStallExecutionProcessor(200);
 	}
 }
 
@@ -2183,6 +2204,7 @@ static int ev_try_evio_rpc(void)
 				    virtio_rpc_init(&sEvrpOps, (const uint8_t *)"windows",
 					(const uint8_t *)"fileos-windows-1") == 0) {
 					HANDLE th = NULL;
+					NTSTATUS tst;
 					sEvioRpc = 1;
 					/* Negotiate the evio control plane BEFORE starting the RPC poll
 					 * thread: evio_ctrl_init() polls the channel itself and the Rust
@@ -2205,8 +2227,9 @@ static int ev_try_evio_rpc(void)
 					evio_ctrl_set_hotplug(w_ctrl_volume, w_ctrl_port);
 					ev_report("evio-ctrl: init=%d negotiated=%d caps=%x\n",
 					    (int)crc, (int)evio_ctrl_negotiated(), (unsigned)evio_ctrl_caps());
-					if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
-						NULL, NULL, ev_rpc_thread, NULL))) {
+					tst = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
+						NULL, NULL, ev_rpc_thread, NULL);
+					if (NT_SUCCESS(tst)) {
 						ZwClose(th);
 						sEvrpStarted = 1;
 						sEvKeepBars = 1;
@@ -2381,6 +2404,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 			run_all();
 			(void)ev_write_report();
 			ev_com1_write("EVCORE_REPORT_END\r\n", 19);
+			if (ev_is_reactos())
+				ev_rpc_poll_forever();
 			return STATUS_SUCCESS;
 		}
 	}
