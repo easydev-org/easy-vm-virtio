@@ -1004,7 +1004,7 @@ struct evio_blk_dev_softc {
 	struct evcore_softc *ev;
 };
 
-CFDRIVER_DECL(evio_blk, DV_DISK, NULL);
+CFDRIVER_DECL(evblk, DV_DISK, NULL);
 
 static devmajor_t evio_blk_bmajor = -1, evio_blk_cmajor = -1;
 static devmajor_t evio_net_bmajor = -1, evio_net_cmajor = -1;
@@ -1038,7 +1038,7 @@ evio_blk_detach_dev(device_t self, int flags)
 	return (0);
 }
 
-CFATTACH_DECL3_NEW(evio_blk, sizeof(struct evio_blk_dev_softc),
+CFATTACH_DECL3_NEW(evblk, sizeof(struct evio_blk_dev_softc),
     evio_blk_match, evio_blk_attach_dev, evio_blk_detach_dev, NULL, NULL, NULL,
     DVF_DETACH_SHUTDOWN);
 
@@ -1048,7 +1048,7 @@ static device_t evio_blk_pdev;
 static struct evcore_softc *
 evio_blk_lookup(dev_t dev)
 {
-	device_t d = device_lookup(&evio_blk_cd, DISKUNIT(dev));
+	device_t d = device_lookup(&evblk_cd, DISKUNIT(dev));
 	struct evio_blk_dev_softc *dsc;
 
 	if (d == NULL)
@@ -1073,7 +1073,7 @@ static const struct bdevsw evio_blk_bdevsw = {
 	.d_flag = D_DISK,
 };
 
-static const struct cdevsw evio_blk_cdevsw = {
+static const struct cdevsw evblk_cdevsw = {
 	.d_open = evio_blk_open,
 	.d_close = evio_blk_close,
 	.d_read = evio_blk_read,
@@ -1094,19 +1094,19 @@ evio_blk_devsw_init(void)
 	int error;
 
 	evio_blk_bmajor = evio_blk_cmajor = -1;
-	error = devsw_attach("evio-blk", &evio_blk_bdevsw, &evio_blk_bmajor,
-	    &evio_blk_cdevsw, &evio_blk_cmajor);
+	error = devsw_attach("evblk", &evio_blk_bdevsw, &evio_blk_bmajor,
+	    &evblk_cdevsw, &evio_blk_cmajor);
 	if (error != 0)
 		return (error);
-	error = config_cfdriver_attach(&evio_blk_cd);
+	error = config_cfdriver_attach(&evblk_cd);
 	if (error != 0) {
-		devsw_detach(&evio_blk_bdevsw, &evio_blk_cdevsw);
+		devsw_detach(&evio_blk_bdevsw, &evblk_cdevsw);
 		return (error);
 	}
-	error = config_cfattach_attach(evio_blk_cd.cd_name, &evio_blk_ca);
+	error = config_cfattach_attach(evblk_cd.cd_name, &evblk_ca);
 	if (error != 0) {
-		config_cfdriver_detach(&evio_blk_cd);
-		devsw_detach(&evio_blk_bdevsw, &evio_blk_cdevsw);
+		config_cfdriver_detach(&evblk_cd);
+		devsw_detach(&evio_blk_bdevsw, &evblk_cdevsw);
 		return (error);
 	}
 	return (0);
@@ -1115,9 +1115,9 @@ evio_blk_devsw_init(void)
 static void
 evio_blk_devsw_fini(void)
 {
-	(void)config_cfattach_detach(evio_blk_cd.cd_name, &evio_blk_ca);
-	(void)config_cfdriver_detach(&evio_blk_cd);
-	devsw_detach(&evio_blk_bdevsw, &evio_blk_cdevsw);
+	(void)config_cfattach_detach(evblk_cd.cd_name, &evblk_ca);
+	(void)config_cfdriver_detach(&evblk_cd);
+	devsw_detach(&evio_blk_bdevsw, &evblk_cdevsw);
 }
 
 struct evio_net_dev_softc {
@@ -1246,8 +1246,9 @@ static int
 evio_blk_diskstart(device_t self, struct buf *bp)
 {
 	struct evcore_softc *sc = evio_blk_dev_ev(self);
-	uint64_t sector = (uint64_t)bp->b_rawblkno * 8;
+	uint64_t sector = (uint64_t)bp->b_rawblkno; /* DEV_BSIZE blocks == virtio 512B sectors */
 	int rc;
+
 
 	mutex_enter(&sc->blk_mutex);
 	if ((bp->b_flags & B_READ) != 0)
@@ -1301,7 +1302,23 @@ evio_blk_lastclose(device_t self)
 	return (0);
 }
 
+static int
+evio_blk_dk_open(dev_t dev, int flags, int fmt, struct lwp *l)
+{
+	(void)dev; (void)flags; (void)fmt; (void)l;
+	return (0);
+}
+
+static int
+evio_blk_dk_close(dev_t dev, int flags, int fmt, struct lwp *l)
+{
+	(void)dev; (void)flags; (void)fmt; (void)l;
+	return (0);
+}
+
 static const struct dkdriver evio_blk_dkdriver = {
+	.d_open = evio_blk_dk_open,
+	.d_close = evio_blk_dk_close,
 	.d_strategy = evio_blk_strategy,
 	.d_minphys = minphys,
 	.d_diskstart = evio_blk_diskstart,
@@ -1342,8 +1359,8 @@ evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars)
 		bs = DEV_BSIZE;
 	mutex_init(&sc->blk_mutex, MUTEX_DEFAULT, IPL_BIO);
 	memset(&evio_blk_cfdata, 0, sizeof(evio_blk_cfdata));
-	evio_blk_cfdata.cf_name = evio_blk_cd.cd_name;
-	evio_blk_cfdata.cf_atname = evio_blk_cd.cd_name;
+	evio_blk_cfdata.cf_name = evblk_cd.cd_name;
+	evio_blk_cfdata.cf_atname = evblk_cd.cd_name;
 	evio_blk_cfdata.cf_unit = 0;
 	evio_blk_cfdata.cf_fstate = FSTATE_STAR;
 	evio_blk_pdev = config_attach_pseudo_acquire(&evio_blk_cfdata, sc);
@@ -1368,12 +1385,32 @@ evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	if (dksc->sc_dkdev.dk_geom.dg_ncylinders == 0)
 		dksc->sc_dkdev.dk_geom.dg_ncylinders = 1;
 	dk_attach(dksc);
+	dksc->sc_flags |= DKF_INITED;
 	disk_attach(&dksc->sc_dkdev);
 	bufq_alloc(&dksc->sc_bufq, "fcfs", 0);
 	disk_set_info(sc->dev, &dksc->sc_dkdev, "Virtio Block Device");
 	sc->blk_disk = &dksc->sc_dkdev;
 	dk = &dksc->sc_dkdev;
 	sc->blk_attached = 1;
+	/* Discover GPT/FFS wedges synchronously so the root device exists before
+	 * autoconfiguration finishes (needed when evcore is built into the kernel
+	 * and there is no native virtio/ld(4) to hold the root filesystem).
+	 * Use the short disk name "evblk0" (<= DK_XNAME_SIZE-1 = 7 chars): the
+	 * wedge discovery parses <letters><digits> from dk_name, and the parent
+	 * disk's xname must match the block devsw name ("evblk"). */
+	strlcpy(dksc->sc_xname, "evblk0", sizeof(dksc->sc_xname));
+	{
+		extern int dkwedge_autodiscover;
+		printf("evcore: evblk0 wedge discover autodiscover=%d\n", dkwedge_autodiscover);
+		dkwedge_autodiscover = 1;
+	}
+	{
+		uint8_t sec[512];
+		int drc = virtio_blk_read_inst(sc->blk_inst, 1, sec, 512);
+		printf("evcore: direct sector1 read rc=%d sig=%.8s\n", drc, (char*)sec);
+	}
+	dkwedge_discover(dk);
+	printf("evcore: evblk0 wedge discover done, dk_nwedges=%u dk_name=%s\n", dk->dk_nwedges, dk->dk_name);
 	/* create /dev/evio_blk0{,d} nodes and discover wedges (GPT/FFS) */
 	{
 		static const char partname[] = "abcdefghijklmnop";
@@ -3063,6 +3100,19 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			evio_net_if_fini();
 			found = 0;
 			return (ENXIO);
+		}
+		/* When built into the kernel (no native virtio/ld, root on evio-blk0),
+		 * make evio-blk the boot device so rootconf() picks its FFS wedge. */
+		if (evio_blk_pdev != NULL) {
+			extern device_t booted_device;
+			extern int booted_partition;
+			if (booted_device == NULL) {
+				/* Prefer the FFS wedge discovered on evio_blk0 (dk1 on the
+				 * fileos GPT layout: dk0=ESP, dk1=root), matching fstab. */
+				device_t dkdev = device_find_by_xname("dk1");
+				booted_device = (dkdev != NULL) ? dkdev : evio_blk_pdev;
+				booted_partition = 0;
+			}
 		}
 		return (0);
 	case MODULE_CMD_FINI:
