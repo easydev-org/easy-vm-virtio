@@ -2345,7 +2345,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	if (did == 0x106a) {
 		struct EvEvioTest t;
 
-		if (evcore_prop_int(dip, "rpc_evio", 0) != 0) {
+		if (evcore_prop_int(dip, "rpc_evio", 1) != 0) {
 			rc = evio_channel_init_pci(&st->hal, &bars);
 			if (rc != 0) {
 				dev_err(dip, CE_WARN, "evio_channel_init_pci failed rc=%d", rc);
@@ -2437,7 +2437,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	if (did == 0x106b) {
 		struct EvEvioTest t;
 
-		if (evcore_prop_int(dip, "rpc_evio", 0) != 0) {
+		if (evcore_prop_int(dip, "rpc_evio", 1) != 0) {
 			/* evio-channel owns the shared dma_pool in RPC mode */
 			ev_unmap_bars(st);
 			ev_free_dma(st);
