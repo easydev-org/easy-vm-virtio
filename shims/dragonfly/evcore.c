@@ -1571,15 +1571,18 @@ evcore_proc_entry(void *arg, struct trapframe *frame)
 	struct proc *p = curproc;
 
 	(void)frame;
-	/* Give the poll process a proper root/cwd (proc0's fd table is empty). */
-	if (rootvnode != NULL) {
-		p->p_fd->fd_cdir = rootvnode;
-		vref(p->p_fd->fd_cdir);
-		p->p_fd->fd_rdir = rootvnode;
-		vref(p->p_fd->fd_rdir);
-		cache_copy(&rootnch, &p->p_fd->fd_ncdir);
-		cache_copy(&rootnch, &p->p_fd->fd_nrdir);
-	}
+	/* Give the poll process a proper root/cwd (proc0's fd table is empty).
+	 * When evcore is built into the kernel the EVRP thread starts during
+	 * autoconfiguration, before mountroot; wait until rootvnode exists or the
+	 * first namei() in the EVRP handler would dereference a NULL cwd. */
+	while (rootvnode == NULL)
+		tsleep(&rootvnode, 0, "evroot", hz / 10 + 1);
+	p->p_fd->fd_cdir = rootvnode;
+	vref(p->p_fd->fd_cdir);
+	p->p_fd->fd_rdir = rootvnode;
+	vref(p->p_fd->fd_rdir);
+	cache_copy(&rootnch, &p->p_fd->fd_ncdir);
+	cache_copy(&rootnch, &p->p_fd->fd_nrdir);
 	strlcpy(p->p_comm, "evcore", sizeof(p->p_comm));
 	p->p_usched->acquire_curproc(ONLY_LWP_IN_PROC(p));
 	evcore_poll_thread(sc);
