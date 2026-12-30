@@ -141,6 +141,13 @@ pub trait FileOps {
 /// Maximum frame size accepted from the host.
 pub const MAX_FRAME: usize = 64 * 1024;
 /// Maximum response size produced by the server (including the frame header).
+///
+/// On macOS/PureDarwin the kext is linked into a fixed prelinked slot; the
+/// five 64 KiB static RPC buffers would push the kext's BSS past
+/// __PRELINK_INFO, so use 48 KiB there (still > MAX_DATA + header).
+#[cfg(target_os = "macos")]
+pub const MAX_RESPONSE: usize = 48 * 1024;
+#[cfg(not(target_os = "macos"))]
 pub const MAX_RESPONSE: usize = 64 * 1024;
 /// Maximum data payload carried in one FS_READ / FS_LIST / EXEC output response.
 pub const MAX_DATA: usize = 32768;
