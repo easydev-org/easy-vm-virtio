@@ -20,8 +20,8 @@ pub enum InputTransportCfg {
     Pci { bars: BarMap },
 }
 
-const EVQ_SIZE: u16 = 16;
-const EV_POOL: usize = 8;
+const EVQ_SIZE: u16 = 64;
+const EV_POOL: usize = 32;
 const EV_BUF_LEN: usize = 64; // up to 8 events per buffer
 
 struct InputState {

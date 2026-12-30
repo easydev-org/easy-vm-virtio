@@ -69,7 +69,7 @@ impl RngState {
                 Some(t) => t,
                 None => return false,
             };
-            match t.setup_queue(0, 8, event_idx, &self.hal) {
+            match t.setup_queue(0, 64, event_idx, &self.hal) {
                 Some(v) => v,
                 None => return false,
             }

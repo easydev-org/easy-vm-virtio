@@ -12,6 +12,16 @@
 //! aligned buffers out of them, and returns freed buffers to a coalescing free list so they
 //! are reused.  Chunks are released back to the platform only on [`reset`] (driver detach or
 //! shutdown).
+//!
+//! # Shared DMA region (evio-shmem)
+//!
+//! When an evio-shmem window is present the guest can expose it to the core via
+//! [`register_shared_region`] (C ABI [`virtio_dma_shared_register`]).  The window is a
+//! contiguous guest-RAM range that the host also maps (and that is already pinned for the
+//! device), so DMA buffers carved from it need no per-OS `contigmalloc` and no extra pages:
+//! the pool prefers the shared region for every allocation and falls back to the platform
+//! allocator otherwise.  Returned shared buffers simply go back to the pool's free list
+//! (the region itself is never released by [`reset`]).
 
 use crate::hal::{DmaBuf, HalTable};
 use core::ptr;
@@ -21,6 +31,8 @@ const MAX_FREE: usize = 128;
 /// Minimum chunk requested from the platform (keeps small allocations from fragmenting).
 const CHUNK_MIN: usize = 64 * 1024;
 const PAGE: usize = 4096;
+/// Free-list chunk tag for blocks carved from the shared DMA region.
+const SHARED_CHUNK: u16 = u16::MAX;
 
 #[derive(Clone, Copy)]
 struct Chunk {
@@ -39,6 +51,16 @@ struct FreeBlk {
     len: usize,
 }
 
+/// One externally supplied shared DMA region (e.g. the evio-shmem window).
+struct SharedRegion {
+    virt: usize,
+    dma: u64,
+    len: usize,
+    /// Bytes handed out so far (bump cursor). Buffers returned to the pool are
+    /// reused from `free` before the cursor advances.
+    used: usize,
+}
+
 struct Pool {
     hal: HalTable,
     ready: bool,
@@ -46,6 +68,7 @@ struct Pool {
     nchunks: usize,
     free: [FreeBlk; MAX_FREE],
     nfree: usize,
+    shared: Option<SharedRegion>,
 }
 
 const ZERO_HAL: HalTable = HalTable {
@@ -76,6 +99,7 @@ static mut POOL: Pool = Pool {
     nchunks: 0,
     free: [FreeBlk { chunk: 0, off: 0, len: 0 }; MAX_FREE],
     nfree: 0,
+    shared: None,
 };
 
 unsafe extern "C" fn dummy_mmio_read8(_c: *mut core::ffi::c_void, _a: usize) -> u8 { 0 }
@@ -139,6 +163,9 @@ impl Pool {
     fn find_free(&mut self, len: usize, align: usize) -> Option<DmaBuf> {
         for i in 0..self.nfree {
             let b = self.free[i];
+            // Shared-region free blocks are served by `alloc_shared`, not the
+            // chunk table (they have no platform Chunk index).
+            if b.chunk as usize == SHARED_CHUNK as usize { continue; }
             let c = self.chunks[b.chunk as usize];
             let start = align_up(c.virt + b.off, align) - c.virt;
             if start >= b.off && start + len <= b.off + b.len {
@@ -181,11 +208,71 @@ impl Pool {
         true
     }
 
+    /// Carve `len` bytes (aligned to `align`) from the shared region, if one is
+    /// registered and has room. A bump cursor + reuse of freed shared buffers
+    /// (their free entries are in `self.free` keyed to `SHARED_CHUNK`).
+    fn alloc_shared(&mut self, len: usize, align: usize) -> Option<DmaBuf> {
+        let (base, dma_base, rlen, used) = match self.shared.as_ref() {
+            Some(r) => (r.virt, r.dma, r.len, r.used),
+            None => return None,
+        };
+        if rlen == 0 || len == 0 || len > rlen {
+            return None;
+        }
+        // 1) reuse a free block that lies inside the shared region
+        for i in 0..self.nfree {
+            let b = self.free[i];
+            if b.chunk as usize != SHARED_CHUNK as usize {
+                continue;
+            }
+            let cur = base + b.off;
+            let start = (cur + align - 1) & !(align - 1);
+            let off = start - base;
+            if start >= cur && off + len <= b.off + b.len {
+                self.free[i] = self.free[self.nfree - 1];
+                self.nfree -= 1;
+                let end = off + len;
+                let b_end = b.off + b.len;
+                if off > b.off {
+                    self.insert_free(FreeBlk { chunk: SHARED_CHUNK, off: b.off, len: off - b.off });
+                }
+                if end < b_end {
+                    self.insert_free(FreeBlk { chunk: SHARED_CHUNK, off: end, len: b_end - end });
+                }
+                return Some(DmaBuf {
+                    virt: (base + off) as *mut u8,
+                    dma: dma_base + off as u64,
+                    len,
+                });
+            }
+        }
+        // 2) bump the cursor
+        let cur = base + used;
+        let start = (cur + align - 1) & !(align - 1);
+        let off = start - base;
+        let end = off.checked_add(len)?;
+        if end > rlen {
+            return None;
+        }
+        if let Some(r) = self.shared.as_mut() {
+            r.used = end;
+        }
+        Some(DmaBuf { virt: (base + off) as *mut u8, dma: dma_base + off as u64, len })
+    }
+
     unsafe fn alloc(&mut self, hal: &HalTable, len: usize, align: usize) -> Option<DmaBuf> {
         if len == 0 {
             return None;
         }
         let align = if align < 64 { 64 } else { align };
+        // The shared DMA region (evio-shmem window) is already contiguous,
+        // host-visible and pinned: prefer it so no platform contigmalloc is
+        // needed (and the host can read the buffers directly).
+        if self.shared.is_some() {
+            if let Some(b) = self.alloc_shared(len, align) {
+                return Some(b);
+            }
+        }
         if let Some(b) = self.find_free(len, align) {
             return Some(b);
         }
@@ -210,6 +297,22 @@ impl Pool {
             return;
         }
         let virt = b.virt as usize;
+        let shared_range = self.shared.as_ref().map(|r| (r.virt, r.len));
+        if let Some((svirt, slen)) = shared_range {
+            if virt >= svirt && virt < svirt + slen {
+                let off = virt - svirt;
+                for f in 0..self.nfree {
+                    if self.free[f].chunk as usize == SHARED_CHUNK as usize && self.free[f].off <= off
+                        && off < self.free[f].off + self.free[f].len
+                    {
+                        return; // already free (double free guard)
+                    }
+                }
+                self.insert_free(FreeBlk { chunk: SHARED_CHUNK, off, len: b.len });
+                self.merge_free();
+                return;
+            }
+        }
         let mut ci = None;
         for i in 0..self.nchunks {
             let c = self.chunks[i];
@@ -272,12 +375,72 @@ pub unsafe fn free(hal: &HalTable, buf: DmaBuf) {
     pool_with(hal).free(buf);
 }
 
+/// Register a pre-mapped contiguous DMA region (the evio-shmem shared window)
+/// that the pool should prefer over platform allocations.
+///
+/// `virt` is the guest virtual address mapped to `dma` (guest-physical base)
+/// with `len` bytes. Returns 0 on success, -22 for a null/short region.
+pub fn register_shared_region(virt: *mut u8, dma: u64, len: usize) -> i32 {
+    if virt.is_null() || len < PAGE {
+        return -22;
+    }
+    unsafe {
+        let p = ptr::addr_of_mut!(POOL);
+        (*p).shared = Some(SharedRegion { virt: virt as usize, dma, len, used: 0 });
+        // Drop free-list entries that pointed into an older shared region: they
+        // are meaningless for the new one (the new region starts entirely free).
+        let mut out = 0usize;
+        for i in 0..(*p).nfree {
+            if (*p).free[i].chunk as usize != SHARED_CHUNK as usize {
+                (*p).free[out] = (*p).free[i];
+                out += 1;
+            }
+        }
+        (*p).nfree = out;
+    }
+    0
+}
+
+/// Clear the shared DMA region (evio-shmem shutdown / detach).
+pub fn unregister_shared_region() {
+    unsafe {
+        let p = ptr::addr_of_mut!(POOL);
+        (*p).shared = None;
+        let mut out = 0usize;
+        for i in 0..(*p).nfree {
+            if (*p).free[i].chunk as usize != SHARED_CHUNK as usize {
+                (*p).free[out] = (*p).free[i];
+                out += 1;
+            }
+        }
+        (*p).nfree = out;
+    }
+}
+
+/// C ABI: register the evio-shmem window as the preferred DMA region.
+#[no_mangle]
+pub extern "C" fn virtio_dma_shared_register(virt: *mut u8, dma: u64, len: usize) -> i32 {
+    register_shared_region(virt, dma, len)
+}
+
+/// C ABI: clear the shared DMA region.
+#[no_mangle]
+pub extern "C" fn virtio_dma_shared_unregister() {
+    unregister_shared_region();
+}
+
+/// True when a shared DMA region is registered.
+pub fn shared_region_active() -> bool {
+    unsafe { (*ptr::addr_of_mut!(POOL)).shared.is_some() }
+}
+
 /// Release every chunk back to the platform allocator (driver detach / shutdown).
 pub unsafe fn reset() {
     let p = ptr::addr_of_mut!(POOL);
     if (*p).ready {
         (*p).release_chunks();
     }
+    (*p).shared = None;
 }
 
 /// C ABI: release all pooled chunks back to the platform allocator.

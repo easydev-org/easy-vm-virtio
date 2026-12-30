@@ -20,7 +20,7 @@ pub enum SndTransportCfg {
     Pci { bars: BarMap },
 }
 
-const Q_SIZE: u16 = 16;
+const Q_SIZE: u16 = 64;
 const RESP_BUF_LEN: usize = 512;
 const TX_BUF_LEN: usize = 8192;
 

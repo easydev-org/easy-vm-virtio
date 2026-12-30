@@ -21,7 +21,7 @@ pub enum GpuTransportCfg {
     Pci { bars: BarMap },
 }
 
-const CTRL_Q_SIZE: u16 = 16;
+const CTRL_Q_SIZE: u16 = 64;
 const RESP_BUF_LEN: usize = 64 + MAX_SCANOUTS * 24;
 const CMD_BUF_LEN: usize = 128;
 

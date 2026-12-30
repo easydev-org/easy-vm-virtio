@@ -24,8 +24,14 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub const MAX_FRAME: usize = 1522;
 /// Largest RX buffer posted to the device (header + frame + slack).
 pub const RX_BUF: usize = 2048;
-/// Number of receive buffers kept posted on receiveq1.
-pub const RX_POOL: usize = 8;
+/// Number of receive buffers kept posted on receiveq1 (Linux virtio-net posts up to
+/// 256 small buffers / 64 mergeable ones; 64 keeps the RX ring deep enough to absorb
+/// bursts without dropping frames).
+pub const RX_POOL: usize = 64;
+/// Number of TX buffer slots (virtio-net txq depth, Linux uses 256).
+pub const TX_POOL: usize = 64;
+/// Requested queue size for RX/TX (device clamps to QueueNumMax).
+pub const NET_QUEUE_SIZE: u16 = 256;
 
 /// Where the virtio-net device lives.
 #[derive(Clone, Copy)]
@@ -46,7 +52,12 @@ struct NetState {
     rx_bufs: [Option<DmaBuf>; RX_POOL],
     rx_desc: [u16; RX_POOL],
     rx_posted: [bool; RX_POOL],
-    tx_buf: Option<DmaBuf>,
+    /// TX slots (deep queue): index i owns a `HDR_LEN + MAX_FRAME + 2` DMA buffer,
+    /// is in flight iff `tx_desc[i] != u16::MAX`, and `tx_next` is the next ring slot.
+    tx_bufs: [Option<DmaBuf>; TX_POOL],
+    tx_desc: [u16; TX_POOL],
+    tx_flen: [usize; TX_POOL],
+    tx_next: usize,
     in_use: bool,
 }
 
@@ -90,11 +101,13 @@ impl NetState {
                 Some(t) => t,
                 None => return false,
             };
-            let rxq = match t.setup_queue(0, RX_POOL as u16, event_idx, &self.hal) {
+            // RX queue depth = RX_POOL (clamped to QueueNumMax; at least one buffer);
+            // TX queue depth = 256 (device clamps) so bursts of frames can be queued.
+            let rxq = match t.setup_queue(0, (RX_POOL as u16).max(1), event_idx, &self.hal) {
                 Some((q, _)) => q,
                 None => return false,
             };
-            let txq = match t.setup_queue(1, 8, event_idx, &self.hal) {
+            let txq = match t.setup_queue(1, NET_QUEUE_SIZE, event_idx, &self.hal) {
                 Some((q, _)) => q,
                 None => return false,
             };
@@ -110,10 +123,15 @@ impl NetState {
                 None => return false,
             }
         }
-        match unsafe { self.hal.dma_alloc(HDR_LEN + MAX_FRAME + 2, 16) } {
-            Some(b) => self.tx_buf = Some(b),
-            None => return false,
+        for i in 0..TX_POOL {
+            self.tx_desc[i] = u16::MAX;
+            self.tx_flen[i] = 0;
+            match unsafe { self.hal.dma_alloc(HDR_LEN + MAX_FRAME + 2, 16) } {
+                Some(b) => self.tx_bufs[i] = Some(b),
+                None => return false,
+            }
         }
+        self.tx_next = 0;
 
         // Read device configuration before DRIVER_OK.
         if let Some(t) = transport(&self.hal, &self.cfg) {
@@ -154,13 +172,17 @@ impl NetState {
     }
 
     fn tx(&mut self, frame: &[u8]) -> i32 {
-        if self.in_use {
-            return -16;
-        }
         if frame.is_empty() || frame.len() > MAX_FRAME {
             return -22;
         }
-        let Some(b) = self.tx_buf else { return -19 };
+        // Pick a free TX slot (not in flight) starting from tx_next.
+        let mut slot = None;
+        for k in 0..TX_POOL {
+            let i = (self.tx_next + k) % TX_POOL;
+            if self.tx_desc[i] == u16::MAX { slot = Some(i); break; }
+        }
+        let Some(i) = slot else { return -16; };
+        let Some(b) = self.tx_bufs[i] else { return -19 };
         let cap = HDR_LEN + MAX_FRAME + 2;
         let len = {
             let slice = unsafe { core::slice::from_raw_parts_mut(b.virt, cap) };
@@ -177,25 +199,79 @@ impl NetState {
         if let Some(t) = transport(&self.hal, &self.cfg) {
             t.notify(1);
         }
+        self.tx_desc[i] = head;
+        self.tx_flen[i] = frame.len();
+        self.tx_next = (i + 1) % TX_POOL;
         self.in_use = true;
 
+        // Reap completions (may also complete earlier queued frames); wait until
+        // this frame's descriptor is reaped so the ABI stays synchronous.
         let mut spins = 0u32;
         loop {
-            let got = self.txq.as_mut().and_then(|q| q.pop_used(&self.hal));
-            if let Some((id, _)) = got {
-                if let Some(q) = self.txq.as_mut() {
-                    q.free_chain(id as u16);
-                }
-                self.in_use = false;
-                return frame.len() as i32;
-            }
+            self.tx_reap();
+            if self.tx_desc[i] == u16::MAX { return frame.len() as i32; }
             spins += 1;
             if spins > 2_000_000 {
-                self.in_use = false;
                 return -5;
             }
             self.hal.delay_us(50);
         }
+    }
+
+    /// Reap all completed TX descriptors and return their slots to the pool.
+    fn tx_reap(&mut self) {
+        loop {
+            let got = self.txq.as_mut().and_then(|q| q.pop_used(&self.hal));
+            let Some((id, _)) = got else { break };
+            let head = id as u16;
+            if let Some(q) = self.txq.as_mut() {
+                q.free_chain(head);
+            }
+            for i in 0..TX_POOL {
+                if self.tx_desc[i] == head {
+                    self.tx_desc[i] = u16::MAX;
+                    break;
+                }
+            }
+        }
+        if !self.tx_desc.iter().any(|d| *d != u16::MAX) {
+            self.in_use = false;
+        }
+    }
+
+    /// Non-blocking TX: queue one frame and return 0 immediately (reaps completed
+    /// descriptors first). The synchronous `tx()` stays for old callers.
+    fn tx_post(&mut self, frame: &[u8]) -> i32 {
+        if frame.is_empty() || frame.len() > MAX_FRAME {
+            return -22;
+        }
+        self.tx_reap();
+        let mut slot = None;
+        for k in 0..TX_POOL {
+            let i = (self.tx_next + k) % TX_POOL;
+            if self.tx_desc[i] == u16::MAX { slot = Some(i); break; }
+        }
+        let Some(i) = slot else { return -16; };
+        let Some(b) = self.tx_bufs[i] else { return -19 };
+        let cap = HDR_LEN + MAX_FRAME + 2;
+        let len = {
+            let slice = unsafe { core::slice::from_raw_parts_mut(b.virt, cap) };
+            net::encode_frame(frame, slice)
+        };
+        if len == 0 { return -22; }
+        let Some(q) = self.txq.as_mut() else { return -19 };
+        let Some(head) = q.alloc_desc() else { return -16 };
+        unsafe { self.hal.dma_sync_for_device(&b) };
+        q.set_desc(head, b.dma, len as u32, 0, u16::MAX);
+        unsafe { q.publish(&self.hal, head) };
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.notify(1);
+        }
+        self.tx_desc[i] = head;
+        self.tx_flen[i] = frame.len();
+        self.tx_next = (i + 1) % TX_POOL;
+        self.in_use = true;
+        0
     }
 
     fn rx(&mut self, out: &mut [u8]) -> i32 {
@@ -257,8 +333,10 @@ impl NetState {
         for b in self.rx_bufs.into_iter().flatten() {
             self.hal.dma_free(b);
         }
-        if let Some(b) = self.tx_buf {
-            self.hal.dma_free(b);
+        for i in 0..TX_POOL {
+            if let Some(b) = self.tx_bufs[i] {
+                self.hal.dma_free(b);
+            }
         }
         }
     }
@@ -321,7 +399,10 @@ unsafe fn init_with(cfg: NetTransportCfg, hal: *const crate::hal::HalTable, inst
         rx_bufs: [None; RX_POOL],
         rx_desc: [u16::MAX; RX_POOL],
         rx_posted: [false; RX_POOL],
-        tx_buf: None,
+        tx_bufs: [None; TX_POOL],
+        tx_desc: [u16::MAX; TX_POOL],
+        tx_flen: [0; TX_POOL],
+        tx_next: 0,
         in_use: false,
     };
     if !st.init() {
@@ -396,6 +477,34 @@ pub unsafe extern "C" fn virtio_net_tx_inst(inst: i32, frame: *const u8, len: us
     }
     let slice = core::slice::from_raw_parts(frame, len);
     with_inst(inst, |d| d.tx(slice)).unwrap_or(-1)
+}
+
+/// C ABI: non-blocking TX: queue one Ethernet frame on `inst` (deep TX ring, up to
+/// TX_POOL frames in flight) and return 0 immediately; call `virtio_net_tx_poll` or
+/// the next `virtio_net_tx_post` to reap completed descriptors.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_tx_post_inst(inst: i32, frame: *const u8, len: usize) -> i32 {
+    if frame.is_null() || len == 0 { return -1; }
+    let slice = core::slice::from_raw_parts(frame, len);
+    with_inst(inst, |d| d.tx_post(slice)).unwrap_or(-1)
+}
+
+/// C ABI: reap completed TX descriptors on `inst`; returns the number still in flight.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_tx_poll_inst(inst: i32) -> i32 {
+    with_inst(inst, |d| { d.tx_reap(); d.tx_desc.iter().filter(|x| **x != u16::MAX).count() as i32 }).unwrap_or(-1)
+}
+
+/// C ABI: non-blocking TX on the default instance 0.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_tx_post(frame: *const u8, len: usize) -> i32 {
+    virtio_net_tx_post_inst(0, frame, len)
+}
+
+/// C ABI: reap completed TX descriptors on the default instance 0; returns in-flight count.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_tx_poll() -> i32 {
+    virtio_net_tx_poll_inst(0)
 }
 
 /// C ABI: receive one Ethernet frame on instance `inst` if available.

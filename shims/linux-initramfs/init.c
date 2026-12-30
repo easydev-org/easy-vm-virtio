@@ -1052,6 +1052,9 @@ int main(void) {
                         } else {
                             /* frozen v1 window protocol: attach/init header, publish one g2h
                              * descriptor carrying the guest payload at data_off + 0x400. */
+                            /* Reinforce the virtio drivers: use the mapped window as the
+                             * core's preferred DMA region (no contigmalloc for queues/data). */
+                            (void)evio_shmem_use_as_dma(win, (size_t)ssize);
                             int wrc = evio_shmem_win_init(win, (size_t)ssize, 256, 0, 0);
                             if (wrc == 0) {
                                 const char *wp = "GUEST-SHMEM-E2E-WIN-0123456789";

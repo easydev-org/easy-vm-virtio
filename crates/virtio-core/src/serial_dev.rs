@@ -173,20 +173,20 @@ impl SerialDevice {
         let event_idx = self.event_idx;
         let (q0, q1, q2, q3) = {
             let t = self.transport();
-            let (q0, _) = match t.setup_queue(serial::CONTROL_RXQ, 16, event_idx, &self.hal) {
+            let (q0, _) = match t.setup_queue(serial::CONTROL_RXQ, 64, event_idx, &self.hal) {
                 Some(v) => v,
                 None => return false,
             };
-            let (q1, _) = match t.setup_queue(serial::CONTROL_TXQ, 16, event_idx, &self.hal) {
+            let (q1, _) = match t.setup_queue(serial::CONTROL_TXQ, 64, event_idx, &self.hal) {
                 Some(v) => v,
                 None => return false,
             };
             // Port 0 (console) queues always exist.
-            let (q2, _) = match t.setup_queue(serial::port_rxq(0), 16, event_idx, &self.hal) {
+            let (q2, _) = match t.setup_queue(serial::port_rxq(0), 64, event_idx, &self.hal) {
                 Some(v) => v,
                 None => return false,
             };
-            let (q3, _) = match t.setup_queue(serial::port_txq(0), 16, event_idx, &self.hal) {
+            let (q3, _) = match t.setup_queue(serial::port_txq(0), 64, event_idx, &self.hal) {
                 Some(v) => v,
                 None => return false,
             };
@@ -272,11 +272,11 @@ impl SerialDevice {
         }
         if self.port_rx[idx].is_none() {
             let event_idx = self.event_idx;
-            let (rx, _) = match self.transport().setup_queue(serial::port_rxq(pid), 16, event_idx, &self.hal) {
+            let (rx, _) = match self.transport().setup_queue(serial::port_rxq(pid), 64, event_idx, &self.hal) {
                 Some(v) => v,
                 None => return false,
             };
-            let (tx, _) = match self.transport().setup_queue(serial::port_txq(pid), 16, event_idx, &self.hal) {
+            let (tx, _) = match self.transport().setup_queue(serial::port_txq(pid), 64, event_idx, &self.hal) {
                 Some(v) => v,
                 None => return false,
             };

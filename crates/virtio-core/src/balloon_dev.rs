@@ -76,11 +76,11 @@ impl BalloonState {
                 Some(t) => t,
                 None => return false,
             };
-            let qi = match t.setup_queue(0, 8, event_idx, &self.hal) {
+            let qi = match t.setup_queue(0, 64, event_idx, &self.hal) {
                 Some((q, _)) => q,
                 None => return false,
             };
-            let qd = match t.setup_queue(1, 8, event_idx, &self.hal) {
+            let qd = match t.setup_queue(1, 64, event_idx, &self.hal) {
                 Some((q, _)) => q,
                 None => return false,
             };
