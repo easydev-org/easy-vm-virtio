@@ -2078,6 +2078,7 @@ evio_gpu_flush_thread(void *arg)
 {
 	struct evio_gpu_state *g = arg;
 	uint32_t total = 0;
+	(void)total;
 
 	pause_sbt("evio-gpu", SBT_1MS * 20, 0, C_HARDCLOCK);
 	while (!g->stop) {
