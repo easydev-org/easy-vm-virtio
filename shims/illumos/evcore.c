@@ -2271,8 +2271,14 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 				virtio_rng_shutdown();
 			}
 		}
-		ev_unmap_bars(st);
-		ev_free_dma(st);
+		/*
+		 * Do NOT ev_free_dma()/ev_unmap_bars() here: the shared Rust dma_pool
+		 * (crates/virtio-core/src/dma_pool.rs) still holds chunks carved out of
+		 * this 4 MiB region for the live rng device and for every later device
+		 * (evio-channel etc.).  Freeing the region while the pool keeps its
+		 * pointers made evcore1 (106a) hang after BAR1 on DMA access.
+		 */
+		(void) 0;
 		pci_config_teardown(&st->pci_h);
 		evcore_ndev++;
 		mutex_exit(&evcore_attach_lock);
@@ -2309,8 +2315,8 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 			dev_err(dip, CE_WARN, "newproc(balloon) failed %d", perr);
 			virtio_balloon_shutdown();
 		}
-		ev_unmap_bars(st);
-		ev_free_dma(st);
+		/* Keep the shared 4 MiB DMA region mapped: the Rust dma_pool still holds chunks
+		 * from it for this and later devices (see the 0x1044 branch). */
 		pci_config_teardown(&st->pci_h);
 		mutex_exit(&evcore_attach_lock);
 		return (DDI_SUCCESS);
@@ -2327,8 +2333,8 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		dev_err(dip, CE_NOTE, "input name=\"%s\" has_key=%d feats=0x%llx",
 		    t.name, t.has_key, (unsigned long long)t.feats);
 		dev_err(dip, CE_NOTE, t.pass ? "INPUT_TEST PASS" : "INPUT_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
+		/* Keep the shared 4 MiB DMA region mapped: the Rust dma_pool still holds chunks
+		 * from it for this and later devices (see the 0x1044 branch). */
 		pci_config_teardown(&st->pci_h);
 		st->input_mode = 1;
 		st->attached = 1;
