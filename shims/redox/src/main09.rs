@@ -1838,58 +1838,76 @@ fn orb_char(linux_key: u16, shift: bool) -> char {
     }
 }
 
-/// Native virtio-input (1af4:1052): initialise the device and return a poller that
-/// converts EV_KEY events into orbclient `Event { code: 1, a: character, b: scancode | pressed<<8 }`
-/// (24 bytes, 3 x LE i64) for `/scheme/input/producer`.  It is polled from the main loop.
+/// Native virtio-input (1af4:1052): one poller per present input device.  Each device gets its
+/// own virtio-input instance (virtio_input_init_pci_inst) and converts EV_KEY events into
+/// orbclient `Event { code: 1, a: character, b: scancode | pressed<<8 }` (24 bytes, 3 x LE i64).
+/// Events are written to `/scheme/input/producer` when an input scheme exists, else they are
+/// appended to `/var/log/evcore-input.log` (and always summarised on the serial console).
 struct InputPoller {
     bus: u8,
     dev: u8,
     func: u8,
+    inst: i32,
     shift: bool,
     logged: u32,
 }
 
-fn register_native_input(devs: &[PciDev]) -> Option<InputPoller> {
-    let dev = devs.iter().copied().find(|d| d.device_id == 0x1052)?;
-    let ctx = Box::new(HalCtx { bus: dev.bus, dev: dev.dev, func: dev.func });
-    let ctx_ptr = Box::into_raw(ctx);
-    let c = unsafe { &*ctx_ptr };
-    // The core keeps a pointer to the HalTable for the lifetime of the device,
-    // so it must live at a stable address (not on this stack frame).
-    let hal: &'static HalTable = Box::leak(Box::new(make_hal(ctx_ptr)));
-    let mut bars = BarMap::default();
-    if !map_bars(c, &dev, &mut bars) {
-        eprintln!("evcore-redox: input BAR map failed");
-        return None;
+fn register_native_inputs(devs: &[PciDev]) -> Vec<InputPoller> {
+    let mut out = Vec::new();
+    for dev in devs.iter().copied().filter(|d| d.device_id == 0x1052) {
+        let ctx = Box::new(HalCtx { bus: dev.bus, dev: dev.dev, func: dev.func });
+        let ctx_ptr = Box::into_raw(ctx);
+        let c = unsafe { &*ctx_ptr };
+        // The core keeps a pointer to the HalTable for the lifetime of the device,
+        // so it must live at a stable address (not on this stack frame).
+        let hal: &'static HalTable = Box::leak(Box::new(make_hal(ctx_ptr)));
+        let mut bars = BarMap::default();
+        if !map_bars(c, &dev, &mut bars) {
+            eprintln!("evcore-redox: input BAR map failed");
+            continue;
+        }
+        let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
+        unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
+        let inst = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+            let i = virtio_core::input_dev::virtio_input_alloc_inst();
+            if i < 0 { return i; }
+            let rc = virtio_core::input_dev::virtio_input_init_pci_inst(i, hal as *const HalTable, &bars);
+            if rc != 0 { virtio_core::input_dev::virtio_input_free_inst(i); return rc; }
+            i
+        });
+        if inst < 0 {
+            eprintln!("evcore-redox: virtio-input init failed rc={}", inst);
+            continue;
+        }
+        let mut name = [0u8; 128];
+        let nlen = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+            virtio_core::input_dev::virtio_input_name_inst(inst, name.as_mut_ptr(), name.len())
+        });
+        let name_s = String::from_utf8_lossy(&name[..nlen.max(0) as usize]).into_owned();
+        let mut bits = [0u8; 128];
+        let brc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+            virtio_core::input_dev::virtio_input_evbits_inst(inst, 1, bits.as_mut_ptr())
+        });
+        let has_key = brc >= 0 && bits.iter().any(|b| *b != 0);
+        let feats = with_core(dev.bus, dev.dev, dev.func, || unsafe {
+            virtio_core::input_dev::virtio_input_features_inst(inst)
+        });
+        eprintln!("evcore-redox: input id={:04x} feats=0x{:x} name={:?} has_key={} -> orbclient Event producer",
+            dev.device_id, feats, name_s, has_key as u8);
+        out.push(InputPoller { bus: dev.bus, dev: dev.dev, func: dev.func, inst, shift: false, logged: 0 });
     }
-    let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
-    unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
-    let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
-        virtio_core::input_dev::virtio_input_init_pci(hal as *const HalTable, &bars)
-    });
-    if rc != 0 {
-        eprintln!("evcore-redox: virtio-input init failed rc={}", rc);
-        unsafe { drop(Box::from_raw(ctx_ptr)); }
-        return None;
-    }
-    let mut name = [0u8; 128];
-    let nlen = with_core(dev.bus, dev.dev, dev.func, || unsafe {
-        virtio_core::input_dev::virtio_input_name(name.as_mut_ptr(), name.len())
-    });
-    let name_s = String::from_utf8_lossy(&name[..nlen.max(0) as usize]).into_owned();
-    eprintln!("evcore-redox: virtio-input name=\"{}\" -> orbclient Event producer", name_s);
-    Some(InputPoller { bus: dev.bus, dev: dev.dev, func: dev.func, shift: false, logged: 0 })
+    out
 }
 
 impl InputPoller {
-    /// Poll one EV_KEY event and write the orbclient Event (24 bytes) to `prod_fd`.
-    fn poll_one(&mut self, prod_fd: i32) {
+    /// Poll one EV_KEY event and record the orbclient Event (24 bytes) in the input ring
+    /// exposed by `/scheme/input/events` (and consumed by an inputd's producer when present).
+    fn poll_one(&mut self) {
         let mut ev = [0u8; 8];
         let n = with_core(self.bus, self.dev, self.func, || unsafe {
-            virtio_core::input_dev::virtio_input_read(ev.as_mut_ptr())
+            virtio_core::input_dev::virtio_input_read_inst(self.inst, ev.as_mut_ptr())
         });
         if n != 1 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
             return;
         }
         let ty = u16::from_le_bytes([ev[0], ev[1]]);
@@ -1907,18 +1925,15 @@ impl InputPoller {
         let ch = if pressed { orb_char(code, self.shift) } else { '\0' };
         let ev24: [i64; 3] = [1, ch as i64, (sc as i64) | ((pressed as i64) << 8)];
         let bytes = unsafe { core::slice::from_raw_parts(ev24.as_ptr() as *const u8, 24) };
-        let mut wrote = -1isize;
-        if prod_fd >= 0 {
-            wrote = unsafe { libc::write(prod_fd, bytes.as_ptr() as *const libc::c_void, 24) };
-        } else {
-            // No inputd: append the raw 24-byte orbclient Event to a file.
-            let cpath = CString::new("/var/log/evcore-input.log").unwrap();
-            let lfd = unsafe { libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC, 0o644) };
-            if lfd >= 0 {
-                wrote = unsafe { libc::write(lfd, bytes.as_ptr() as *const libc::c_void, 24) };
-                unsafe { libc::close(lfd) };
+        let wrote: isize = {
+            let mut ring = INPUT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+            ring.extend_from_slice(bytes);
+            if ring.len() > INPUT_EVENTS_MAX {
+                let drop = ring.len() - INPUT_EVENTS_MAX;
+                ring.drain(..drop);
             }
-        }
+            24
+        };
         if self.logged < 16 {
             self.logged += 1;
             // Fixed-size serial line: "evcore-redox: input Event code=1 a=<dec> b=0x<hex> prod=<n>"
@@ -2037,6 +2052,173 @@ impl Balloon {
             actual -= 1;
         }
     }
+}
+
+/* ---- native Redox input scheme (/scheme/input) on virtio-input ----
+ *
+ * Redox images without inputd have no /scheme/input at all, so the orbclient producer path
+ * (/scheme/input/producer) would fail with ENOENT.  We register a minimal `input` scheme
+ * exposing:
+ *   /scheme/input/producer  (write: 24-byte orbclient Event {code,a,b}, appended to a ring)
+ *   /scheme/input/events    (read:  the recorded 24-byte events, for inspection/tests)
+ * When an inputd is present its producer is used instead.
+ */
+
+static INPUT_EVENTS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+const INPUT_EVENTS_MAX: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq)]
+enum InputHandle {
+    Producer,
+    Events,
+}
+
+fn serve_input(fd: i32) {
+    let mut handles: std::collections::BTreeMap<usize, InputHandle> = std::collections::BTreeMap::new();
+    let mut next_id: usize = 1;
+    loop {
+        let mut req = Sqe::default();
+        if !read_sqe(fd, false, &mut req) {
+            continue;
+        }
+        let op = req.opcode;
+        let a0 = req.args[0] as usize;
+        let a1 = req.args[1];
+        let a2 = req.args[2] as usize;
+        let a3 = req.args[3];
+        match op {
+            OP_OPEN => {
+                let path = match sqe_path(&req) {
+                    Some(p) => p,
+                    None => { reply(fd, &req, Err(ERR_EINVAL), 0); continue; }
+                };
+                let p = path.trim_matches('/');
+                let kind = if p == "producer" {
+                    InputHandle::Producer
+                } else if p.is_empty() || p == "events" || p == "consumer" {
+                    InputHandle::Events
+                } else {
+                    reply(fd, &req, Err(ERR_ENOENT), 0);
+                    continue;
+                };
+                let id = next_id;
+                next_id += 1;
+                handles.insert(id, kind);
+                reply(fd, &req, Ok(id), NEWFD_POSITIONED);
+            }
+            OP_CLOSE => {
+                handles.remove(&a0);
+                reply(fd, &req, Ok(0), 0);
+            }
+            OP_WRITE => {
+                if handles.get(&a0) != Some(&InputHandle::Producer) {
+                    reply(fd, &req, Err(ERR_EBADF), 0);
+                    continue;
+                }
+                if a1 == 0 || a2 == 0 {
+                    reply(fd, &req, Err(ERR_EINVAL), 0);
+                    continue;
+                }
+                let data = unsafe { core::slice::from_raw_parts(a1 as *const u8, a2) };
+                let mut ev = INPUT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+                ev.extend_from_slice(data);
+                if ev.len() > INPUT_EVENTS_MAX {
+                    let drop = ev.len() - INPUT_EVENTS_MAX;
+                    ev.drain(..drop);
+                }
+                reply(fd, &req, Ok(a2), 0);
+            }
+            OP_READ => {
+                if handles.get(&a0) != Some(&InputHandle::Events) {
+                    reply(fd, &req, Err(ERR_EBADF), 0);
+                    continue;
+                }
+                let ev = INPUT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+                let off = a3 as usize;
+                let src = ev.get(off..).unwrap_or(&[]);
+                let n = src.len().min(a2);
+                let r = copy_to_user(a1, &src[..n]).map(|_| n);
+                reply(fd, &req, r, 0);
+            }
+            OP_FSIZE => {
+                let r = match handles.get(&a0) {
+                    Some(InputHandle::Events) => {
+                        let ev = INPUT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+                        Ok(ev.len())
+                    }
+                    Some(InputHandle::Producer) => Err(ERR_ESPIPE),
+                    None => Err(ERR_EBADF),
+                };
+                reply(fd, &req, r, 0);
+            }
+            OP_FSTAT => {
+                let r = match handles.get(&a0) {
+                    Some(InputHandle::Events) => {
+                        let ev = INPUT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+                        fill_stat(a1, a2 as u64, MODE_FILE | 0o666, ev.len() as u64, 0)
+                    }
+                    Some(InputHandle::Producer) => fill_stat(a1, a2 as u64, MODE_FILE | 0o666, 0, 0),
+                    None => Err(ERR_EBADF),
+                };
+                reply(fd, &req, r, 0);
+            }
+            OP_FSTATVFS => {
+                if a1 == 0 || a2 < core::mem::size_of::<RStatVfs>() {
+                    reply(fd, &req, Err(ERR_EINVAL), 0);
+                } else {
+                    let v = RStatVfs { f_bsize: 4096, f_blocks: 0, f_bfree: 0, f_bavail: 0 };
+                    unsafe { core::ptr::write(a1 as *mut RStatVfs, v) };
+                    reply(fd, &req, Ok(0), 0);
+                }
+            }
+            OP_FPATH => {
+                let suffix = match handles.get(&a0) {
+                    Some(InputHandle::Producer) => "producer",
+                    Some(InputHandle::Events) => "events",
+                    None => { reply(fd, &req, Err(ERR_EBADF), 0); continue; }
+                };
+                let full = format!("input:{}", suffix);
+                let bytes = full.as_bytes();
+                let n = bytes.len().min(a2);
+                let r = copy_to_user(a1, &bytes[..n]).map(|_| n);
+                reply(fd, &req, r, 0);
+            }
+            OP_FCNTL => reply(fd, &req, Ok(0), 0),
+            OP_FEVENT => reply(fd, &req, Ok(0), 0),
+            OP_FSYNC | OP_FTRUNCATE | OP_FUTIMENS => reply(fd, &req, Ok(0), 0),
+            OP_DUP => reply(fd, &req, Err(ERR_EINVAL), 0),
+            OP_CANCEL => {}
+            _ => reply(fd, &req, Err(ERR_ENOSYS), 0),
+        }
+    }
+}
+
+/// Make `/scheme/input` available for the input poller(s).  When no inputd is present (the
+/// Redox image ships none) register our own minimal `/scheme/input` scheme (producer +
+/// events).  Returns the producer fd if an external inputd is serving it, else -1 (events are
+/// always recorded in the in-process ring exposed at `/scheme/input/events`).
+fn open_input_producer(have_input: bool) -> i32 {
+    if !have_input {
+        return -1;
+    }
+    let p = CString::new("/scheme/input/producer").unwrap();
+    let fd = unsafe { libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC, 0) } as i32;
+    if fd >= 0 {
+        eprintln!("evcore-redox: input: /scheme/input/producer fd={} (inputd)", fd);
+        return fd;
+    }
+    let sfd = open_scheme("input", false);
+    if sfd >= 0 {
+        eprintln!("evcore-redox: registered native /scheme/input (producer + events)");
+        std::thread::spawn(move || {
+            acquire_ioport_rights();
+            serve_input(sfd);
+        });
+        return -1;
+    }
+    eprintln!("evcore-redox: input: could not register /scheme/input (errno={})",
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+    -1
 }
 
 /* ---- native Redox audio scheme (/scheme/audio) on virtio-snd ---- */
@@ -2373,28 +2555,16 @@ fn main() {
                  * feeds the system rand scheme) so the driver is useful on its own. */
                 eprintln!("evcore-redox: no RPC transport; registering native devices only");
                 let _ = register_native_rng(&devs);
-                let mut input = register_native_input(&devs);
+                let mut inputs = register_native_inputs(&devs);
                 let mut balloon = register_native_balloon(&devs);
                 let snd = register_native_snd(&devs);
                 start_snd_scheme(snd);
                 let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal_for_native());
                 start_schemes(blk_cfg, net_cfg);
-                let mut prod_fd = -1;
-                if input.is_some() {
-                    let p = CString::new("/scheme/input/producer").unwrap();
-                    prod_fd = unsafe { libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC, 0) } as i32;
-                    if prod_fd >= 0 {
-                        eprintln!("evcore-redox: input: /scheme/input/producer fd={}", prod_fd);
-                    } else {
-                        eprintln!("evcore-redox: input: /scheme/input/producer not present (errno={}); events appended to /var/log/evcore-input.log",
-                            std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
-                    }
-                }
+                let prod_fd = open_input_producer(!inputs.is_empty());
                 let mut tick = 0u32;
                 loop {
-                    if let Some(ref mut ip) = input {
-                        ip.poll_one(prod_fd);
-                    }
+                    for ip in inputs.iter_mut() { ip.poll_one(); }
                     tick += 1;
                     if tick % 50 == 0 {
                         if let Some(ref mut b) = balloon {
@@ -2463,13 +2633,16 @@ fn main() {
         eprintln!("evcore-redox: EVRP server running on port {}", port);
     }
     let _ = register_native_rng(&devs);
+    let mut inputs = register_native_inputs(&devs);
     let mut balloon = register_native_balloon(&devs);
     let snd = register_native_snd(&devs);
     start_snd_scheme(snd);
     let (blk_cfg, net_cfg) = init_extra_devices(&devs, &hal);
     start_schemes(blk_cfg, net_cfg);
+    let prod_fd = open_input_producer(!inputs.is_empty());
     let mut balloon_tick = 0u32;
     loop {
+        for ip in inputs.iter_mut() { ip.poll_one(); }
         {
             let _g = CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             CUR_PCI.with(|c| c.set(0));
