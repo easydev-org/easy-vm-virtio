@@ -11,6 +11,34 @@ pub const DESC_F_NEXT: u16 = 1;
 pub const DESC_F_WRITE: u16 = 2;
 pub const DESC_F_INDIRECT: u16 = 4;
 
+/// One entry of an indirect descriptor table (`struct virtq_desc`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IndirectDesc {
+    pub addr: u64,
+    pub len: u32,
+    pub flags: u16,
+    pub next: u16,
+}
+
+/// Write `entries` as a little-endian virtio descriptor table into `table`
+/// (returns false when the buffer is too small).
+pub fn write_indirect_table(table: &DmaBuf, entries: &[IndirectDesc]) -> bool {
+    if table.virt.is_null() || entries.is_empty() || entries.len() > 128 || table.len < entries.len() * 16 {
+        return false;
+    }
+    for (i, e) in entries.iter().enumerate() {
+        let b = unsafe { table.virt.add(i * 16) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(e.addr.to_le_bytes().as_ptr(), b, 8);
+            core::ptr::copy_nonoverlapping(e.len.to_le_bytes().as_ptr(), b.add(8), 4);
+            core::ptr::copy_nonoverlapping(e.flags.to_le_bytes().as_ptr(), b.add(12), 2);
+            core::ptr::copy_nonoverlapping(e.next.to_le_bytes().as_ptr(), b.add(14), 2);
+        }
+    }
+    true
+}
+
 /// Maximum queue size supported by this implementation.
 pub const MAX_QUEUE_SIZE: usize = 1024;
 
@@ -129,6 +157,18 @@ impl SplitQueue {
             (*d).next = u16::MAX;
         }
         self.num_free -= 1;
+        Some(head)
+    }
+
+    /// Allocate one descriptor that points at an indirect descriptor table
+    /// (virtio 1.0 2.6.6: `VIRTQ_DESC_F_INDIRECT`, len = table entries * 16).
+    /// Returns the head descriptor.
+    pub fn set_indirect(&mut self, table_dma: u64, entries: usize) -> Option<u16> {
+        if entries == 0 || entries > 128 {
+            return None;
+        }
+        let head = self.alloc_desc()?;
+        self.set_desc(head, table_dma, (entries * 16) as u32, DESC_F_INDIRECT, u16::MAX);
         Some(head)
     }
 

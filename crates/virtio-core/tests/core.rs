@@ -587,3 +587,37 @@ fn dma_shared_region_preferred_reused_and_fallback() {
         dma_pool::reset();
     }
 }
+
+/// Generic SG / indirect descriptor support (Linux-style virtio-blk): an indirect
+/// table can be written little-endian and submitted via a single VIRTQ_DESC_F_INDIRECT
+/// head descriptor.
+#[test]
+fn split_queue_indirect_table_roundtrip() {
+    use virtio_core::queue::{IndirectDesc, write_indirect_table};
+    let hal = MockHal::new(0);
+    let layout = Layout::new(16, false).unwrap();
+    let mem = unsafe { hal.dma_alloc(layout.total_len(), 4096) }.unwrap();
+    let mut q = unsafe { SplitQueue::new(mem, layout).unwrap() };
+    let table = unsafe { hal.dma_alloc(3 * 16, 16) }.unwrap();
+    let segs = [
+        IndirectDesc { addr: 0x1000, len: 16, flags: virtio_core::queue::DESC_F_NEXT, next: 1 },
+        IndirectDesc { addr: 0x2000, len: 4096, flags: virtio_core::queue::DESC_F_NEXT | virtio_core::queue::DESC_F_WRITE, next: 2 },
+        IndirectDesc { addr: 0x3000, len: 1, flags: virtio_core::queue::DESC_F_WRITE, next: u16::MAX },
+    ];
+    assert!(write_indirect_table(&table, &segs));
+    // Verify the wire layout (little-endian struct virtq_desc: addr u64, len u32, flags u16, next u16).
+    let raw = unsafe { core::slice::from_raw_parts(table.virt, 3 * 16) };
+    assert_eq!(u64::from_le_bytes(raw[0..8].try_into().unwrap()), 0x1000);
+    assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 16);
+    assert_eq!(u16::from_le_bytes(raw[12..14].try_into().unwrap()), 1);
+    assert_eq!(u16::from_le_bytes(raw[14..16].try_into().unwrap()), 1);
+    // Submit as one indirect head descriptor: flags = VIRTQ_DESC_F_INDIRECT, len = 48.
+    let head = q.set_indirect(table.dma, 3).unwrap();
+    assert_eq!(q.free_count(), 15);
+    q.free_chain(head);
+    assert_eq!(q.free_count(), 16);
+    // Too-small table buffer is rejected.
+    assert!(!write_indirect_table(&table, &segs[..0]));
+    let small = unsafe { hal.dma_alloc(8, 16) }.unwrap();
+    assert!(!write_indirect_table(&small, &segs));
+}

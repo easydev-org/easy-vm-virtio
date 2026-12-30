@@ -32,3 +32,24 @@
 `virtio_blk_max_chunk`、`virtio_blk_{read,write}_batch[_inst]`），各 OS 的 `build-rust.sh`
 导出列表与 `shims/common/evcore_abi.h` 已同步；不启用 evio-shmem 的标准 virtio 驱动行为
 与原来一致（QEMU/上游 virtio-pci/virtio-mmio 走 64 KiB 单请求与可选的批量）。
+
+## 8 个标准 virtio 驱动对齐 Linux 成熟度（同一分支 `feat/evio-shmem-dma`）
+
+保持标准 virtio（QEMU microvm / q35 的 virtio-pci modern 与 virtio-mmio），不接
+evio-channel/evio-shmem 双模数据面；只在 `crates/virtio-core` 强化以下 8 个设备驱动：
+
+| 设备 | 改进 |
+|---|---|
+| virtio-blk | 队列深度 16 → **256**（`REQUEST_QUEUE_SIZE`，设备按 QueueNumMax 收敛）；feature 协商补齐 `FLUSH`/`DISCARD`/`WRITE_ZEROES`/`CONFIG_WCE`/`TOPOLOGY`；新增**异步 submit/poll/wait**（`virtio_blk_submit_async[_inst]`、`virtio_blk_poll_async_inst`、`virtio_blk_wait_async_inst`，`MAX_INFLIGHT = 64`，每请求独立 header/status/data DMA，多请求同时在队列中）；**SG/indirect** 请求（`virtio_blk_{read,write}_sg[_inst]`：一个 indirect 表 `[req][seg0]...[status]`，最多 62 段，形状同 Linux virtio-blk）；`virtio_blk_discard[_inst]` / `virtio_blk_write_zeroes[_inst]`（按协商位返回 -38 ENOSYS）；原有同步/批量 API 不变 |
+| virtio-net | RX 缓冲池 8 → **64**（`RX_POOL`）；RX 队列深度 = RX_POOL，TX 队列深度 **256**（`NET_QUEUE_SIZE`）；TX 从单缓冲 `in_use` 改为 **64 槽环**（`TX_POOL`），新增非阻塞 `virtio_net_tx_post[_inst]` 与 `virtio_net_tx_poll[_inst]`（多帧在途，`tx()` 保持同步语义） |
+| virtio-serial/console | 控制/端口 RX/TX 队列 16 → **64** |
+| virtio-input | eventq 队列 16 → **64**，事件缓冲池 8 → **32** |
+| virtio-gpu | 控制队列 16 → **64** |
+| virtio-snd | 控制/播放队列 16 → **64** |
+| virtio-rng | 队列 8 → **64** |
+| virtio-balloon | inflate/deflate 队列 8 → **64** |
+| generic queue | `SplitQueue::set_indirect`（`VIRTQ_DESC_F_INDIRECT` 头描述符）+ `IndirectDesc`/`write_indirect_table`（little-endian 写 indirect 表） |
+
+新增 C ABI 全部追加（旧符号不变），`shims/common/evcore_abi.h` 与 7 个 shim 的 `build-rust.sh`
+导出列表同步；`cargo test -p virtio-core` 34 unit + 14 integration 通过，freestanding
+`libvirtio_core.a` 构建通过。未在 Zone 内做 QEMU 实机回归（无 KVM/QEMU 条件）。

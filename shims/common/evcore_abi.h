@@ -102,6 +102,11 @@ extern int32_t virtio_net_mac(uint8_t *out);
 extern int32_t virtio_net_link_up(void);
 extern int32_t virtio_net_tx(const uint8_t *frame, size_t len);
 extern int32_t virtio_net_rx(uint8_t *buf, size_t len);
+/* Non-blocking TX (deep 64-slot TX ring). */
+extern int32_t virtio_net_tx_post(const uint8_t *frame, size_t len);
+extern int32_t virtio_net_tx_post_inst(int32_t inst, const uint8_t *frame, size_t len);
+extern int32_t virtio_net_tx_poll(void);
+extern int32_t virtio_net_tx_poll_inst(int32_t inst);
 extern void virtio_net_shutdown(void);
 extern int32_t virtio_net_alloc_inst(void);
 extern void virtio_net_free_inst(int32_t inst);
@@ -149,6 +154,20 @@ extern int32_t virtio_blk_read_batch(const uint64_t *sectors,
     uint8_t *const *bufs, const uint32_t *lens, size_t count);
 extern int32_t virtio_blk_write_batch(const uint64_t *sectors,
     const uint8_t *const *bufs, const uint32_t *lens, size_t count);
+/* Async submit/poll (deep queue, up to 64 requests in flight) and Linux-style
+ * SG/indirect requests + discard/write_zeroes (virtio-blk). */
+extern int64_t virtio_blk_submit_async(int write, uint64_t sector, uint8_t *buf, size_t len);
+extern int64_t virtio_blk_submit_async_inst(int32_t inst, int write, uint64_t sector, uint8_t *buf, size_t len);
+extern uint64_t virtio_blk_poll_async_inst(int32_t inst, uint8_t *status);
+extern uint64_t virtio_blk_wait_async_inst(int32_t inst, uint8_t *status);
+extern int32_t virtio_blk_read_sg(uint64_t sector, const uint64_t *addrs, const uint32_t *lens, size_t nsegs);
+extern int32_t virtio_blk_write_sg(uint64_t sector, const uint64_t *addrs, const uint32_t *lens, size_t nsegs);
+extern int32_t virtio_blk_read_sg_inst(int32_t inst, uint64_t sector, const uint64_t *addrs, const uint32_t *lens, size_t nsegs);
+extern int32_t virtio_blk_write_sg_inst(int32_t inst, uint64_t sector, const uint64_t *addrs, const uint32_t *lens, size_t nsegs);
+extern int32_t virtio_blk_discard(uint64_t sector, uint32_t len_bytes);
+extern int32_t virtio_blk_write_zeroes(uint64_t sector, uint32_t len_bytes);
+extern int32_t virtio_blk_discard_inst(int32_t inst, uint64_t sector, uint32_t len_bytes);
+extern int32_t virtio_blk_write_zeroes_inst(int32_t inst, uint64_t sector, uint32_t len_bytes);
 
 extern int32_t virtio_input_alloc_inst(void);
 extern void virtio_input_free_inst(int32_t inst);
