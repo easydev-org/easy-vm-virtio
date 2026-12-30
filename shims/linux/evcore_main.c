@@ -3095,6 +3095,7 @@ static struct pci_driver evio_blk_pci_driver = {
 
 static const struct pci_device_id evio_net_pci_ids[] = {
 	{ PCI_DEVICE(0x1af4, 0x1041) },
+	{ PCI_DEVICE(0x1af4, 0x1000) },
 	{ 0 }
 };
 MODULE_DEVICE_TABLE(pci, evio_net_pci_ids);
@@ -3177,6 +3178,7 @@ static int __init evcore_init(void)
 	if (rc)
 		pr_warn("evcore: evcore-blk registration failed %d\n", rc);
 	evcore_release_inbox(0x1041);
+	evcore_release_inbox(0x1000);
 	rc = pci_register_driver(&evio_net_pci_driver);
 	if (rc)
 		pr_warn("evcore: evcore-net registration failed %d\n", rc);

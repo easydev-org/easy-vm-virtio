@@ -1618,7 +1618,8 @@ evcore_probe(device_t dev)
 {
 	if (pci_get_vendor(dev) != 0x1af4)
 		return (ENXIO);
-	if (pci_get_device(dev) < 0x1040 || pci_get_device(dev) > 0x107f)
+	if ((pci_get_device(dev) < 0x1040 && pci_get_device(dev) != 0x1000) ||
+	    pci_get_device(dev) > 0x107f)
 		return (ENXIO);
 	/*
 	 * A virtio-serial function (0x1043) means the normal serial EVRP path; without one
@@ -1660,7 +1661,7 @@ evcore_probe(device_t dev)
 		device_set_desc(dev, "Easy Hypervisor Rust core virtio-rng");
 	else if (pci_get_device(dev) == 0x1045)
 		device_set_desc(dev, "Easy Hypervisor Rust core virtio-balloon");
-	else if (pci_get_device(dev) == 0x1041)
+	else if (pci_get_device(dev) == 0x1041 || pci_get_device(dev) == 0x1000)
 		device_set_desc(dev, "Easy Hypervisor Rust core virtio-net");
 	else if (pci_get_device(dev) == 0x1052)
 		device_set_desc(dev, "Easy Hypervisor Rust core virtio-input");
@@ -2209,7 +2210,7 @@ evcore_attach(device_t dev)
 		sc->attached = 1;
 		return (0);
 	}
-	if (pci_get_device(dev) == 0x1041) {
+	if (pci_get_device(dev) == 0x1041 || pci_get_device(dev) == 0x1000) {
 		if (evio_net_attach(sc, &bars) != 0)
 			goto fail;
 		sc->attached = 1;

@@ -811,7 +811,7 @@ run_device(struct HalCtx *c, const pci_info *info)
 	cmd &= ~(0x0400 | 0x0700); /* disable INTx, MSI/MSI-X */
 	c->pci->write_pci_config(c->bus, c->dev, c->func, 0x04, 2, cmd);
 
-	uint32 type = info->device_id - 0x1040;
+	uint32 type = info->device_id == 0x1000 ? 1u : info->device_id - 0x1040;
 	if (type == 3 && sSerialActive) {
 		report("serial already serving EVRP on port %d\n", sSerialPort);
 		return;
@@ -1009,8 +1009,9 @@ run_all(void)
 		memset(&info, 0, sizeof(info));
 		if (sPci->get_nth_pci_info(index, &info) != B_OK)
 			break;
-		if (info.vendor_id != 0x1af4 || info.device_id < 0x1040
-			|| info.device_id > 0x107f)
+		if (info.vendor_id != 0x1af4 ||
+		    (info.device_id < 0x1040 && info.device_id != 0x1000) ||
+		    info.device_id > 0x107f)
 			continue;
 		sCtx.bus = info.bus;
 		sCtx.dev = info.device;

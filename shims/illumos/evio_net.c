@@ -606,7 +606,7 @@ evio_net_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	vid = pci_config_get16(st->pci_h, PCI_CONF_VENID);
 	did = pci_config_get16(st->pci_h, PCI_CONF_DEVID);
 	dev_err(dip, CE_NOTE, "vendor=%x device=%x", vid, did);
-	if (vid != 0x1af4 || did != 0x1041) {
+	if (vid != 0x1af4 || (did != 0x1041 && did != 0x1000)) {
 		pci_config_teardown(&st->pci_h);
 		mutex_exit(&evio_net_attach_lock);
 		return (DDI_FAILURE);

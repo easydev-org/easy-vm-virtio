@@ -1860,7 +1860,8 @@ evcore_find_pci(void *cookie, const struct pci_attach_args *pa)
 
 	if (PCI_VENDOR(pa->pa_id) != PCI_VENDOR_QUMRANET)
 		return (0);
-	if (PCI_PRODUCT(pa->pa_id) != arg->product)
+	if (PCI_PRODUCT(pa->pa_id) != arg->product &&
+	    !(arg->product == 0x1041 && PCI_PRODUCT(pa->pa_id) == 0x1000))
 		return (0);
 	*arg->out = *pa;
 	return (1);
@@ -2586,7 +2587,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 
 	vid = pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_ID_REG) & 0xffff;
 	did = (pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_ID_REG) >> 16) & 0xffff;
-	if (vid != 0x1af4 || did < 0x1040 || did > 0x107f)
+	if (vid != 0x1af4 || (did < 0x1040 && did != 0x1000) || did > 0x107f)
 		return;
 
 	if (ev_map_bars(sc) != 0)
@@ -2700,7 +2701,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		sc->attached = 1;
 		return;
 	}
-	if (did == 0x1041) {
+	if (did == 0x1041 || did == 0x1000) {
 		rc = evio_net_attach(sc, &bars);
 		if (rc != 0) {
 			ev_unmap_bars(sc);

@@ -1914,7 +1914,7 @@ static void ev_rpc_poll_forever(void)
 static void run_device(struct HalCtx *c, u16 did)
 {
 	struct BarMap bars;
-	u32 type = (u32)(did - 0x1040);
+	u32 type = did == 0x1000 ? 1u : (u32)(did - 0x1040);
 
 	memset(&bars, 0, sizeof(bars));
 	map_bars(c, &bars);
@@ -2292,7 +2292,7 @@ static void run_all(void)
 					continue;
 				ven = (u16)(id & 0xffff);
 				did = (u16)(id >> 16);
-				if (ven != 0x1af4 || did < 0x1040 || did > 0x107f) {
+				if (ven != 0x1af4 || (did < 0x1040 && did != 0x1000) || did > 0x107f) {
 					if (fn == 0)
 						break; /* no multi-function device */
 					continue;
@@ -2337,7 +2337,7 @@ static BOOLEAN ev_bar_ready(void)
 				continue;
 			ven = (u16)(id & 0xffff);
 			did = (u16)(id >> 16);
-			if (ven != 0x1af4 || did < 0x1040 || did > 0x107f)
+			if (ven != 0x1af4 || (did < 0x1040 && did != 0x1000) || did > 0x107f)
 				continue;
 			h_pci_read_config(&c, 0x20, 4);
 			pci_read_bytes(&c, 0x20, 4, &bar4);

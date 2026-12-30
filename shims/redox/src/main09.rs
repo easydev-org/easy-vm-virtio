@@ -305,7 +305,7 @@ fn scan_pci() -> Vec<PciDev> {
                 continue;
             }
             let device = (id >> 16) as u16;
-            if vendor == 0x1af4 && (0x1040..=0x107f).contains(&device) {
+            if vendor == 0x1af4 && ((0x1040..=0x107f).contains(&device) || device == 0x1000) {
                 out.push(PciDev { bus: 0, dev, func, device_id: device });
             }
             let hdr = unsafe { cfg_read32(0, dev, func, 0x0c) };
@@ -324,7 +324,7 @@ struct SelftestResult {
 
 fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, only: Option<&str>) -> Vec<SelftestResult> {
     let mut out = Vec::new();
-    let typ = (dev.device_id - 0x1040) as u32;
+    let typ = if dev.device_id == 0x1000 { virtio_core::device_id::NET } else { (dev.device_id - 0x1040) as u32 };
     let want = |n: &str| only.map(|o| o == n).unwrap_or(true);
     match typ {
         virtio_core::device_id::BLOCK => {
@@ -1672,7 +1672,7 @@ fn init_extra_devices(devs: &[PciDev], hal: &HalTable) -> (Option<BlkCfg>, Optio
     let mut blk = None;
     let mut net = None;
     for dev in devs {
-        let typ = dev.device_id.wrapping_sub(0x1040) as u32;
+        let typ = if dev.device_id == 0x1000 { virtio_core::device_id::NET } else { dev.device_id.wrapping_sub(0x1040) as u32 };
         if typ != 2 && typ != 1 {
             continue; // only blk (2) / net (1); serial (3) already handled
         }
