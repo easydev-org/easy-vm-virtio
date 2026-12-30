@@ -1254,6 +1254,38 @@ evio_blk_sc(dev_t dev)
 	return (NULL);
 }
 
+int evio_blk_open(dev_t, int, int, struct proc *);
+
+/* Character-device entry points for /dev/revio-blkNx: disk_readlabel() opens the raw
+ * char device (blktochr(dev)) and closes it, which dispatches through cdevsw[].
+ * We place them in cdevsw slot 19 (was kcov) in build-in-openbsd.sh. */
+int
+evio_blk_copen(dev_t dev, int oflags, int devtype, struct proc *p)
+{
+	return (evio_blk_open(dev, oflags, devtype, p));
+}
+
+int
+evio_blk_cclose(dev_t dev, int fflag, int devtype, struct proc *p)
+{
+	(void)dev; (void)fflag; (void)devtype; (void)p;
+	return (0);
+}
+
+int
+evio_blk_read(dev_t dev, struct uio *uio, int ioflag)
+{
+	(void)dev; (void)uio; (void)ioflag;
+	return (ENXIO);
+}
+
+int
+evio_blk_write(dev_t dev, struct uio *uio, int ioflag)
+{
+	(void)dev; (void)uio; (void)ioflag;
+	return (ENXIO);
+}
+
 int
 evio_blk_open(dev_t dev, int oflags, int devtype, struct proc *p)
 {
@@ -1298,16 +1330,20 @@ evio_blk_strategy(struct buf *bp)
 	}
 	if (bounds_check_with_label(bp, sc->blk_dk.dk_label) == -1)
 		goto done;
-	mtx_enter(&sc->blk_mtx);
-	if (bp->b_flags & B_READ)
-		rc = virtio_blk_read_inst(sc->blk_inst,
-		    (uint64_t)bp->b_blkno * (DEV_BSIZE / 512),
-		    (uint8_t *)bp->b_data, bp->b_bcount);
-	else
-		rc = virtio_blk_write_inst(sc->blk_inst,
-		    (uint64_t)bp->b_blkno * (DEV_BSIZE / 512),
-		    (const uint8_t *)bp->b_data, bp->b_bcount);
-	mtx_leave(&sc->blk_mtx);
+	/* The disk layer gives bp->b_blkno relative to the start of the partition;
+	 * add the partition offset (DL_GETPOFFSET, in DEV_BSIZE sectors). */
+	{
+		daddr_t psec = DL_GETPOFFSET(&sc->blk_dk.dk_label->d_partitions[DISKPART(bp->b_dev)]);
+		uint64_t sector = (uint64_t)(psec + bp->b_blkno) * (DEV_BSIZE / 512);
+		mtx_enter(&sc->blk_mtx);
+		if (bp->b_flags & B_READ)
+			rc = virtio_blk_read_inst(sc->blk_inst, sector,
+			    (uint8_t *)bp->b_data, bp->b_bcount);
+		else
+			rc = virtio_blk_write_inst(sc->blk_inst, sector,
+			    (const uint8_t *)bp->b_data, bp->b_bcount);
+		mtx_leave(&sc->blk_mtx);
+	}
 	if (rc != bp->b_bcount) {
 		bp->b_error = EIO;
 		bp->b_flags |= B_ERROR;
@@ -1399,6 +1435,13 @@ evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	    "evio-blk%d", sc->blk_unit);
 	sc->blk_dev.dv_unit = sc->blk_unit;
 	sc->blk_dev.dv_class = DV_DISK;
+	/* disk_attach() takes a device_ref() and disk_attach_callback() drops it again;
+	 * the embedded struct device is not a config_attach()'d device (dv_ref starts 0),
+	 * so without an initial ref the callback's device_unref() would free the softc. */
+	sc->blk_dev.dv_ref = 1;
+	/* parsedisk()/setroot() search alldevs for DV_DISK devices by dv_xname; the embedded
+	 * struct device was never config_attach()'d, so put it on the list ourselves. */
+	TAILQ_INSERT_TAIL(&alldevs, &sc->blk_dev, dv_list);
 	sc->blk_dk.dk_name = sc->blk_dev.dv_xname;
 	disk_attach(&sc->blk_dev, &sc->blk_dk);
 	lp = sc->blk_dk.dk_label;
@@ -1422,6 +1465,32 @@ evio_blk_attach(struct evcore_softc *sc, struct BarMap *bars)
 	lp->d_magic2 = DISKMAGIC;
 	lp->d_version = 1;
 	lp->d_checksum = dkcksum(lp);
+	/* Let the generic OpenBSD label reader spoof the GPT/MBR layout (the root
+	 * partition is a GPT entry, not the whole disk).  It reads the disklabel
+	 * inside the OpenBSD partition and fills d_partitions[0] with its offset
+	 * and size.  If that fails, fall back to the whole-disk partition above. */
+	{
+		dev_t bdev = MAKEDISKDEV(EVIO_BLK_MAJOR, sc->blk_unit, RAW_PART);
+		int lerr = readdisklabel(DISKLABELDEV(bdev), evio_blk_strategy, lp, 0);
+		if (lerr != 0) {
+			printf("evcore: evio-blk%u readdisklabel rc=%d, using whole-disk\n",
+			    sc->blk_unit, lerr);
+			memset(lp->d_partitions, 0, sizeof(lp->d_partitions));
+			DL_SETPOFFSET(&lp->d_partitions[0], 0);
+			DL_SETPSIZE(&lp->d_partitions[0], DL_GETDSIZE(lp));
+			lp->d_partitions[0].p_fstype = FS_BSDFFS;
+			DL_SETPOFFSET(&lp->d_partitions[RAW_PART], 0);
+			DL_SETPSIZE(&lp->d_partitions[RAW_PART], DL_GETDSIZE(lp));
+			lp->d_partitions[RAW_PART].p_fstype = FS_UNUSED;
+			lp->d_npartitions = RAW_PART + 1;
+			lp->d_checksum = dkcksum(lp);
+		} else {
+			printf("evcore: evio-blk%u part a off=%llu size=%llu\n",
+			    sc->blk_unit,
+			    (unsigned long long)DL_GETPOFFSET(&lp->d_partitions[0]),
+			    (unsigned long long)DL_GETPSIZE(&lp->d_partitions[0]));
+		}
+	}
 	printf("evcore: virtio-blk /dev/evio-blk%u cap=%llu bs=%u inst=%d\n",
 	    sc->blk_unit, (unsigned long long)cap, bs, inst);
 	return (0);
@@ -2376,22 +2445,22 @@ evcore_match(struct device *parent, void *match, void *aux)
 	if (PCI_VENDOR(pa->pa_id) != PCI_VENDOR_QUMRANET)
 		return (0);
 	/*
-	 * Only claim the functions evcore actually implements: virtio-serial (EVRP,
-	 * 0x1043), evio-channel (0x106a, EVRP over evio-channel) and evio-shmem
-	 * (0x106b).  Leave virtio-blk/net/rng/balloon/scsi (0x1041/0x1042/0x1044/
-	 * 0x1045/0x1004...) to OpenBSD's native virtio/vioblk/vio/viornd/vioscsi
-	 * drivers so the root disk and network keep working (otherwise the root
-	 * device becomes evio-blk0a and /dev/sd0a in fstab/boot.conf is not the
-	 * root disk).
+	 * Claim every Qumranet/virtio function that evcore implements: the evio
+	 * bus functions (0x1041 net, 0x1042 blk, 0x1043 serial, 0x1044 rng,
+	 * 0x1045 balloon, 0x1050 gpu, 0x1052 input, 0x1059 snd, 0x106a
+	 * evio-channel, 0x106b evio-shmem).  OpenBSD's native virtio drivers are
+	 * NOT compiled into EASYFSMOD_MP (see build-in-openbsd.sh): all virtio
+	 * devices go through evcore's own drivers (evio-blk/net/rng/balloon/
+	 * input/gpu/snd + evio-channel/shmem).  The root disk is /dev/evio-blk0a.
 	 */
-	if (PCI_PRODUCT(pa->pa_id) != 0x1043 &&
-	    PCI_PRODUCT(pa->pa_id) != 0x106a &&
-	    PCI_PRODUCT(pa->pa_id) != 0x106b &&
-	    PCI_PRODUCT(pa->pa_id) != 0x1050 &&
-	    PCI_PRODUCT(pa->pa_id) != 0x1059)
+	switch (PCI_PRODUCT(pa->pa_id)) {
+	case 0x1000: /* transitional virtio-net (QEMU/ehyp default) */
+	case 0x1041: case 0x1042: case 0x1043: case 0x1044: case 0x1045:
+	case 0x1050: case 0x1052: case 0x1059: case 0x106a: case 0x106b:
+		return (2);
+	default:
 		return (0);
-	/* Beat the generic virtio_pci driver (return 1) for our functions. */
-	return (2);
+	}
 }
 
 static void
@@ -2518,7 +2587,8 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		}
 		return;
 	}
-	if (PCI_PRODUCT(pa->pa_id) == 0x1041) {
+	if (PCI_PRODUCT(pa->pa_id) == 0x1041 ||
+	    PCI_PRODUCT(pa->pa_id) == 0x1000) {
 		if (evio_net_attach(sc, &bars) != 0)
 			goto fail;
 		sc->net_mode = 1;
