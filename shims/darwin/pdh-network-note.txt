@@ -1,0 +1,5 @@
+The PureDarwin family headers needed for a correct IONetworkController vtable live in
+`~/work/sup2/darwin/pdh/IOKit/network` (from the PureDarwin source tree). Copy them into the
+PD_INC_DIR used by build.sh (e.g. ~/work/pdh-mini/IOKit/network); without them the SDK's older
+IONetworkController.h is used, which has 2 fewer virtual methods and makes EvioNetDriver's vtable
+16 bytes too short -> IONetworkInterface::notifyDriver calls a _panic trampoline (configd bpf ioctl).

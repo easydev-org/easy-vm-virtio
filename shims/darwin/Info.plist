@@ -63,7 +63,7 @@
             <key>IOPCIPrimaryMatch</key>
             <string>0x10001af4 0x10411af4</string>
             <key>IOProbeScore</key>
-            <integer>1000</integer>
+            <integer>100000</integer>
             <key>IOProviderClass</key>
             <string>IOPCIDevice</string>
             <key>IOMatchCategory</key>

@@ -97,7 +97,10 @@ static IOPCIDevice *sCurPci;
  * config access dereferences NULL. */
 static inline IOPCIDevice *ev_pci_push(IOPCIDevice *p) { IOPCIDevice *old = sCurPci; sCurPci = p; return old; }
 static inline void ev_pci_pop(IOPCIDevice *old) { sCurPci = old; }
-static EvDmaAlloc sGdma[512];
+/* The Darwin prelinked kernel gives evcore a fixed 0x214000-byte slot; the GPU build's
+ * mapped __DATA would exceed it by 0x3000 with 512 slots. 128 entries is plenty for the
+ * ~8 devices + selftests (each uses a handful of DMA buffers). */
+static EvDmaAlloc sGdma[128];
 static int sGndma;
 static void *sDummyCtx = (void *)0x45564331;
 
