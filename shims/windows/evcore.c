@@ -558,7 +558,10 @@ static void map_bars(struct HalCtx *c, struct BarMap *bars)
 		 * 64-bit BAR4 (notify/ISR/device cfg) are up to 16 KiB, the other
 		 * 32-bit BARs 4 KiB.  Avoid config writes (BAR-size probing) so the
 		 * driver also works on PnP systems that own PCI config space. */
-		if (i == 0 || i == 4)
+		/* Modern virtio BAR (BAR0 non-transitional, BAR1 transitional) is
+		 * 0x4000 bytes: common 0x0, notify 0x1000, isr 0x2000, device 0x3000.
+		 * Mapping only 0x1000 on BAR1 makes the first notify access fault. */
+		if (i == 0 || i == 1 || i == 4)
 			size = 0x4000;
 		else
 			size = 0x1000;
