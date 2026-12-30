@@ -24,8 +24,12 @@ LLD="${LLD:-ld64.lld}"
 # IONetworkingFamily/IOStorageFamily binaries in the kernel image (the 10.13
 # SDK headers lack the methods those families export).
 PD_SRC="${PD_SRC:-/tmp/pd-src/src/Kernel/Extensions}"
-# merged header tree: newer family headers with the SDK's base headers as fallback
-PD_INC_DIR="${PD_INC_DIR:-/tmp/pd-headers}"
+# merged header tree: newer PureDarwin family headers (IONetworkController with the
+# extra virtual methods the IONetworkingFamily binary exports, PDDisplayModes.h) with
+# the SDK's base headers as fallback.  The in-repo pd-headers/ is used by default so a
+# clean build gets the correct EvioNetDriver vtable (a shorter vtable makes
+# IONetworkInterface::notifyDriver call a _panic trampoline).
+PD_INC_DIR="${PD_INC_DIR:-$PWD/pd-headers}"
 PD_INC=()
 if [ -d "$PD_INC_DIR" ]; then
 	PD_INC=( -I"$PD_INC_DIR" )

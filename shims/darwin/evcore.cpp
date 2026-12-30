@@ -2236,9 +2236,9 @@ bool EvioGpu::start(IOService *provider)
 	IORecursiveLockLock(sCoreLock);
 	IOPCIDevice *savedPci = ev_pci_push(pci);
 	int32_t rc = virtio_gpu_init_pci(&sEvHal, &bars);
+	uint32_t disp_x = 0, disp_y = 0;
 	if (rc == 0) {
-		uint32_t x = 0, y = 0;
-		virtio_gpu_display_info(&x, &y, &fWidth, &fHeight);
+		virtio_gpu_display_info(&disp_x, &disp_y, &fWidth, &fHeight);
 		if (fWidth == 0 || fHeight == 0) { fWidth = 1024; fHeight = 768; }
 		if (virtio_gpu_framebuffer_init(fWidth, fHeight) != 0) {
 			virtio_gpu_shutdown();
@@ -2276,6 +2276,20 @@ bool EvioGpu::start(IOService *provider)
 	}
 	ev_report("gpu id=1050 init=0 mode=%ux%u stride=%u phys=%llx -> EvioGpu registered\n",
 	    fWidth, fHeight, fStride, (unsigned long long)fPhys);
+	/* Render proof: clear the framebuffer to a known colour, draw a red rectangle and
+	 * flush it to the host so /api/screen.png shows the actual pixels. */
+	{
+		IORecursiveLockLock(sCoreLock);
+		IOPCIDevice *savedPci = ev_pci_push(fCtx ? fCtx->pci : NULL);
+		virtio_gpu_clear(0x10, 0x20, 0x30, 0xff);
+		/* API order is (b,g,r,a): red = 0x00,0x00,0xff */
+		virtio_gpu_fill_rect(8, 8, 64, 32, 0x00, 0x00, 0xff, 0xff);
+		int32_t flush_rc = virtio_gpu_flush();
+		ev_pci_pop(savedPci);
+		IORecursiveLockUnlock(sCoreLock);
+		ev_report("gpu id=1050 disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
+		    disp_x, disp_y, fWidth, fHeight, (int)flush_rc, flush_rc == 0 ? "PASS" : "FAIL");
+	}
 	publishModes(this);
 	return true;
 }
