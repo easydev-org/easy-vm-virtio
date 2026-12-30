@@ -1181,8 +1181,8 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 	} else if (type == 4) {
 		struct EvRngTest r;
 		ev_rng_selftest(hal, &bars, &r);
-		ev_report("rng id=%04x feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x -> RNG_TEST %s\n",
-			did, (unsigned long long)r.feats, r.n1, r.n2, r.data[0], r.data[1],
+		ev_report("rng id=%04x init_rc=%d feats=0x%llx n1=%d n2=%d data=%02x%02x%02x%02x -> RNG_TEST %s\n",
+			did, (int)r.init_rc, (unsigned long long)r.feats, r.n1, r.n2, r.data[0], r.data[1],
 			r.data[2], r.data[3], r.pass ? "PASS" : "FAIL");
 		/* Re-init after the selftest shut the device down and feed the XNU
 		 * CSPRNG entropy pool through the native write_random() hook. */
@@ -1243,15 +1243,16 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 	} else if (type == 16) {
 		struct EvioGpuTest r;
 		ev_gpu_selftest(hal, &bars, &r);
-		ev_report("gpu id=%04x disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
-			did, r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
+		ev_report("gpu id=%04x init=%d feats=0x%llx disp_rc=%d disp=%ux%u fb_rc=%d fb=%ux%u stride=%u flush=%d -> GPU_TEST %s\n",
+			did, (int)r.init_rc, (unsigned long long)r.feats, (int)r.disp_rc, r.disp_w, r.disp_h,
+			(int)r.fb_rc, r.width, r.height, r.stride, (int)r.flush_rc,
 			r.pass ? "PASS" : "FAIL");
 #endif
 	} else if (type == 25) {
 		struct EvSndTest r;
 		ev_snd_selftest(hal, &bars, &r);
-		ev_report("snd id=%04x streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
-			did, r.streams, r.direction, r.setup_rc, r.play_rc,
+		ev_report("snd id=%04x init_rc=%d feats=0x%llx streams=%u dir=%u setup=%d play=%d -> SND_TEST %s\n",
+			did, (int)r.init_rc, (unsigned long long)r.feats, r.streams, r.direction, r.setup_rc, r.play_rc,
 			r.pass ? "PASS" : "FAIL");
 	} else if (did == 0x106a) {
 		struct EvEvioTest r;
