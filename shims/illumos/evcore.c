@@ -2405,8 +2405,8 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		dev_err(dip, CE_NOTE, "gpu disp=%ux%u fb=%ux%u flush=%d",
 		    t.disp_w, t.disp_h, t.width, t.height, t.flush_rc);
 		dev_err(dip, CE_NOTE, t.pass ? "GPU_TEST PASS" : "GPU_TEST FAIL");
-		ev_unmap_bars(st);
-		ev_free_dma(st);
+		/* Keep the shared 4 MiB DMA region mapped: the Rust dma_pool still holds
+		 * chunks from it for the later devices (evio-channel etc.), as in 0x1044. */
 		pci_config_teardown(&st->pci_h);
 		st->gpu_mode = 1;
 		st->attached = 1;

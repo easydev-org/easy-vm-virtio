@@ -2386,7 +2386,9 @@ evcore_match(struct device *parent, void *match, void *aux)
 	 */
 	if (PCI_PRODUCT(pa->pa_id) != 0x1043 &&
 	    PCI_PRODUCT(pa->pa_id) != 0x106a &&
-	    PCI_PRODUCT(pa->pa_id) != 0x106b)
+	    PCI_PRODUCT(pa->pa_id) != 0x106b &&
+	    PCI_PRODUCT(pa->pa_id) != 0x1050 &&
+	    PCI_PRODUCT(pa->pa_id) != 0x1059)
 		return (0);
 	/* Beat the generic virtio_pci driver (return 1) for our functions. */
 	return (2);
