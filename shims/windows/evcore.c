@@ -1083,10 +1083,23 @@ w_write_file(void *ctx, const uint8_t *path, size_t plen, uint64_t off, const ui
 	if (NT_SUCCESS(st)) {
 		/* Force the write through the cache to disk: /put is used to stage boot scripts and
 		 * drivers, and a later hard stop of the VM must not lose the file content. Use a
-		 * separate IO_STATUS_BLOCK so the write byte count is preserved. */
-		IO_STATUS_BLOCK fiosb;
-		memset(&fiosb, 0, sizeof(fiosb));
-		(void)ZwFlushBuffersFile(h, &fiosb);
+		 * separate IO_STATUS_BLOCK so the write byte count is preserved.
+		 * Resolve ZwFlushBuffersFile at runtime: ReactOS x64 ntoskrnl does not export it
+		 * (FreeLoader refuses to load a boot driver whose imports are unresolved). */
+		typedef NTSTATUS (*ev_zwflush_fn)(HANDLE, PIO_STATUS_BLOCK);
+		static ev_zwflush_fn sFlush;
+		static int sFlushResolved;
+		if (!sFlushResolved) {
+			UNICODE_STRING fn;
+			RtlInitUnicodeString(&fn, L"ZwFlushBuffersFile");
+			sFlush = (ev_zwflush_fn)MmGetSystemRoutineAddress(&fn);
+			sFlushResolved = 1;
+		}
+		if (sFlush) {
+			IO_STATUS_BLOCK fiosb;
+			memset(&fiosb, 0, sizeof(fiosb));
+			(void)sFlush(h, &fiosb);
+		}
 	}
 	ZwClose(h);
 	if (!NT_SUCCESS(st))
