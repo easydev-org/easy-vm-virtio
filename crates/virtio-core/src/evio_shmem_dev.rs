@@ -12,7 +12,7 @@ use crate::pci::{BarMap, VirtioPci};
 use crate::queue::SplitQueue;
 use crate::serial_dev::HalPtr;
 use crate::transport::DevTransport;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Where the evio-shmem device lives.
 #[derive(Clone, Copy)]
@@ -38,6 +38,9 @@ struct ShmemState {
 
 static mut SHMEM: Option<ShmemState> = None;
 static IN_USE: AtomicBool = AtomicBool::new(false);
+/// Guest virtual address of the shared window, when the shim has mapped it and
+/// asked the core to use the window as the preferred DMA region.
+static DMA_VIRT: AtomicUsize = AtomicUsize::new(0);
 
 fn transport<'a>(hal: &'a HalPtr, cfg: &ShmemTransportCfg) -> Option<DevTransport<'a>> {
     match *cfg {
@@ -93,6 +96,14 @@ impl ShmemState {
             return false;
         };
         self.msg_buf = Some(mb);
+        // If the shim mapped the window before the device came up, register
+        // it as the shared DMA region now (the host already pins the window
+        // as a KVM memory slot, so DMA buffers carved from it need no
+        // per-OS contigmalloc and are host-visible directly).
+        let v = DMA_VIRT.load(Ordering::Acquire);
+        if v != 0 && self.base != 0 && self.size != 0 {
+            crate::dma_pool::register_shared_region(v as *mut u8, self.base, self.size as usize);
+        }
         true
     }
 
@@ -220,6 +231,25 @@ pub unsafe extern "C" fn evio_shmem_features() -> u64 {
     with_dev(|d| d.negotiated).unwrap_or(0)
 }
 
+/// C ABI: expose a guest mapping of the shared window (`virt`, `size` bytes at
+/// the device's `base` GPA) as the core's preferred DMA region. Call it after
+/// mapping the window; it may be called before or after `evio_shmem_init*`.
+/// Returns 0 on success, -22 when the mapping or device window is invalid.
+#[no_mangle]
+pub unsafe extern "C" fn evio_shmem_use_as_dma(virt: *mut u8, len: usize) -> i32 {
+    if virt.is_null() || len == 0 {
+        return -22;
+    }
+    DMA_VIRT.store(virt as usize, Ordering::Release);
+    let dev = with_dev(|d| (d.base, d.size)).unwrap_or((0, 0));
+    if dev.0 != 0 && dev.1 != 0 {
+        let n = core::cmp::min(len as u64, dev.1) as usize;
+        crate::dma_pool::register_shared_region(virt, dev.0, n)
+    } else {
+        0
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn evio_shmem_base() -> u64 {
     with_dev(|d| d.base).unwrap_or(0)
@@ -268,6 +298,8 @@ pub unsafe extern "C" fn evio_shmem_sync() -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn evio_shmem_shutdown() {
+    DMA_VIRT.store(0, Ordering::Release);
+    crate::dma_pool::unregister_shared_region();
     if let Some(d) = SHMEM.take() {
         if let Some(t) = transport(&d.hal, &d.cfg) {
             t.reset();

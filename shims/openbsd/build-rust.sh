@@ -39,7 +39,7 @@ LIB="$ROOT/target/target-spec/release/libvirtio_core.a"
 SYMS=(
     virtio_serial_init virtio_serial_init_pci virtio_serial_poll virtio_serial_poll_control
     evio_channel_init_pci evio_channel_init evio_channel_features evio_channel_state evio_channel_connect evio_channel_poll evio_channel_send evio_channel_recv evio_channel_last_frame evio_channel_shutdown_stream evio_channel_shutdown
-    evio_shmem_init_pci evio_shmem_init evio_shmem_features evio_shmem_base evio_shmem_size evio_shmem_notify evio_shmem_notify_batch evio_shmem_sync evio_shmem_shutdown
+    evio_shmem_init_pci evio_shmem_init evio_shmem_features evio_shmem_base evio_shmem_size evio_shmem_notify evio_shmem_notify_batch evio_shmem_sync evio_shmem_shutdown evio_shmem_use_as_dma
     virtio_rpc_poll_evio
     virtio_serial_avail virtio_serial_read virtio_serial_write virtio_serial_port
     virtio_serial_shutdown virtio_rpc_init virtio_rpc_poll
@@ -48,7 +48,7 @@ SYMS=(
     virtio_blk_last_status virtio_blk_shutdown
     virtio_blk_alloc_inst virtio_blk_free_inst virtio_blk_init_pci_inst virtio_blk_init_mmio_inst
     virtio_blk_capacity_inst virtio_blk_block_size_inst virtio_blk_features_inst
-    virtio_blk_read_inst virtio_blk_write_inst virtio_blk_flush_inst virtio_blk_last_status_inst
+    virtio_blk_read_inst virtio_blk_write_inst virtio_blk_flush_inst virtio_blk_last_status_inst virtio_blk_max_chunk virtio_blk_read_batch virtio_blk_write_batch virtio_blk_read_batch_inst virtio_blk_write_batch_inst
     virtio_blk_shutdown_inst
     virtio_rng_init_pci virtio_rng_init virtio_rng_read virtio_rng_features virtio_rng_shutdown
     virtio_balloon_init_pci virtio_balloon_init virtio_balloon_features virtio_balloon_num_pages virtio_balloon_actual virtio_balloon_config_actual virtio_balloon_inflate virtio_balloon_deflate virtio_balloon_shutdown

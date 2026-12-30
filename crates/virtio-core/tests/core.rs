@@ -505,3 +505,85 @@ fn pci_device_type_mapping() {
     assert_eq!(virtio_device_type(0x1040), Some(0));
     assert_eq!(virtio_device_type(0x1234), None);
 }
+
+/// Shared DMA region (evio-shmem window): allocations prefer the registered
+/// window, come back as the same address after free, fall back to the platform
+/// allocator once exhausted, and never touch the platform while room remains.
+#[test]
+fn dma_shared_region_preferred_reused_and_fallback() {
+    use virtio_core::dma_pool::{self, register_shared_region, unregister_shared_region, shared_region_active, alloc};
+    use virtio_core::hal::HalTable;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static mut SH: [u8; 128 << 10] = [0; 128 << 10];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static PLAT_FORM_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn p_alloc(_c: *mut core::ffi::c_void, len: usize, align: usize, out: *mut DmaBuf) -> bool {
+        let a = if align < 64 { 64 } else { align };
+        let base = [0u8; 1].as_ptr() as usize; // dummy, replaced below
+        let _ = base;
+        static mut P: [u8; 1 << 20] = [0; 1 << 20];
+        let pb = std::ptr::addr_of_mut!(P) as usize;
+        let cur = NEXT.load(Ordering::Relaxed);
+        let at = (pb + cur + a - 1) & !(a - 1);
+        if at - pb + len > (1 << 20) { return false; }
+        NEXT.store((at - pb) + len, Ordering::Relaxed);
+        PLAT_FORM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        *out = DmaBuf { virt: at as *mut u8, dma: at as u64, len };
+        true
+    }
+    unsafe extern "C" fn p_free(_c: *mut core::ffi::c_void, _b: *const DmaBuf) {}
+    unsafe extern "C" fn mm8(_c: *mut core::ffi::c_void, _a: usize) -> u8 { 0 }
+    unsafe extern "C" fn mw8(_c: *mut core::ffi::c_void, _a: usize, _v: u8) {}
+    unsafe extern "C" fn mr16(_c: *mut core::ffi::c_void, _a: usize) -> u16 { 0 }
+    unsafe extern "C" fn mw16(_c: *mut core::ffi::c_void, _a: usize, _v: u16) {}
+    unsafe extern "C" fn mr32(_c: *mut core::ffi::c_void, _a: usize) -> u32 { 0 }
+    unsafe extern "C" fn mw32(_c: *mut core::ffi::c_void, _a: usize, _v: u32) {}
+    unsafe extern "C" fn pc(_c: *mut core::ffi::c_void, _o: u16, _l: u8) -> u32 { 0 }
+    unsafe extern "C" fn pw(_c: *mut core::ffi::c_void, _o: u16, _l: u8, _v: u32) {}
+    extern "C" fn now(_c: *mut core::ffi::c_void) -> u64 { 0 }
+    extern "C" fn delay(_c: *mut core::ffi::c_void, _u: u32) {}
+    extern "C" fn ps(_c: *mut core::ffi::c_void) -> usize { 4096 }
+    extern "C" fn lg(_c: *mut core::ffi::c_void, _l: u8, _m: *const u8, _n: usize) {}
+
+    let hal = HalTable {
+        ctx: std::ptr::null_mut(),
+        mmio_read8: mm8, mmio_write8: mw8, mmio_read16: mr16, mmio_write16: mw16,
+        mmio_read32: mr32, mmio_write32: mw32, pci_read_config: pc, pci_write_config: pw,
+        dma_alloc: p_alloc, dma_free: p_free,
+        dma_sync_for_device: p_free, dma_sync_for_cpu: p_free,
+        now_us: now, delay_us: delay, page_size: ps, log: lg,
+    };
+    unsafe {
+        dma_pool::reset();
+        let sbase = std::ptr::addr_of_mut!(SH) as *mut u8;
+        let sdma = 0x4000_0000u64;
+        assert_eq!(register_shared_region(sbase, sdma, 80 << 10), 0);
+        assert!(shared_region_active());
+        let first = ((sbase as usize + 4095) & !4095) as *mut u8;
+        let a = alloc(&hal, 4096, 4096).unwrap();
+        assert_eq!(a.virt, first);
+        assert_eq!(a.dma, sdma + (first as usize - sbase as usize) as u64);
+        assert_eq!(PLAT_FORM_FALLBACKS.load(Ordering::Relaxed), 0);
+        let b = alloc(&hal, 60 * 1024, 4096).unwrap();
+        assert_eq!(b.virt, first.add(4096));
+        assert_eq!(b.dma, sdma + (first as usize - sbase as usize) as u64 + 4096);
+        dma_pool::free(&hal, a);
+        let c = alloc(&hal, 4096, 4096).unwrap();
+        assert_eq!(c.virt, a.virt);
+        assert_eq!(PLAT_FORM_FALLBACKS.load(Ordering::Relaxed), 0);
+        // Shared region full (4K+64K used): the next allocation falls back to
+        // the platform allocator instead of failing.
+        let before = PLAT_FORM_FALLBACKS.load(Ordering::Relaxed);
+        let d = alloc(&hal, 20 * 1024, 4096).unwrap();
+        // The shared region is full: this one came from the platform allocator.
+        assert!(PLAT_FORM_FALLBACKS.load(Ordering::Relaxed) > before);
+        dma_pool::free(&hal, b);
+        dma_pool::free(&hal, c);
+        dma_pool::free(&hal, d);
+        unregister_shared_region();
+        assert!(!shared_region_active());
+        dma_pool::reset();
+    }
+}

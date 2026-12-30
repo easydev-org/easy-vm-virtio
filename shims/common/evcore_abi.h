@@ -138,6 +138,17 @@ extern int32_t virtio_blk_write_vol_inst(int32_t inst, uint32_t vol, uint64_t se
 extern int32_t virtio_blk_flush_vol_inst(int32_t inst, uint32_t vol);
 extern uint8_t virtio_blk_last_status_inst(int32_t inst);
 extern void virtio_blk_shutdown_inst(int32_t inst);
+/* Batched synchronous block I/O: up to MAX_BATCH (8) requests per queue notify,
+ * each up to virtio_blk_max_chunk() bytes (64 KiB, single data descriptor). */
+extern size_t virtio_blk_max_chunk(void);
+extern int32_t virtio_blk_read_batch_inst(int32_t inst, const uint64_t *sectors,
+    uint8_t *const *bufs, const uint32_t *lens, size_t count);
+extern int32_t virtio_blk_write_batch_inst(int32_t inst, const uint64_t *sectors,
+    const uint8_t *const *bufs, const uint32_t *lens, size_t count);
+extern int32_t virtio_blk_read_batch(const uint64_t *sectors,
+    uint8_t *const *bufs, const uint32_t *lens, size_t count);
+extern int32_t virtio_blk_write_batch(const uint64_t *sectors,
+    const uint8_t *const *bufs, const uint32_t *lens, size_t count);
 
 extern int32_t virtio_input_alloc_inst(void);
 extern void virtio_input_free_inst(int32_t inst);
@@ -201,6 +212,15 @@ extern int32_t evio_shmem_win_produce_g2h(uint8_t *buf, size_t len, uint64_t off
 extern int32_t evio_shmem_win_consume_h2g(uint8_t *buf, size_t len, uint64_t *off,
     uint32_t *plen, uint32_t *kind, uint32_t *seq, int32_t *status);
 extern int32_t evio_shmem_win_add_credit(uint8_t *buf, size_t len, int g2h, uint32_t delta);
+/* Shared-memory reinforcement (branch feat/evio-shmem-dma): expose the mapped
+ * evio-shmem window (guest VA `virt`, `len` bytes) as the virtio-core preferred
+ * DMA region so virtqueue/request/data buffers are carved from the window
+ * (already pinned as a host KVM memory slot) instead of per-OS contigmalloc.
+ * The C ABI for the pool itself is virtio_dma_shared_register(virt, dma, len)
+ * and virtio_dma_shared_unregister(). */
+extern int32_t evio_shmem_use_as_dma(uint8_t *virt, size_t len);
+extern int32_t virtio_dma_shared_register(uint8_t *virt, uint64_t dma, size_t len);
+extern void virtio_dma_shared_unregister(void);
 
 extern int32_t virtio_rpc_poll_evio(void);
 

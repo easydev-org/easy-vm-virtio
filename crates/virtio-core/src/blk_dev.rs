@@ -27,7 +27,22 @@ pub enum BlkTransportCfg {
 }
 
 const SECTOR_SIZE: u64 = 512;
-const MAX_IO_CHUNK: usize = 32768;
+/// Maximum bytes per synchronous virtio-blk request. 64 KiB (16 blocks) makes a
+/// full linuxserver/vfsd 64 KiB read one submit and fits the host's zero-copy
+/// fast path (`data_descs.len() == 1`, length >= 16 KiB, 4 KiB aligned), and
+/// the DMA pool's default 64 KiB chunk.
+pub const MAX_IO_CHUNK: usize = 65536;
+
+/// Maximum requests submitted together in one sync batch (`virtio_blk_read_batch`).
+pub const MAX_BATCH: usize = 8;
+
+/// One pending request of a synchronous batch: sector, byte length and destination/scratch.
+struct BatchSlot {
+    sector: u64,
+    len: u32,
+    buf: *mut u8,
+    is_write: bool,
+}
 
 struct BlkState {
     hal: HalPtr,
@@ -39,8 +54,19 @@ struct BlkState {
     req_buf: Option<DmaBuf>,
     data_buf: Option<DmaBuf>,
     status_buf: Option<DmaBuf>,
+    /// Per-slot request headers + status bytes for the batched path (heap-free
+    /// fixed arrays in one DMA allocation so the shim can submit up to
+    /// MAX_BATCH requests with a single queue notify).
+    batch: Option<BatchBufs>,
     in_use: bool,
     last_status: u8,
+}
+
+/// DMA buffers for one batch: MAX_BATCH request headers (16 B each) followed
+/// by MAX_BATCH status bytes (each in its own 8-byte slot).
+struct BatchBufs {
+    reqs: Option<DmaBuf>,
+    stats: Option<DmaBuf>,
 }
 
 /// Maximum number of simultaneously initialised virtio-blk instances.
@@ -140,6 +166,8 @@ impl BlkState {
     }
 
     fn init(&mut self) -> bool {
+        // Queue depth 16 lets several requests be in flight (the host drains all
+        // available chains per notify, and io_uring submits them together).
         let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX | feat::BLK_SIZE | feat::SEG_MAX | feat::SIZE_MAX | EVIO_ALL;
         let negotiated = {
             let t = match transport(&self.hal, &self.cfg) {
@@ -178,6 +206,13 @@ impl BlkState {
         self.req_buf = Some(req);
         self.data_buf = Some(data);
         self.status_buf = Some(status);
+        // Batch path buffers (issue #24 follow-up): MAX_BATCH headers and
+        // status slots in two small DMA allocations.
+        let breqs = unsafe { self.hal.dma_alloc(MAX_BATCH * REQ_HDR_LEN, 16) };
+        let bstats = unsafe { self.hal.dma_alloc(MAX_BATCH * 8, 8) };
+        if let (Some(r), Some(st)) = (breqs, bstats) {
+            self.batch = Some(BatchBufs { reqs: Some(r), stats: Some(st) });
+        }
         self.config = self.read_config();
         self.in_use = false;
         self.last_status = 0;
@@ -349,6 +384,93 @@ impl BlkState {
         self.submit(&req, core::ptr::null_mut(), 0, false)
     }
 
+    /// Submit up to MAX_BATCH synchronous read/write requests in one batch
+    /// (one queue notify, then poll until all complete). Each request is up to
+    /// `MAX_IO_CHUNK` bytes in a single data descriptor, which is the host's
+    /// io_uring zero-copy fast path (`data_descs.len() == 1`). On success each
+    /// slot's data is copied to/from `slot.buf`; returns 0 or a negative errno.
+    fn submit_batch(&mut self, slots: &mut [BatchSlot]) -> i32 {
+        if slots.is_empty() { return 0; }
+        if slots.len() > MAX_BATCH { return -22; }
+        if self.in_use { return -16; }
+        let (Some(rb), Some(sb)) = (self.batch.as_ref().and_then(|b| b.reqs), self.batch.as_ref().and_then(|b| b.stats)) else {
+            return -19;
+        };
+        if rb.len < slots.len() * REQ_HDR_LEN || sb.len < slots.len() * 8 { return -12; }
+        let Some(q) = self.queue.as_mut() else { return -19 };
+        // Build one 3-descriptor chain per slot: [req][data][status].
+        let mut heads = [0u16; MAX_BATCH];
+        let mut n = 0usize;
+        for (i, sl) in slots.iter().enumerate() {
+            let len = sl.len as usize;
+            if len == 0 || len > MAX_IO_CHUNK || sl.buf.is_null() { break; }
+            let Some(h_req) = q.alloc_desc() else { break };
+            let Some(h_data) = q.alloc_desc() else { q.free_chain(h_req); break };
+            let Some(h_stat) = q.alloc_desc() else { q.free_chain(h_req); break };
+            let req = Request::new(if sl.is_write { req_type::OUT } else { req_type::IN }, sl.sector);
+            let enc = req.encode();
+            unsafe { core::ptr::copy_nonoverlapping(enc.as_ptr(), rb.virt.add(i * REQ_HDR_LEN), enc.len()) };
+            unsafe { *sb.virt.add(i * 8) = 0xff };
+            let data_dma = sl.buf as u64;
+            let data_len = len as u32;
+            let data_flags = if sl.is_write { DESC_F_NEXT } else { DESC_F_NEXT | DESC_F_WRITE };
+            q.set_desc(h_req, rb.dma + (i * REQ_HDR_LEN) as u64, REQ_HDR_LEN as u32, DESC_F_NEXT, h_data);
+            q.set_desc(h_data, data_dma, data_len, data_flags, h_stat);
+            q.set_desc(h_stat, sb.dma + (i * 8) as u64, 1, DESC_F_WRITE, u16::MAX);
+            heads[i] = h_req;
+            n += 1;
+        }
+        if n == 0 { return -22; }
+        unsafe {
+            self.hal.dma_sync_for_device(&rb);
+            self.hal.dma_sync_for_device(&sb);
+            for sl in &slots[..n] {
+                let b = DmaBuf { virt: sl.buf, dma: sl.buf as u64, len: sl.len as usize };
+                if sl.is_write { self.hal.dma_sync_for_device(&b); }
+            }
+        }
+        for h in heads.iter().take(n) {
+            unsafe { q.publish(&self.hal, *h) };
+        }
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.notify(0);
+        }
+        self.in_use = true;
+        // Poll until all n requests complete.
+        let mut completed = [false; MAX_BATCH];
+        let mut done = 0usize;
+        let mut first_err = 0i32;
+        let mut spins = 0u32;
+        while done < n {
+            if let Some((id, _len)) = self.queue.as_mut().and_then(|q| q.pop_used(&self.hal)) {
+                let head = id as u16;
+                let mut idx = None;
+                for i in 0..n { if heads[i] == head { idx = Some(i); break; } }
+                if let Some(q) = self.queue.as_mut() { q.free_chain(head); }
+                if let Some(i) = idx {
+                    if !completed[i] {
+                        completed[i] = true;
+                        done += 1;
+                        unsafe {
+                            let st = *sb.virt.add(i * 8);
+                            if st != 0 && first_err == 0 { first_err = -(st as i32); }
+                            if st == 0 && !slots[i].is_write {
+                                let b = DmaBuf { virt: slots[i].buf, dma: slots[i].buf as u64, len: slots[i].len as usize };
+                                self.hal.dma_sync_for_cpu(&b);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            spins += 1;
+            if spins > 5_000_000 { self.in_use = false; return -5; }
+            self.hal.delay_us(50);
+        }
+        self.in_use = false;
+        first_err
+    }
+
     fn shutdown(self) {
         unsafe {
         if let Some(t) = transport(&self.hal, &self.cfg) {
@@ -365,6 +487,10 @@ impl BlkState {
         }
         if let Some(b) = self.status_buf {
             self.hal.dma_free(b);
+        }
+        if let Some(bb) = self.batch {
+            if let Some(b) = bb.reqs { self.hal.dma_free(b); }
+            if let Some(b) = bb.stats { self.hal.dma_free(b); }
         }
         }
     }
@@ -440,6 +566,7 @@ pub unsafe extern "C" fn virtio_blk_init_pci_inst(
         req_buf: None,
         data_buf: None,
         status_buf: None,
+        batch: None,
         in_use: false,
         last_status: 0,
     };
@@ -472,6 +599,7 @@ pub unsafe extern "C" fn virtio_blk_init_mmio_inst(
         req_buf: None,
         data_buf: None,
         status_buf: None,
+        batch: None,
         in_use: false,
         last_status: 0,
     };
@@ -560,6 +688,80 @@ pub unsafe extern "C" fn virtio_blk_last_status_inst(inst: i32) -> u8 {
     with_inst(inst, |d| d.last_status).unwrap_or(0xff)
 }
 
+/// C ABI: submit a batch of `count` (<= `MAX_BATCH`) synchronous read requests,
+/// each up to `MAX_IO_CHUNK` bytes, with ONE queue notify. `sectors`, `bufs`
+/// and `lens` are arrays of `count` entries. Returns 0 when all completed OK or
+/// the first negative request status / errno.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_read_batch_inst(
+    inst: i32,
+    sectors: *const u64,
+    bufs: *const *mut u8,
+    lens: *const u32,
+    count: usize,
+) -> i32 {
+    if sectors.is_null() || bufs.is_null() || lens.is_null() || count == 0 {
+        return -22;
+    }
+    if count > MAX_BATCH { return -22; }
+    let mut slots: [BatchSlot; MAX_BATCH] = [const {
+        BatchSlot { sector: 0, len: 0, buf: core::ptr::null_mut(), is_write: false }
+    }; MAX_BATCH];
+    for i in 0..count {
+        slots[i] = BatchSlot {
+            sector: *sectors.add(i),
+            len: *lens.add(i),
+            buf: *bufs.add(i),
+            is_write: false,
+        };
+    }
+    with_inst(inst, |d| d.submit_batch(&mut slots[..count])).unwrap_or(-1)
+}
+
+/// C ABI: submit a batch of `count` (<= `MAX_BATCH`) synchronous write requests
+/// with ONE queue notify.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_write_batch_inst(
+    inst: i32,
+    sectors: *const u64,
+    bufs: *const *const u8,
+    lens: *const u32,
+    count: usize,
+) -> i32 {
+    if sectors.is_null() || bufs.is_null() || lens.is_null() || count == 0 {
+        return -22;
+    }
+    if count > MAX_BATCH { return -22; }
+    let mut slots: [BatchSlot; MAX_BATCH] = [const {
+        BatchSlot { sector: 0, len: 0, buf: core::ptr::null_mut(), is_write: true }
+    }; MAX_BATCH];
+    for i in 0..count {
+        slots[i] = BatchSlot {
+            sector: *sectors.add(i),
+            len: *lens.add(i),
+            buf: *bufs.add(i) as *mut u8,
+            is_write: true,
+        };
+    }
+    with_inst(inst, |d| d.submit_batch(&mut slots[..count])).unwrap_or(-1)
+}
+
+/// C ABI: batch read on the default instance 0.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_read_batch(
+    sectors: *const u64, bufs: *const *mut u8, lens: *const u32, count: usize,
+) -> i32 {
+    virtio_blk_read_batch_inst(0, sectors, bufs, lens, count)
+}
+
+/// C ABI: batch write on the default instance 0.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_write_batch(
+    sectors: *const u64, bufs: *const *const u8, lens: *const u32, count: usize,
+) -> i32 {
+    virtio_blk_write_batch_inst(0, sectors, bufs, lens, count)
+}
+
 /// C ABI: tear down and release instance `inst`.
 #[no_mangle]
 pub unsafe extern "C" fn virtio_blk_shutdown_inst(inst: i32) {
@@ -617,6 +819,12 @@ pub unsafe extern "C" fn virtio_blk_block_size() -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn virtio_blk_features() -> u64 {
     virtio_blk_features_inst(0)
+}
+
+/// C ABI: maximum bytes per virtio-blk request (the driver's DMA buffer size).
+#[no_mangle]
+pub extern "C" fn virtio_blk_max_chunk() -> usize {
+    MAX_IO_CHUNK
 }
 
 /// C ABI: synchronous read (default instance 0).
