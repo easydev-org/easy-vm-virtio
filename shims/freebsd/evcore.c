@@ -1769,8 +1769,8 @@ evio_net_attach(struct evcore_softc *sc, struct BarMap *bars)
 		return (ENXIO);
 	}
 	if (virtio_net_mac_inst(inst, mac) != 0 ||
-	    mac[0] == 0 && mac[1] == 0 && mac[2] == 0 &&
-	    mac[3] == 0 && mac[4] == 0 && mac[5] == 0) {
+	    (mac[0] == 0 && mac[1] == 0 && mac[2] == 0 &&
+	    mac[3] == 0 && mac[4] == 0 && mac[5] == 0)) {
 		mac[0] = 0x52; mac[1] = 0x54; mac[2] = 0x00;
 		mac[3] = 0x12; mac[4] = 0x34; mac[5] = (uint8_t)(0x40 + inst);
 	}
