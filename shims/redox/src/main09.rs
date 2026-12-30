@@ -576,6 +576,7 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
             if !want("serial") { return out; }
             let rc = unsafe { virtio_core::serial_dev::virtio_serial_init_pci(hal, bars) };
             if rc != 0 {
+                eprintln!("evcore-redox: serial init rc={}", rc);
                 out.push(SelftestResult { name: "SERIAL", pass: false });
                 return out;
             }
