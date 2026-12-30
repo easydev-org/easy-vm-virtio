@@ -1851,6 +1851,7 @@ ev_alloc_dma(struct evcore_softc *sc)
 struct evcore_find_arg {
 	struct pci_attach_args *out;
 	uint16_t product;
+	int skip;		/* number of matching devices to skip */
 };
 
 static int
@@ -1863,6 +1864,10 @@ evcore_find_pci(void *cookie, const struct pci_attach_args *pa)
 	if (PCI_PRODUCT(pa->pa_id) != arg->product &&
 	    !(arg->product == 0x1041 && PCI_PRODUCT(pa->pa_id) == 0x1000))
 		return (0);
+	if (arg->skip > 0) {
+		arg->skip--;
+		return (0);
+	}
 	*arg->out = *pa;
 	return (1);
 }
@@ -1946,14 +1951,23 @@ static const struct wskbd_accessops ev_wskbd_accessops = {
 	ev_wskbd_ioctl,
 };
 
+static struct evcore_softc evinput2_sc;
+
+static int
+evcore_input_inst(struct evcore_softc *sc)
+{
+	return (sc == &evinput2_sc) ? 1 : 0;
+}
+
 static void
 evcore_input_thread(void *arg)
 {
 	struct evcore_softc *sc = arg;
 	uint8_t ev[8];
+	int inst = evcore_input_inst(sc);
 
 	while (!sc->input_stop) {
-		int n = virtio_input_read(ev);
+		int n = virtio_input_read_inst(inst, ev);
 		if (n == 1) {
 			uint16_t ty = (uint16_t)(ev[0] | (ev[1] << 8));
 			uint16_t code = (uint16_t)(ev[2] | (ev[3] << 8));
@@ -2717,6 +2731,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 	}
 	if (did == 0x1052) {
 		struct EvInputTest t;
+		int inst = evcore_input_inst(sc);
 
 		ev_input_selftest(&sc->hal, &bars, &t);
 		if (t.init_rc != 0) {
@@ -2728,7 +2743,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		printf(t.pass ? "evcore: INPUT_TEST PASS\n" : "evcore: INPUT_TEST FAIL\n");
 		/* Re-init after the selftest shut the device down and keep the BAR
 		 * mappings + DMA region: the evinput kthread polls the device. */
-		if (virtio_input_init_pci(&sc->hal, &bars) == 0) {
+		if (virtio_input_init_pci_inst(inst, &sc->hal, &bars) == 0) {
 			sc->attached = 1;
 			sc->input_mode = 1;
 			return;
@@ -2944,14 +2959,23 @@ evcore_pci_quiesce(struct pci_attach_args *pa)
 	    pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG));
 }
 
+static int evcore_find_nth(uint16_t product, int skip, struct pci_attach_args *pa);
+
 static int
 evcore_find_one(uint16_t product, struct pci_attach_args *pa)
+{
+	return (evcore_find_nth(product, 0, pa));
+}
+
+static int
+evcore_find_nth(uint16_t product, int skip, struct pci_attach_args *pa)
 {
 	struct evcore_find_arg fa;
 
 	memset(pa, 0, sizeof(*pa));
 	fa.out = pa;
 	fa.product = product;
+	fa.skip = skip;
 	return (pci_find_device1(pa, evcore_find_pci, &fa) != 0);
 }
 
@@ -3092,6 +3116,14 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 						evcore_input_attach(isp);
 					any = 1;
 				}
+			}
+			/* Second virtio-input (tablet): register it as a second wskbd. */
+			if (evcore_find_nth(0x1052, 1, &pa)) {
+				evcore_pci_quiesce(&pa);
+				evcore_attach(&evinput2_sc, &pa);
+				if (evinput2_sc.input_mode)
+					evcore_input_attach(&evinput2_sc);
+				any = 1;
 			}
 		}
 		if (!any) {

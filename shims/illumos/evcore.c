@@ -2436,16 +2436,10 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	}
 	if (did == 0x106b) {
 		struct EvEvioTest t;
+		int rpc_evio = evcore_prop_int(dip, "rpc_evio", 1);
 
-		if (evcore_prop_int(dip, "rpc_evio", 1) != 0) {
-			/* evio-channel owns the shared dma_pool in RPC mode */
-			ev_unmap_bars(st);
-			ev_free_dma(st);
-			pci_config_teardown(&st->pci_h);
-			st->evio_mode = 1;
-			mutex_exit(&evcore_attach_lock);
-			return (DDI_SUCCESS);
-		}
+		/* Always run the shmem selftest so EVRP-over-evio mode still has
+		 * same-round evidence for the 106b device. */
 		ev_evio_selftest(&st->hal, &bars, &t);
 		if (t.shm_init_rc != 0) {
 			dev_err(dip, CE_WARN, "evio_shmem_init_pci failed rc=%d", t.shm_init_rc);
@@ -2457,6 +2451,7 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		ev_unmap_bars(st);
 		st->evio_mode = 1;
 		mutex_exit(&evcore_attach_lock);
+		(void)rpc_evio;
 		return (DDI_SUCCESS);
 	}
 
