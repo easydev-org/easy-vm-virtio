@@ -33,13 +33,16 @@ elif [ -d "$PD_SRC/Network/IONetworkingFamily/include" ]; then
 	PD_INC=( -I"$PD_SRC/Network/IONetworkingFamily/include" -I"$PD_SRC/Storage/IOStorageFamily/include" )
 fi
 
+# -Os + -DEVCORE_NO_GPU: the prelinked kernel has a fixed 0x214000-byte slot for
+# evcore (between PDEventFD and __PRELINK_INFO). -O2 with the GPU code makes the
+# mapped __DATA exceed that slot and the BSS tail overwrites __PRELINK_INFO.
 CXXFLAGS=(-target x86_64-apple-darwin -mmacosx-version-min="$MIN" -fapple-kext
 	-mno-red-zone -fno-stack-protector -fno-common -fno-rtti -fno-exceptions
-	-D__APPLE__ -DKERNEL -DTARGET_OS_OSX -D__PRIVATE_SPI__
+	-D__APPLE__ -DKERNEL -DTARGET_OS_OSX -D__PRIVATE_SPI__ -DEVCORE_NO_GPU
 	-D__exported= -D__exported_hidden= -D__kpi_deprecated\(x\)=
 	-include evcore_compat.h
 	-nostdinc++ -isysroot "$SDK" "${PD_INC[@]}" -I"$KINC" -I"$KINC/IOKit" -I"$KPRIV"
-	-O2 -w)
+	-Os -w)
 
 # Build the Rust core (Mach-O staticlib) if it is not there yet.
 if [ ! -f "$CORE_LIB" ]; then
