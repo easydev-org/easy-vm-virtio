@@ -561,10 +561,11 @@ static void map_bars(struct HalCtx *c, struct BarMap *bars)
 		/* Modern virtio BAR (BAR0 non-transitional, BAR1 transitional) is
 		 * 0x4000 bytes: common 0x0, notify 0x1000, isr 0x2000, device 0x3000.
 		 * Mapping only 0x1000 on BAR1 makes the first notify access fault. */
-		if (i == 0 || i == 1 || i == 4)
-			size = 0x4000;
-		else
-			size = 0x1000;
+		/* All memory BARs are mapped as 0x4000: the modern virtio windows
+		 * (common 0x0, notify 0x1000, isr 0x2000, device 0x3000) sit on
+		 * BAR0 (non-transitional), BAR1 (transitional net) or BAR2
+		 * (virtio-gpu); a 0x1000 mapping faults on the first notify. */
+		size = 0x4000;
 		if (addr == 0 && size != 0) {
 			/* Unassigned BAR (PCI hotplug / PnP not run yet): place it in a
 			 * private high-MMIO window, one slot per (device,function,BAR). */
@@ -2057,11 +2058,14 @@ static void run_device(struct HalCtx *c, u16 did)
 			r.pass ? "PASS" : "FAIL");
 	} else if (type == 16) {
 		struct EvioGpuTest r;
-		ev_gpu_selftest(&sHal, &bars, &r);
-		ev_report("gpu id=%04x disp=%ux%u fb=%ux%u flush=%d -> GPU_TEST %s\n",
-			(unsigned)did, (unsigned)r.disp_w, (unsigned)r.disp_h,
-			(unsigned)r.width, (unsigned)r.height, (int)r.flush_rc,
-			r.pass ? "PASS" : "FAIL");
+		struct HalTable ghal = sHal;
+		ghal.ctx = c;
+		ev_gpu_selftest(&ghal, &bars, &r);
+		ev_report("gpu id=%04x init=%d feats=0x%llx disp_rc=%d disp=%ux%u fb_rc=%d fb=%ux%u flush=%d -> GPU_TEST %s\n",
+			(unsigned)did, (int)r.init_rc, (unsigned long long)r.feats,
+			(int)r.disp_rc, (unsigned)r.disp_w, (unsigned)r.disp_h,
+			(int)r.fb_rc, (unsigned)r.width, (unsigned)r.height,
+			(int)r.flush_rc, r.pass ? "PASS" : "FAIL");
 	} else if (type == 25) {
 		struct EvSndTest r;
 		ev_snd_selftest(&sHal, &bars, &r);
@@ -2302,8 +2306,8 @@ static void run_all(void)
 				}
 				/* The evio-channel/evio-shmem functions are already owned by the
 				 * EVRP server thread (ev_try_evio_rpc); do not re-probe them. */
-				if (sEvrpStarted && (did == 0x106a || did == 0x106b))
-					continue;
+				if (sEvrpStarted && did == 0x106a)
+					continue; /* evio-channel owned by the EVRP thread */
 				found++;
 				ev_report("device bus=%u dev=%u fn=%u id=%04x:%04x\n",
 					(unsigned)bus, (unsigned)dev, (unsigned)fn,
