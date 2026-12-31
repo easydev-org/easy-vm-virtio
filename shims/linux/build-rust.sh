@@ -24,7 +24,7 @@ SYMS=(
     evio_shmem_win_init evio_shmem_win_produce_g2h evio_shmem_win_consume_h2g evio_shmem_win_add_credit
     virtio_rpc_poll_evio
     virtio_serial_avail virtio_serial_read virtio_serial_write virtio_serial_port
-    virtio_serial_read_port virtio_serial_write_port virtio_serial_poll_port virtio_serial_port_open virtio_serial_shutdown virtio_rpc_init virtio_rpc_poll
+    virtio_serial_read_port virtio_serial_write_port virtio_serial_write_port_nokick virtio_serial_kick_port virtio_serial_poll_port virtio_serial_port_open virtio_serial_shutdown virtio_rpc_init virtio_rpc_poll
     virtio_blk_init_pci virtio_blk_init virtio_blk_capacity virtio_blk_block_size
     virtio_blk_features virtio_blk_read virtio_blk_write virtio_blk_flush
     virtio_blk_last_status virtio_blk_shutdown

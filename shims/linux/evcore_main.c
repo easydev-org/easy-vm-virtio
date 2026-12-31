@@ -2899,17 +2899,19 @@ static ssize_t evio_vport_write(struct file *filp, const char __user *ubuf, size
 	 * a pipelined burst. */
 	while (done < count) {
 		int posted = 0;
+		int kicked = 0;
 
 		for (tries = 0; tries < 2000; tries++) {
-			n = virtio_serial_write_port(port, kbuf + done, count - done);
+			if (done >= count || posted >= 8)
+				break;
+			n = virtio_serial_write_port_nokick(port, kbuf + done, count - done);
 			if (n > 0) {
 				done += (size_t)n;
 				posted++;
-				if (posted >= 8)
-					break;
 				continue;
 			}
-			if (n == -4) { /* all TX slots busy: poll and retry */
+			if (n == -4) { /* all TX slots busy: kick the batch, poll and retry */
+				if (posted > 0 && !kicked) { virtio_serial_kick_port(port); kicked = 1; }
 				virtio_serial_poll_port(port);
 				if (posted > 0)
 					break;
@@ -2927,6 +2929,7 @@ static ssize_t evio_vport_write(struct file *filp, const char __user *ubuf, size
 			kfree(kbuf);
 			return done ? (ssize_t)done : -EAGAIN;
 		}
+		if (!kicked) virtio_serial_kick_port(port);
 		virtio_serial_poll_port(port);
 	}
 	kfree(kbuf);

@@ -81,6 +81,8 @@ extern int32_t virtio_serial_write(const uint8_t *buf, size_t len);
 extern int32_t virtio_serial_port(void);
 extern int32_t virtio_serial_read_port(uint32_t port, uint8_t *buf, size_t len);
 extern int32_t virtio_serial_write_port(uint32_t port, const uint8_t *buf, size_t len);
+extern int32_t virtio_serial_write_port_nokick(uint32_t port, const uint8_t *buf, size_t len);
+extern void virtio_serial_kick_port(uint32_t port);
 extern void virtio_serial_poll_port(uint32_t port);
 extern int32_t virtio_serial_port_open(uint32_t port);
 extern void virtio_serial_shutdown(void);

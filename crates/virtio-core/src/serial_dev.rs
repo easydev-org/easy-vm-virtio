@@ -487,6 +487,46 @@ impl SerialDevice {
         }
     }
 
+    /// Write into a free TX slot WITHOUT ringing the queue notify (batch doorbell). The caller
+    /// must call `ring_port_tx(port)` once after posting a batch (or each write for a single
+    /// packet). Returns bytes written, -4 when all TX slots are busy.
+    fn write_nokick(&mut self, port: u32, data: &[u8]) -> i32 {
+        let idx = port as usize;
+        if idx >= MAX_PORTS || !self.ports[idx].open {
+            return -1;
+        }
+        if data.len() > TX_BUF_LEN {
+            return -2;
+        }
+        let mut slot = None;
+        for k in 0..TX_SLOTS {
+            let i = (self.ports[idx].tx_next + k) % TX_SLOTS;
+            if !self.ports[idx].tx_slot_busy[i] {
+                slot = Some(i);
+                break;
+            }
+        }
+        let Some(sl) = slot else { return -4; };
+        let Some(buf) = self.ports[idx].tx_slots[sl] else { return -5 };
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), buf.virt, data.len());
+            self.hal.dma_sync_for_device(&buf);
+        }
+        let Some(q) = self.port_tx[idx].as_mut() else { return -3 };
+        let Some(head) = q.alloc_desc() else { return -6 };
+        q.set_desc(head, buf.dma, data.len() as u32, 0, u16::MAX);
+        unsafe { q.publish(&self.hal, head) };
+        self.ports[idx].tx_slot_busy[sl] = true;
+        self.ports[idx].tx_slot_head[sl] = head;
+        self.ports[idx].tx_next = (sl + 1) % TX_SLOTS;
+        self.ports[idx].tx_inflight = true;
+        data.len() as i32
+    }
+
+    fn ring_port_tx(&self, port: u32) {
+        self.ring(serial::port_txq(port));
+    }
+
     fn write(&mut self, port: u32, data: &[u8]) -> i32 {
         let idx = port as usize;
         if idx >= MAX_PORTS || !self.ports[idx].open {
@@ -679,6 +719,34 @@ pub unsafe extern "C" fn virtio_serial_write_port(port: u32, buf: *const u8, len
             d.write(port, data)
         }
         None => -1,
+    }
+}
+
+/// C ABI: write to a port WITHOUT notifying (batch doorbell; pair with virtio_serial_kick_port).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_serial_write_port_nokick(port: u32, buf: *const u8, len: usize) -> i32 {
+    if buf.is_null() || len == 0 {
+        return -1;
+    }
+    match DEV.as_mut() {
+        Some(d) => {
+            if (port as usize) >= MAX_PORTS || !d.ports[port as usize].open {
+                return -19;
+            }
+            let data = core::slice::from_raw_parts(buf, len);
+            d.write_nokick(port, data)
+        }
+        None => -1,
+    }
+}
+
+/// C ABI: ring the TX queue for a port (batch doorbell: one notify for N posted writes).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_serial_kick_port(port: u32) {
+    if let Some(d) = DEV.as_ref() {
+        if (port as usize) < MAX_PORTS && d.ports[port as usize].open {
+            d.ring_port_tx(port);
+        }
     }
 }
 
