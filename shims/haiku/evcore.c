@@ -817,8 +817,10 @@ run_device(struct HalCtx *c, const pci_info *info)
 		return;
 	}
 	if (type == 1) {
+		(void)virtio_net_bench(&sHal, &bars);
 		(void)evio_net_attach(&bars);
 	} else if (type == 2) {
+		(void)virtio_blk_bench(&sHal, &bars);
 		(void)evio_blk_attach(&bars);
 	} else if (type == 3) {
 		int32 rc = virtio_serial_init_pci(&sHal, &bars);
@@ -914,6 +916,7 @@ run_device(struct HalCtx *c, const pci_info *info)
 			r.disp_w, r.disp_h, r.width, r.height, r.flush_rc,
 			r.pass ? "PASS" : "FAIL");
 	} else if (type == 25) {
+		(void)virtio_snd_bench(&sHal, &bars);
 		(void)evsnd_attach(&bars);
 	} else if (type == 42) {
 		struct EvEvioTest r;
