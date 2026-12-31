@@ -934,6 +934,8 @@ struct evio_blk_vol {
 	struct gendisk *disk;
 };
 
+struct evio_blk_dev;
+
 struct evio_blk_dev {
 	struct pci_dev *pdev;
 	void __iomem *bar_va[EVCORE_BARS];
@@ -969,23 +971,51 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 	blk_mq_start_request(rq);
 	switch (req_op(rq)) {
 	case REQ_OP_READ:
-	case REQ_OP_WRITE:
+	case REQ_OP_WRITE: {
+		/* One SG/indirect request for the whole bio: map every bvec page to a DMA
+		 * address and submit a single indirect descriptor table (one queue notify)
+		 * with zero bounce copies. */
+		u64 addrs[64];
+		u32 lens[64];
+		dma_addr_t dma_addrs[64];
+		int nseg = 0;
+		bool is_write = req_op(rq) == REQ_OP_WRITE;
+
 		rq_for_each_segment(bv, rq, iter) {
-			void *buf = bvec_virt(&bv);
-			if (req_op(rq) == REQ_OP_READ)
-				rc = virtio_blk_read_vol_inst(d->inst, v->id, sector >> 9, buf, bv.bv_len);
-			else
-				rc = virtio_blk_write_vol_inst(d->inst, v->id, sector >> 9, buf, bv.bv_len);
-			if (rc < 0) {
-				pr_err("evio-blk: vol=%u op=%d sec=%llu len=%u rc=%d\n",
-				       v->id, req_op(rq), (unsigned long long)(sector >> 9),
-				       (unsigned)bv.bv_len, rc);
-				st = BLK_STS_IOERR;
+			if (nseg >= 64) {
+				st = BLK_STS_NOTSUPP;
 				break;
 			}
-			sector += bv.bv_len;
+			dma_addrs[nseg] = dma_map_page(&d->pdev->dev, bv.bv_page,
+						       bv.bv_offset, bv.bv_len,
+						       is_write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+			if (dma_mapping_error(&d->pdev->dev, dma_addrs[nseg])) {
+				st = BLK_STS_RESOURCE;
+				break;
+			}
+			addrs[nseg] = (u64)dma_addrs[nseg];
+			lens[nseg] = bv.bv_len;
+			nseg++;
 		}
+		if (st == BLK_STS_OK && nseg > 0) {
+			if (is_write)
+				rc = virtio_blk_write_sg_vol_inst(d->inst, v->id, sector >> 9,
+								  addrs, lens, nseg);
+			else
+				rc = virtio_blk_read_sg_vol_inst(d->inst, v->id, sector >> 9,
+								 addrs, lens, nseg);
+			if (rc < 0) {
+				pr_err("evio-blk: vol=%u op=%d sec=%llu nseg=%d rc=%d\n",
+				       v->id, req_op(rq), (unsigned long long)(sector >> 9),
+				       nseg, rc);
+				st = BLK_STS_IOERR;
+			}
+		}
+		for (int i = 0; i < nseg; i++)
+			dma_unmap_page(&d->pdev->dev, dma_addrs[i], lens[i],
+				       is_write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
 		break;
+	}
 	case REQ_OP_FLUSH:
 		rc = virtio_blk_flush_vol_inst(d->inst, v->id);
 		if (rc < 0)

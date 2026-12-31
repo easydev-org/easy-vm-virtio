@@ -83,6 +83,15 @@ struct BlkState {
     inflight_reqs: Option<DmaBuf>,
     inflight_stats: Option<DmaBuf>,
     inflight_data: Option<DmaBuf>,
+    /// Preallocated per-slot buffers for SG/indirect requests: indirect tables
+    /// (MAX_INFLIGHT * 64 entries), request headers (MAX_INFLIGHT * 16 B) and status
+    /// bytes. Allocated once in init so the per-request path never calls dma_alloc.
+    sg_tables: Option<DmaBuf>,
+    sg_hdrs: Option<DmaBuf>,
+    sg_stats: Option<DmaBuf>,
+    sg_busy: [bool; MAX_INFLIGHT],
+    sg_head: [u16; MAX_INFLIGHT],
+    sg_token: [u64; MAX_INFLIGHT],
     next_token: u64,
     in_use: bool,
     last_status: u8,
@@ -258,6 +267,17 @@ impl BlkState {
         for i in 0..MAX_INFLIGHT {
             self.inflight[i] = Inflight { active: false, head: u16::MAX, token: 0, write: false, buf: core::ptr::null_mut(), len: 0, status: 0, done: false };
         }
+        let sg_t = unsafe { self.hal.dma_alloc(MAX_INFLIGHT * 64 * 16, 64) };
+        let sg_h = unsafe { self.hal.dma_alloc(MAX_INFLIGHT * REQ_HDR_LEN, 16) };
+        let sg_s = unsafe { self.hal.dma_alloc(MAX_INFLIGHT * 8, 8) };
+        if let (Some(t), Some(h), Some(st)) = (sg_t, sg_h, sg_s) {
+            self.sg_tables = Some(t);
+            self.sg_hdrs = Some(h);
+            self.sg_stats = Some(st);
+        }
+        self.sg_busy = [false; MAX_INFLIGHT];
+        self.sg_head = [u16::MAX; MAX_INFLIGHT];
+        self.sg_token = [0; MAX_INFLIGHT];
         self.next_token = 1;
         self.config = self.read_config();
         self.in_use = false;
@@ -525,61 +545,180 @@ impl BlkState {
     /// indirect descriptor table (`[req][seg0][seg1]...[status]`), which is the
     /// Linux virtio-blk request shape. Returns bytes transferred or negative.
     fn submit_sg(&mut self, write: bool, sector: u64, segs: &[(u64, u32)]) -> i32 {
-        if segs.is_empty() || segs.len() > 126 { return -22; }
-        if self.in_use { return -16; }
-        let (Some(rb), Some(sb)) = (self.req_buf, self.status_buf) else { return -19; };
-        // Reuse the batch headers buffer for the indirect table (up to
-        // (1 + 1 + 126 + 1) * 16 = 2064 B; the batch header area is 8*16 = 128 B,
-        // too small, so use the inflight header area (64*16 = 1024 B) — enough for
-        // up to 62 data segs; clamp accordingly).
-        let Some(itb) = self.inflight_reqs else { return -19; };
-        let max_segs = ((itb.len / 16) as usize).saturating_sub(3);
-        if segs.len() > max_segs { return -22; }
-        let Some(q) = self.queue.as_mut() else { return -19; };
-        // Build the indirect table: [req hdr][data segs...][status].
-        let mut entries: [crate::queue::IndirectDesc; 64] = [crate::queue::IndirectDesc::default(); 64];
-        let n_entries = segs.len() + 2;
-        let req = Request::new(if write { req_type::OUT } else { req_type::IN }, sector);
-        let enc = req.encode();
-        unsafe { core::ptr::copy_nonoverlapping(enc.as_ptr(), itb.virt, enc.len()); }
-        entries[0] = crate::queue::IndirectDesc { addr: itb.dma, len: REQ_HDR_LEN as u32, flags: DESC_F_NEXT, next: 1 };
-        for (i, &(addr, len)) in segs.iter().enumerate() {
-            let last = i + 1 == segs.len();
-            entries[1 + i] = crate::queue::IndirectDesc {
-                addr, len,
-                flags: if write { if last { 0 } else { DESC_F_NEXT } }
-                       else { if last { DESC_F_WRITE } else { DESC_F_NEXT | DESC_F_WRITE } },
-                next: if last { (n_entries - 1) as u16 } else { (i + 2) as u16 },
-            };
-        }
-        entries[1 + segs.len()] = crate::queue::IndirectDesc {
-            addr: sb.dma, len: 1, flags: DESC_F_WRITE, next: u16::MAX,
+        self.submit_sg_vol(0, write, sector, segs)
+    }
+
+    /// SG/indirect request addressing evio volume `vol` (the volume id is placed in the
+    /// virtio-blk request header `reserved` field, which standard drivers leave 0).
+    /// Uses a preallocated slot (table + header + status DMA buffers), so the hot path does
+    /// no DMA allocation: one indirect descriptor table, one queue notify, host DMA-to-DMA.
+    fn submit_sg_vol(&mut self, vol: u32, write: bool, sector: u64, segs: &[(u64, u32)]) -> i32 {
+        let (slot, head) = match self.sg_submit(vol, write, sector, segs, false) {
+            Ok(v) => v,
+            Err(e) => return e,
         };
-        if !crate::queue::write_indirect_table(&itb, &entries[..n_entries]) { return -22; }
-        unsafe { core::ptr::write_volatile(sb.virt, 0xff) };
-        unsafe {
-            self.hal.dma_sync_for_device(&itb);
-            self.hal.dma_sync_for_device(&DmaBuf { virt: sb.virt, dma: sb.dma, len: 1 });
-        }
-        // Head descriptor points at the indirect table (len = entries * 16).
-        let Some(head) = q.set_indirect(itb.dma, n_entries) else { return -16; };
-        unsafe { q.publish(&self.hal, head) };
-        if let Some(t) = transport(&self.hal, &self.cfg) { t.notify(0); }
-        self.in_use = true;
+        let stats = self.sg_stats.unwrap();
+        let st_virt = unsafe { stats.virt.add(slot * 8) };
         let mut spins = 0u32;
         loop {
             if let Some((id, _)) = self.queue.as_mut().and_then(|q| q.pop_used(&self.hal)) {
                 if let Some(q) = self.queue.as_mut() { q.free_chain(id as u16); }
-                self.in_use = false;
-                let st = unsafe { core::ptr::read_volatile(sb.virt) };
+                let st = unsafe { core::ptr::read_volatile(st_virt) };
+                // another async slot may have completed; only clear ours
+                if id as u16 == head {
+                    self.sg_busy[slot] = false;
+                    self.sg_head[slot] = u16::MAX;
+                }
                 self.last_status = st;
                 if st != 0 { return -(st as i32); }
                 return segs.iter().map(|&(_, l)| l as i32).sum();
             }
             spins += 1;
-            if spins > 5_000_000 { self.in_use = false; return -5; }
-            self.hal.delay_us(50);
+            if spins > 5_000_000 {
+                self.sg_busy[slot] = false;
+                self.sg_head[slot] = u16::MAX;
+                return -5;
+            }
+            // Busy-poll the used ring for the first ~10000 iterations (host io_uring
+            // completions arrive in a few microseconds for cached/ram-backed disks);
+            // back off to a short sleep only for slower backends.
+            if spins > 10_000 {
+                self.hal.delay_us(20);
+            }
         }
+    }
+
+    /// Non-blocking SG/indirect submit: returns the slot id (0..MAX_INFLIGHT-1) as a token.
+    /// Reap completions with `poll_sg_vol`.
+    fn submit_sg_vol_async(&mut self, vol: u32, write: bool, sector: u64, segs: &[(u64, u32)]) -> i64 {
+        match self.sg_submit(vol, write, sector, segs, true) {
+            Ok((slot, head)) => {
+                self.sg_head[slot] = head;
+                let tok = self.next_token;
+                self.next_token = self.next_token.wrapping_add(1).max(1);
+                self.sg_token[slot] = tok;
+                tok as i64
+            }
+            Err(e) => e as i64,
+        }
+    }
+
+    /// Non-blocking reap of ALL finished SG/indirect requests, calling `f(token, status)`.
+    /// Returns the number reaped. Avoids the per-completion lock/notify overhead of
+    /// `poll_sg_vol` when several IOs complete between two polls.
+    fn poll_sg_vol_batch(&mut self, max: usize, out: &mut [(u64, u8); 64]) -> usize {
+        let mut n = 0usize;
+        while n < max {
+            let Some((id, _)) = self.queue.as_mut().and_then(|q| q.pop_used(&self.hal)) else { break };
+            let h = id as u16;
+            if let Some(q) = self.queue.as_mut() { q.free_chain(h); }
+            for i in 0..MAX_INFLIGHT {
+                if self.sg_busy[i] && self.sg_head[i] == h {
+                    let stats = self.sg_stats.unwrap();
+                    let st = unsafe { core::ptr::read_volatile(stats.virt.add(i * 8)) };
+                    self.sg_busy[i] = false;
+                    self.sg_head[i] = u16::MAX;
+                    self.last_status = st;
+                    out[n] = (self.sg_token[i], st);
+                    n += 1;
+                    break;
+                }
+            }
+        }
+        n
+    }
+
+    /// Non-blocking reap of one finished SG/indirect request. Returns its token and writes the
+    /// device status to `out_status`; 0 when nothing completed.
+    fn poll_sg_vol(&mut self, out_status: &mut u8) -> u64 {
+        while let Some((id, _)) = self.queue.as_mut().and_then(|q| q.pop_used(&self.hal)) {
+            let h = id as u16;
+            if let Some(q) = self.queue.as_mut() { q.free_chain(h); }
+            for i in 0..MAX_INFLIGHT {
+                if self.sg_busy[i] && self.sg_head[i] == h {
+                    let stats = self.sg_stats.unwrap();
+                    let st = unsafe { core::ptr::read_volatile(stats.virt.add(i * 8)) };
+                    self.sg_busy[i] = false;
+                    self.sg_head[i] = u16::MAX;
+                    self.last_status = st;
+                    *out_status = st;
+                    return self.sg_token[i];
+                }
+            }
+            // A completion not tracked as SG (e.g. sync path raced) was already freed above.
+        }
+        0
+    }
+
+    /// Build the indirect table / header for one SG request, publish it and (unless `async`)
+    /// return immediately after notify. Returns (slot, head).
+    fn sg_submit(&mut self, vol: u32, write: bool, sector: u64, segs: &[(u64, u32)], notify: bool) -> Result<(usize, u16), i32> {
+        if segs.is_empty() || segs.len() > 62 { return Err(-22); }
+        // Coalesce physically contiguous segments into one descriptor: the host device's
+        // zero-copy io_uring fast path requires a single data descriptor for large I/O.
+        let mut merged = [(0u64, 0u32); 62];
+        let mut nm = 0usize;
+        for &(addr, len) in segs.iter() {
+            if nm > 0 && merged[nm - 1].0 + merged[nm - 1].1 as u64 == addr {
+                merged[nm - 1].1 += len;
+            } else {
+                merged[nm] = (addr, len);
+                nm += 1;
+            }
+        }
+        let segs = &merged[..nm];
+        let (Some(tables), Some(hdrs), Some(stats)) = (self.sg_tables, self.sg_hdrs, self.sg_stats) else {
+            return Err(-19);
+        };
+        let mut slot = None;
+        for i in 0..MAX_INFLIGHT {
+            if !self.sg_busy[i] { slot = Some(i); break; }
+        }
+        let Some(i) = slot else { return Err(-16); };
+        let n_entries = segs.len() + 2;
+        let tbl_virt = unsafe { tables.virt.add(i * 64 * 16) };
+        let tbl_dma = tables.dma + (i * 64 * 16) as u64;
+        let hdr_virt = unsafe { hdrs.virt.add(i * REQ_HDR_LEN) };
+        let hdr_dma = hdrs.dma + (i * REQ_HDR_LEN) as u64;
+        let st_virt = unsafe { stats.virt.add(i * 8) };
+        let st_dma = stats.dma + (i * 8) as u64;
+        let mut entries: [crate::queue::IndirectDesc; 64] = [crate::queue::IndirectDesc::default(); 64];
+        let mut req = Request::new(if write { req_type::OUT } else { req_type::IN }, sector);
+        req.reserved = vol;
+        let enc = req.encode();
+        unsafe { core::ptr::copy_nonoverlapping(enc.as_ptr(), hdr_virt, enc.len()) };
+        entries[0] = crate::queue::IndirectDesc { addr: hdr_dma, len: REQ_HDR_LEN as u32, flags: DESC_F_NEXT, next: 1 };
+        for (k, &(addr, len)) in segs.iter().enumerate() {
+            let last = k + 1 == segs.len();
+            let mut flags = DESC_F_NEXT;
+            if !write { flags |= DESC_F_WRITE; }
+            entries[1 + k] = crate::queue::IndirectDesc {
+                addr, len, flags,
+                next: if last { (n_entries - 1) as u16 } else { (k + 2) as u16 },
+            };
+        }
+        entries[1 + segs.len()] = crate::queue::IndirectDesc {
+            addr: st_dma, len: 1, flags: DESC_F_WRITE, next: u16::MAX,
+        };
+        let tbl_view = DmaBuf { virt: tbl_virt, dma: tbl_dma, len: n_entries * 16 };
+        if !crate::queue::write_indirect_table(&tbl_view, &entries[..n_entries]) {
+            return Err(-22);
+        }
+        self.sg_busy[i] = true;
+        unsafe { core::ptr::write_volatile(st_virt, 0xff) };
+        unsafe {
+            self.hal.dma_sync_for_device(&tbl_view);
+            self.hal.dma_sync_for_device(&DmaBuf { virt: hdr_virt, dma: hdr_dma, len: REQ_HDR_LEN });
+            self.hal.dma_sync_for_device(&DmaBuf { virt: st_virt, dma: st_dma, len: 1 });
+        }
+        let Some(head) = self.queue.as_mut().and_then(|q| q.set_indirect(tbl_dma, n_entries)) else {
+            self.sg_busy[i] = false;
+            return Err(-16);
+        };
+        if let Some(q) = self.queue.as_mut() { unsafe { q.publish(&self.hal, head) } };
+        let _ = notify;
+        if let Some(t) = transport(&self.hal, &self.cfg) { t.notify(0); }
+        Ok((i, head))
     }
 
     /// Discard byte range [off, off+len) (if VIRTIO_BLK_F_DISCARD was negotiated).
@@ -766,6 +905,9 @@ impl BlkState {
         if let Some(b) = self.inflight_reqs { self.hal.dma_free(b); }
         if let Some(b) = self.inflight_stats { self.hal.dma_free(b); }
         if let Some(b) = self.inflight_data { self.hal.dma_free(b); }
+        if let Some(b) = self.sg_tables { self.hal.dma_free(b); }
+        if let Some(b) = self.sg_hdrs { self.hal.dma_free(b); }
+        if let Some(b) = self.sg_stats { self.hal.dma_free(b); }
         }
     }
 }
@@ -845,6 +987,12 @@ pub unsafe extern "C" fn virtio_blk_init_pci_inst(
         inflight_reqs: None,
         inflight_stats: None,
         inflight_data: None,
+        sg_tables: None,
+        sg_hdrs: None,
+        sg_stats: None,
+        sg_busy: [false; MAX_INFLIGHT],
+        sg_head: [u16::MAX; MAX_INFLIGHT],
+        sg_token: [0; MAX_INFLIGHT],
         next_token: 1,
         in_use: false,
         last_status: 0,
@@ -883,6 +1031,12 @@ pub unsafe extern "C" fn virtio_blk_init_mmio_inst(
         inflight_reqs: None,
         inflight_stats: None,
         inflight_data: None,
+        sg_tables: None,
+        sg_hdrs: None,
+        sg_stats: None,
+        sg_busy: [false; MAX_INFLIGHT],
+        sg_head: [u16::MAX; MAX_INFLIGHT],
+        sg_token: [0; MAX_INFLIGHT],
         next_token: 1,
         in_use: false,
         last_status: 0,
@@ -1076,6 +1230,70 @@ pub unsafe extern "C" fn virtio_blk_read_sg_inst(
     let n = nsegs.min(64);
     for i in 0..n { segs[i] = (*addrs.add(i), *lens.add(i)); }
     with_inst(inst, |d| d.submit_sg(false, sector, &segs[..n])).unwrap_or(-1)
+}
+
+/// C ABI: SG/indirect read on evio volume `vol` (volume id in the request header reserved field).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_read_sg_vol_inst(
+    inst: i32, vol: u32, sector: u64, addrs: *const u64, lens: *const u32, nsegs: usize,
+) -> i32 {
+    if addrs.is_null() || lens.is_null() || nsegs == 0 { return -22; }
+    let mut segs = [(0u64, 0u32); 64];
+    let n = nsegs.min(64);
+    for i in 0..n { segs[i] = (*addrs.add(i), *lens.add(i)); }
+    with_inst(inst, |d| d.submit_sg_vol(vol, false, sector, &segs[..n])).unwrap_or(-1)
+}
+
+/// C ABI: SG/indirect write on evio volume `vol`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_write_sg_vol_inst(
+    inst: i32, vol: u32, sector: u64, addrs: *const u64, lens: *const u32, nsegs: usize,
+) -> i32 {
+    if addrs.is_null() || lens.is_null() || nsegs == 0 { return -22; }
+    let mut segs = [(0u64, 0u32); 64];
+    let n = nsegs.min(64);
+    for i in 0..n { segs[i] = (*addrs.add(i), *lens.add(i)); }
+    with_inst(inst, |d| d.submit_sg_vol(vol, true, sector, &segs[..n])).unwrap_or(-1)
+}
+
+/// C ABI: non-blocking SG/indirect read on evio volume `vol`. Returns a positive token (or
+/// negative errno); completion is reaped with `virtio_blk_poll_sg_vol_inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_submit_sg_vol_async_inst(
+    inst: i32, write: i32, vol: u32, sector: u64, addrs: *const u64, lens: *const u32, nsegs: usize,
+) -> i64 {
+    if addrs.is_null() || lens.is_null() || nsegs == 0 { return -22; }
+    let mut segs = [(0u64, 0u32); 64];
+    let n = nsegs.min(64);
+    for i in 0..n { segs[i] = (*addrs.add(i), *lens.add(i)); }
+    with_inst(inst, |d| d.submit_sg_vol_async(vol, write != 0, sector, &segs[..n])).unwrap_or(-1)
+}
+
+/// C ABI: reap up to `max` completed async SG/indirect requests into `tokens[i]` and
+/// `statuses[i]`; returns the count reaped (0 when none). One call per poll batch.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_poll_sg_vol_batch_inst(
+    inst: i32, tokens: *mut u64, statuses: *mut u8, max: usize,
+) -> i32 {
+    if tokens.is_null() || statuses.is_null() || max == 0 { return -1; }
+    with_inst(inst, |d| {
+        let mut out = [(0u64, 0u8); 64];
+        let cap = max.min(64);
+        let n = d.poll_sg_vol_batch(cap, &mut out);
+        for i in 0..n {
+            *tokens.add(i) = out[i].0;
+            *statuses.add(i) = out[i].1;
+        }
+        n as i32
+    }).unwrap_or(-1)
+}
+
+/// C ABI: reap one completed async SG/indirect request. Returns its token (>0) and writes the
+/// device status to `*status`, or 0 when nothing completed yet.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_poll_sg_vol_inst(inst: i32, status: *mut u8) -> u64 {
+    if status.is_null() { return 0; }
+    with_inst(inst, |d| d.poll_sg_vol(&mut *status)).unwrap_or(0)
 }
 
 /// C ABI: SG/indirect write from physically-discontiguous DMA segments.
