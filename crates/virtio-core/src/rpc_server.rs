@@ -106,6 +106,31 @@ pub trait FileOps {
         -38
     }
 
+    /// evio extension: fixed GPU refresh rate in fps (0 = driver default). Default: not implemented.
+    fn gpu_fps(&self, _fps: u32) -> i32 {
+        -38
+    }
+
+    /// evio extension: hot-plug a virtual display on `scanout` with the given mode.
+    fn display_add(&self, _scanout: u32, _width: u32, _height: u32) -> i32 {
+        -38
+    }
+
+    /// evio extension: unplug the virtual display on `scanout`.
+    fn display_remove(&self, _scanout: u32) -> i32 {
+        -38
+    }
+
+    /// evio extension: set sound quality (rate_hz, bits per sample, channels).
+    fn snd_params(&self, _rate_hz: u32, _bits: u32, _channels: u32) -> i32 {
+        -38
+    }
+
+    /// evio extension: set the input report rate in reports/second (0 = default).
+    fn input_rate(&self, _hz: u32) -> i32 {
+        -38
+    }
+
     /// Check the shared secret. Default: accept everything.
     fn auth(&self, _token: &[u8]) -> i32 {
         0
@@ -126,6 +151,7 @@ pub trait FileOps {
         &[
             "ping", "info", "exec", "exec_status", "job", "kill", "file_get", "file_put",
             "file_stat", "file_list", "file_delete", "shutdown", "set_display",
+            "gpu_fps", "display_add", "display_remove", "snd_params", "input_rate",
         ]
     }
 
@@ -589,6 +615,40 @@ fn dispatch_inner(
             let width = d.u32().unwrap_or(0);
             let height = d.u32().unwrap_or(0);
             let rc = ops.set_display(width, height);
+            e.i32(rc)?;
+            Some(e.len())
+        }
+        rpc::kind::GPU_FPS => {
+            let fps = d.u32().unwrap_or(0);
+            let rc = ops.gpu_fps(fps);
+            e.i32(rc)?;
+            Some(e.len())
+        }
+        rpc::kind::DISPLAY_ADD => {
+            let scanout = d.u32().unwrap_or(0);
+            let width = d.u32().unwrap_or(0);
+            let height = d.u32().unwrap_or(0);
+            let rc = ops.display_add(scanout, width, height);
+            e.i32(rc)?;
+            Some(e.len())
+        }
+        rpc::kind::DISPLAY_REMOVE => {
+            let scanout = d.u32().unwrap_or(0);
+            let rc = ops.display_remove(scanout);
+            e.i32(rc)?;
+            Some(e.len())
+        }
+        rpc::kind::SND_PARAMS => {
+            let rate = d.u32().unwrap_or(0);
+            let bits = d.u32().unwrap_or(0);
+            let channels = d.u32().unwrap_or(0);
+            let rc = ops.snd_params(rate, bits, channels);
+            e.i32(rc)?;
+            Some(e.len())
+        }
+        rpc::kind::INPUT_RATE => {
+            let hz = d.u32().unwrap_or(0);
+            let rc = ops.input_rate(hz);
             e.i32(rc)?;
             Some(e.len())
         }

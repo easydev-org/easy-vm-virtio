@@ -98,6 +98,8 @@ struct evio_gpu_dev {
 	struct mutex lock;
 	uint32_t flushes;
 	uint32_t dirty_bands;
+	/* evio extension: fixed refresh rate in fps (0 = default 250 fps / 4 ms flush period). */
+	uint32_t fps;
 	struct fb_info *fb_info;
 };
 
@@ -127,6 +129,12 @@ struct evcore_job {
 	struct task_struct *waiter;
 	struct evcore_dev *dev;
 };
+
+/* evio extensions: host-tunable sound quality and input report rate (EVRP SND_PARAMS/INPUT_RATE). */
+static u32 evio_snd_rate_req;   /* Hz; 0 = unrestricted */
+static u32 evio_snd_bits_req;   /* bits per sample; 0 = unrestricted */
+static u32 evio_snd_ch_req;     /* channels; 0 = unrestricted */
+static u32 evio_input_rate_hz;  /* Hz; 0 = default (10 ms poll / IRQ-driven) */
 
 static struct evcore_dev *evcore_dev;
 static struct evcore_job evcore_jobs[EVCORE_MAX_JOBS];
@@ -835,6 +843,84 @@ static int32_t ops_set_display(void *ctx, u32 width, u32 height)
 	return rc;
 }
 
+/* evio extensions: fixed GPU refresh rate (fps; 0 = default 250 fps). */
+static int32_t ops_gpu_fps(void *ctx, u32 fps)
+{
+	(void)ctx;
+	if (fps > 1000)
+		return -22;
+	if (evio_gpu_global)
+		evio_gpu_global->fps = fps;
+	return 0;
+}
+
+/* evio extensions: hot-plug / unplug a virtual display (scanout 1..=3). */
+static int32_t ops_display_add(void *ctx, u32 scanout, u32 width, u32 height)
+{
+	int rc;
+
+	(void)ctx;
+	if (scanout == 0 || scanout > 3 || width == 0 || height == 0 ||
+	    width > 4096 || height > 4096)
+		return -22;
+	rc = virtio_gpu_display_add(scanout, width, height);
+	if (rc == 0 && evio_gpu_global)
+		pr_info("evio-gpu: display scanout=%u %ux%u hot-plugged\n",
+			scanout, width, height);
+	return rc;
+}
+
+static int32_t ops_display_remove(void *ctx, u32 scanout)
+{
+	int rc;
+
+	(void)ctx;
+	if (scanout == 0 || scanout > 3)
+		return -22;
+	rc = virtio_gpu_display_remove(scanout);
+	if (rc == 0 && evio_gpu_global)
+		pr_info("evio-gpu: display scanout=%u unplugged\n", scanout);
+	return rc;
+}
+
+/* evio extensions: sound quality (rate Hz, bits per sample, channels; 0 = unrestricted). */
+static int32_t ops_snd_params(void *ctx, u32 rate_hz, u32 bits, u32 channels)
+{
+	static const u32 rate_tbl[13] = {5512, 8000, 11025, 16000, 22050, 32000, 44100,
+					 48000, 64000, 88200, 96000, 176400, 192000};
+	int i, ok = 0;
+
+	(void)ctx;
+	if (rate_hz) {
+		for (i = 0; i < 13; i++)
+			if (rate_tbl[i] == rate_hz)
+				ok = 1;
+		if (!ok)
+			return -22;
+	}
+	if (bits && bits != 8 && bits != 16 && bits != 24 && bits != 32)
+		return -22;
+	if (channels && (channels < 1 || channels > 8))
+		return -22;
+	evio_snd_rate_req = rate_hz;
+	evio_snd_bits_req = bits;
+	evio_snd_ch_req = channels;
+	pr_info("evio-snd: params rate=%u bits=%u channels=%u\n",
+		rate_hz, bits, channels);
+	return 0;
+}
+
+/* evio extensions: input report rate in Hz (0 = default 10 ms poll / IRQ driven). */
+static int32_t ops_input_rate(void *ctx, u32 hz)
+{
+	(void)ctx;
+	if (hz > 10000)
+		return -22;
+	evio_input_rate_hz = hz;
+	pr_info("evio-input: report rate %u Hz\n", hz);
+	return 0;
+}
+
 static struct FileOpsTable evcore_ops = {
 	.ctx = NULL,
 	.read_file = ops_read_file,
@@ -847,6 +933,11 @@ static struct FileOpsTable evcore_ops = {
 	.proc_kill = ops_proc_kill,
 	.shutdown = ops_shutdown,
 	.set_display = ops_set_display,
+	.gpu_fps = ops_gpu_fps,
+	.display_add = ops_display_add,
+	.display_remove = ops_display_remove,
+	.snd_params = ops_snd_params,
+	.input_rate = ops_input_rate,
 };
 
 /* ---- worker thread ---- */
@@ -2280,14 +2371,44 @@ static u32 evio_gpu_flush_dirty(struct evio_gpu_dev *g)
 	return dirty;
 }
 
+/* Flush every hot-plugged extra display (scanout 1..=3): the whole surface is transferred and
+ * flushed when its framebuffer is present. */
+static void evio_gpu_flush_extra(struct evio_gpu_dev *g)
+{
+	u32 sid;
+
+	(void)g;
+	for (sid = 1; sid <= 3; sid++) {
+		u32 w = 0, h = 0, stride = 0;
+		u8 *fb = virtio_gpu_display_fb(sid, &w, &h, &stride);
+
+		if (fb && w && h)
+			(void)virtio_gpu_display_flush(sid, 0, 0, w, h);
+	}
+}
+
 static int evio_gpu_thread(void *arg)
 {
 	struct evio_gpu_dev *g = arg;
+	unsigned int period_ms = 4;
 
-	msleep(4);
+	if (g->fps) {
+		period_ms = 1000 / g->fps;
+		if (period_ms < 1)
+			period_ms = 1;
+	}
+	msleep(period_ms);
 	while (!kthread_should_stop() && !g->stop) {
 		evio_gpu_flush_dirty(g);
-		msleep(4);
+		evio_gpu_flush_extra(g);
+		if (g->fps) {
+			period_ms = 1000 / g->fps;
+			if (period_ms < 1)
+				period_ms = 1;
+		} else {
+			period_ms = 4;
+		}
+		msleep(period_ms);
 	}
 	return 0;
 }
@@ -2835,13 +2956,23 @@ static int evaux_input_thread(void *arg)
 	while (!d->input_stop) {
 		evaux_input_drain(d);
 		if (!d->input_irq_registered) {
-			usleep_range_state(100, 300, TASK_INTERRUPTIBLE);
+			u32 hz = evio_input_rate_hz;
+			unsigned int us = hz ? 1000000 / hz : 200;
+
+			if (us < 100)
+				us = 100;
+			usleep_range_state(us, us + 100, TASK_INTERRUPTIBLE);
 			continue;
 		}
 		/* Sleep until an IRQ or the 10ms safety timeout; drain first at loop top. */
-		wait_event_interruptible_timeout(d->input_wq,
-			d->input_stop || d->input_irq_pending,
-			msecs_to_jiffies(10));
+		{
+			unsigned int to_ms = evio_input_rate_hz ?
+				(1000 / evio_input_rate_hz ? 1000 / evio_input_rate_hz : 1) : 10;
+
+			wait_event_interruptible_timeout(d->input_wq,
+				d->input_stop || d->input_irq_pending,
+				msecs_to_jiffies(to_ms));
+		}
 		d->input_irq_pending = 0;
 	}
 	return 0;
@@ -2983,6 +3114,36 @@ static int evsnd_open(struct snd_pcm_substream *substream)
 			ratebits |= 1U << i;
 	if (!ratebits)
 		ratebits = SNDRV_PCM_RATE_48000;
+	/* evio extension: host-requested sound quality narrows the advertised parameters. */
+	if (evio_snd_bits_req) {
+		u64 rb = 0;
+
+		switch (evio_snd_bits_req) {
+		case 8: rb = SNDRV_PCM_FMTBIT_U8; break;
+		case 16: rb = SNDRV_PCM_FMTBIT_S16_LE; break;
+		case 24: rb = SNDRV_PCM_FMTBIT_S24_3LE; break;
+		case 32: rb = SNDRV_PCM_FMTBIT_S32_LE; break;
+		default: break;
+		}
+		if (rb)
+			fmtbits &= rb;
+		if (!fmtbits)
+			fmtbits = rb ? rb : SNDRV_PCM_FMTBIT_S16_LE;
+	}
+	if (evio_snd_rate_req) {
+		unsigned int rb = 0;
+		static const u32 rate_tbl[13] = {5512, 8000, 11025, 16000, 22050, 32000, 44100,
+						 48000, 64000, 88200, 96000, 176400, 192000};
+		int idx;
+
+		for (idx = 0; idx < 13; idx++)
+			if (rate_tbl[idx] == evio_snd_rate_req) {
+				rb = 1U << idx;
+				break;
+			}
+		if (rb)
+			ratebits = rb;
+	}
 
 	runtime->hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 			   SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BATCH |
@@ -2993,6 +3154,14 @@ static int evsnd_open(struct snd_pcm_substream *substream)
 	runtime->hw.rate_max = 192000;
 	runtime->hw.channels_min = chmin ? chmin : 1;
 	runtime->hw.channels_max = chmax ? chmax : 2;
+	if (evio_snd_ch_req) {
+		runtime->hw.channels_min = evio_snd_ch_req;
+		runtime->hw.channels_max = evio_snd_ch_req;
+	}
+	if (evio_snd_rate_req) {
+		runtime->hw.rate_min = evio_snd_rate_req;
+		runtime->hw.rate_max = evio_snd_rate_req;
+	}
 	runtime->hw.buffer_bytes_max = 64 * 1024;
 	runtime->hw.period_bytes_min = 256;
 	runtime->hw.period_bytes_max = 32 * 1024;
@@ -3022,6 +3191,13 @@ static int evsnd_hw_params(struct snd_pcm_substream *substream,
 	int rc;
 
 	if (vfmt == 0xff || vrate == 0xff)
+		return -EINVAL;
+	if (evio_snd_rate_req && rate != evio_snd_rate_req)
+		return -EINVAL;
+	if (evio_snd_ch_req && ch != evio_snd_ch_req)
+		return -EINVAL;
+	if (evio_snd_bits_req &&
+	    (unsigned int)(snd_pcm_format_physical_width(fmt)) != evio_snd_bits_req)
 		return -EINVAL;
 	d->snd_fmt = vfmt;
 	d->snd_rate = vrate;

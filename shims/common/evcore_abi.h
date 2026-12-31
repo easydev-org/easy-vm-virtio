@@ -63,6 +63,12 @@ struct FileOpsTable {
 	int32_t (*proc_kill)(void *, uint64_t);
 	int32_t (*shutdown)(void *, uint8_t);
 	int32_t (*set_display)(void *, uint32_t, uint32_t);
+	/* evio extensions (EVRP kind 15-19) */
+	int32_t (*gpu_fps)(void *, uint32_t fps);
+	int32_t (*display_add)(void *, uint32_t scanout, uint32_t width, uint32_t height);
+	int32_t (*display_remove)(void *, uint32_t scanout);
+	int32_t (*snd_params)(void *, uint32_t rate_hz, uint32_t bits, uint32_t channels);
+	int32_t (*input_rate)(void *, uint32_t hz);
 };
 
 extern int32_t virtio_serial_init(const struct HalTable *hal, size_t base);
@@ -73,6 +79,10 @@ extern int32_t virtio_serial_avail(void);
 extern int32_t virtio_serial_read(uint8_t *buf, size_t len);
 extern int32_t virtio_serial_write(const uint8_t *buf, size_t len);
 extern int32_t virtio_serial_port(void);
+extern int32_t virtio_serial_read_port(uint32_t port, uint8_t *buf, size_t len);
+extern int32_t virtio_serial_write_port(uint32_t port, const uint8_t *buf, size_t len);
+extern void virtio_serial_poll_port(uint32_t port);
+extern int32_t virtio_serial_port_open(uint32_t port);
 extern void virtio_serial_shutdown(void);
 extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os_name,
     const uint8_t *version);
@@ -265,6 +275,11 @@ extern void virtio_gpu_fill_rect(int32_t x, int32_t y, int32_t w, int32_t h, uin
 extern int32_t virtio_gpu_flush(void);
 extern int32_t virtio_gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 extern int32_t virtio_gpu_resize(uint32_t width, uint32_t height);
+/* evio extensions: multi-display hot-plug (scanout 1..3) */
+extern int32_t virtio_gpu_display_add(uint32_t scanout, uint32_t width, uint32_t height);
+extern int32_t virtio_gpu_display_remove(uint32_t scanout);
+extern int32_t virtio_gpu_display_flush(uint32_t scanout, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+extern uint8_t *virtio_gpu_display_fb(uint32_t scanout, uint32_t *out_w, uint32_t *out_h, uint32_t *out_stride);
 extern int32_t virtio_gpu_submit_raw(const uint8_t *cmd, size_t len, uint8_t notify);
 extern int32_t virtio_gpu_flush_rect_async(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 extern int32_t virtio_gpu_cmd_kick(void);

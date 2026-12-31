@@ -27,6 +27,18 @@ const CMD_BUF_LEN: usize = 128;
 /// Number of concurrent in-flight control-queue commands (each slot owns its cmd/resp pair).
 pub const CMD_POOL: usize = 8;
 
+/// A host hot-plugged virtual display on scanout 1..=MAX_DISPLAYS-1 (the primary is scanout 0,
+/// owned by `fb`/`resource_id`). The driver creates a 2D resource of the requested mode, attaches
+/// its DMA backing and binds it to the scanout with SET_SCANOUT.
+pub const MAX_DISPLAYS: usize = 4;
+struct ExtraDisplay {
+    fb: DmaBuf,
+    width: u32,
+    height: u32,
+    stride: u32,
+    resource_id: u32,
+}
+
 struct GpuState {
     hal: HalPtr,
     cfg: GpuTransportCfg,
@@ -49,6 +61,8 @@ struct GpuState {
     scanout_id: u32,
     next_resource: u32,
     ready: bool,
+    /// scanout 1..MAX_DISPLAYS-1 (index 0 unused): hot-plugged displays.
+    extra: [Option<ExtraDisplay>; MAX_DISPLAYS],
 }
 
 static mut GPU: Option<GpuState> = None;
@@ -509,6 +523,138 @@ impl GpuState {
         0
     }
 
+    /// Hot-plug a virtual display on `scanout` (1..MAX_DISPLAYS-1) with mode `width` x `height`.
+    fn display_add(&mut self, scanout: u32, width: u32, height: u32) -> i32 {
+        if !self.ready {
+            return -19;
+        }
+        let sid = scanout as usize;
+        if sid == 0 || sid >= MAX_DISPLAYS {
+            return -22;
+        }
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return -22;
+        }
+        if self.extra[sid].is_some() {
+            return -17; // EEXIST
+        }
+        let stride = width * 4;
+        let size = (stride as usize) * (height as usize);
+        let Some(fb) = (unsafe { self.hal.dma_alloc(size, 4096) }) else {
+            return -12;
+        };
+        unsafe { core::ptr::write_bytes(fb.virt, 0, size) };
+        let rid = self.next_resource;
+        let mut c = CmdBuf::new(cmd::RESOURCE_CREATE_2D);
+        c.u32(rid);
+        c.u32(format::B8G8R8A8_UNORM);
+        c.u32(width);
+        c.u32(height);
+        if self.send_cmd(&c) < 0 {
+            unsafe { self.hal.dma_free(fb) };
+            return -5;
+        }
+        let mut ab = [0u8; 128];
+        let mut c = CmdBuf::new(cmd::RESOURCE_ATTACH_BACKING);
+        c.u32(rid);
+        c.u32(1);
+        let cmd_len = c.as_slice().len();
+        ab[..cmd_len].copy_from_slice(c.as_slice());
+        ab[cmd_len..cmd_len + 8].copy_from_slice(&fb.dma.to_le_bytes());
+        ab[cmd_len + 8..cmd_len + 12].copy_from_slice(&(size as u32).to_le_bytes());
+        ab[cmd_len + 12..cmd_len + 16].copy_from_slice(&0u32.to_le_bytes());
+        if self.ctrl_bytes(&ab[..cmd_len + MEM_ENTRY_LEN], core::ptr::null_mut(), 0) < 0 {
+            let mut unref = CmdBuf::new(cmd::RESOURCE_UNREF);
+            unref.u32(rid);
+            let _ = self.send_cmd(&unref);
+            unsafe { self.hal.dma_free(fb) };
+            return -5;
+        }
+        let mut sc = CmdBuf::new(cmd::SET_SCANOUT);
+        sc.rect(0, 0, width, height);
+        sc.u32(scanout);
+        sc.u32(rid);
+        if self.send_cmd(&sc) < 0 {
+            let mut unref = CmdBuf::new(cmd::RESOURCE_UNREF);
+            unref.u32(rid);
+            let _ = self.send_cmd(&unref);
+            unsafe { self.hal.dma_free(fb) };
+            return -5;
+        }
+        self.next_resource += 1;
+        self.extra[sid] = Some(ExtraDisplay { fb, width, height, stride, resource_id: rid });
+        0
+    }
+
+    /// Unplug the virtual display on `scanout` (detach scanout, unref resource, free backing).
+    fn display_remove(&mut self, scanout: u32) -> i32 {
+        let sid = scanout as usize;
+        if sid == 0 || sid >= MAX_DISPLAYS {
+            return -22;
+        }
+        let Some(ex) = self.extra[sid].take() else {
+            return -2; // ENOENT
+        };
+        let mut sc = CmdBuf::new(cmd::SET_SCANOUT);
+        sc.rect(0, 0, 0, 0);
+        sc.u32(scanout);
+        sc.u32(0);
+        let _ = self.send_cmd(&sc);
+        let mut unref = CmdBuf::new(cmd::RESOURCE_UNREF);
+        unref.u32(ex.resource_id);
+        let _ = self.send_cmd(&unref);
+        unsafe { self.hal.dma_free(ex.fb) };
+        0
+    }
+
+    fn display_flush_rect(&mut self, scanout: u32, x: u32, y: u32, w: u32, h: u32) -> i32 {
+        let sid = scanout as usize;
+        if sid == 0 || sid >= MAX_DISPLAYS {
+            return -22;
+        }
+        let Some(ex) = self.extra[sid].as_ref() else {
+            return -2;
+        };
+        let (fw, fh, rid, stride) = (ex.width, ex.height, ex.resource_id, ex.stride);
+        if x >= fw || y >= fh || w == 0 || h == 0 {
+            return 0;
+        }
+        let w = w.min(fw - x);
+        let h = h.min(fh - y);
+        let mut c = CmdBuf::new(cmd::TRANSFER_TO_HOST_2D);
+        c.rect(x, y, w, h);
+        c.u64((y as u64) * (stride as u64) + (x as u64) * 4);
+        c.u32(rid);
+        c.u32(0);
+        if self.send_cmd(&c) < 0 {
+            return -5;
+        }
+        let mut c = CmdBuf::new(cmd::RESOURCE_FLUSH);
+        c.rect(x, y, w, h);
+        c.u32(rid);
+        c.u32(0);
+        if self.send_cmd(&c) < 0 {
+            return -5;
+        }
+        0
+    }
+
+    fn display_info_extra(&self, scanout: u32, out_w: *mut u32, out_h: *mut u32, out_stride: *mut u32) -> *mut u8 {
+        let sid = scanout as usize;
+        if sid == 0 || sid >= MAX_DISPLAYS {
+            return core::ptr::null_mut();
+        }
+        match self.extra[sid].as_ref() {
+            Some(ex) => {
+                if !out_w.is_null() { unsafe { *out_w = ex.width; } }
+                if !out_h.is_null() { unsafe { *out_h = ex.height; } }
+                if !out_stride.is_null() { unsafe { *out_stride = ex.stride; } }
+                ex.fb.virt
+            }
+            None => core::ptr::null_mut(),
+        }
+    }
+
     fn fb_mut(&mut self) -> Option<&mut [u8]> {
         let fb = self.fb?;
         Some(unsafe { core::slice::from_raw_parts_mut(fb.virt, fb.len) })
@@ -547,6 +693,7 @@ unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: GpuTransportCfg) -> i
         scanout_id: 0,
         next_resource: 1,
         ready: false,
+        extra: [None, None, None, None],
     };
     if !st.init() {
         IN_USE.store(false, Ordering::SeqCst);
@@ -698,6 +845,38 @@ pub unsafe extern "C" fn virtio_gpu_fill_rect(x: i32, y: i32, w: i32, h: i32, b:
             }
         }
     });
+}
+
+/// C ABI (evio extension): hot-plug a virtual display on `scanout` (1..=3) with the given mode.
+/// Creates a 2D resource + DMA backing and binds it with SET_SCANOUT. Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_display_add(scanout: u32, width: u32, height: u32) -> i32 {
+    with_dev(|d| d.display_add(scanout, width, height)).unwrap_or(-1)
+}
+
+/// C ABI (evio extension): unplug the virtual display on `scanout`. Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_display_remove(scanout: u32) -> i32 {
+    with_dev(|d| d.display_remove(scanout)).unwrap_or(-1)
+}
+
+/// C ABI (evio extension): flush a rectangle of an extra display (scanout 1..=3).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_display_flush(scanout: u32, x: u32, y: u32, w: u32, h: u32) -> i32 {
+    with_dev(|d| d.display_flush_rect(scanout, x, y, w, h)).unwrap_or(-1)
+}
+
+/// C ABI (evio extension): CPU pointer to an extra display's framebuffer, or NULL; also reports
+/// its geometry through the optional out pointers.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_display_fb(
+    scanout: u32,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_stride: *mut u32,
+) -> *mut u8 {
+    with_dev(|d| d.display_info_extra(scanout, out_w, out_h, out_stride))
+        .unwrap_or(core::ptr::null_mut())
 }
 
 /// C ABI: transfer the framebuffer to the host and flush it to the scanout.

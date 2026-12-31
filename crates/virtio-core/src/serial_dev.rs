@@ -574,6 +574,66 @@ pub unsafe extern "C" fn virtio_serial_write(buf: *const u8, len: usize) -> i32 
     }
 }
 
+/// C ABI: read from a specific port (not the active EVRP port). Returns bytes read, 0 if
+/// none, negative on error. Used by shims that expose extra virtio-serial ports as character
+/// devices (e.g. /dev/vport0p0 or /dev/evio-serial).
+#[no_mangle]
+pub unsafe extern "C" fn virtio_serial_read_port(port: u32, buf: *mut u8, len: usize) -> i32 {
+    if buf.is_null() || len == 0 {
+        return -1;
+    }
+    match DEV.as_mut() {
+        Some(d) => {
+            if (port as usize) >= MAX_PORTS || !d.ports[port as usize].open {
+                return -19;
+            }
+            let out = core::slice::from_raw_parts_mut(buf, len);
+            d.read(port, out)
+        }
+        None => -1,
+    }
+}
+
+/// C ABI: write to a specific port. Returns bytes written, negative on error.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_serial_write_port(port: u32, buf: *const u8, len: usize) -> i32 {
+    if buf.is_null() || len == 0 {
+        return -1;
+    }
+    match DEV.as_mut() {
+        Some(d) => {
+            if (port as usize) >= MAX_PORTS || !d.ports[port as usize].open {
+                return -19;
+            }
+            let data = core::slice::from_raw_parts(buf, len);
+            d.write(port, data)
+        }
+        None => -1,
+    }
+}
+
+/// C ABI: poll a specific port (plus control), acknowledging interrupts. Used by the
+/// per-port character device read/write paths.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_serial_poll_port(port: u32) {
+    if let Some(d) = DEV.as_mut() {
+        d.ack();
+        if (port as usize) < MAX_PORTS {
+            d.poll_port(port);
+        }
+        d.poll_control();
+    }
+}
+
+/// C ABI: true when the named port is open and ready for data.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_serial_port_open(port: u32) -> i32 {
+    match DEV.as_ref() {
+        Some(d) if (port as usize) < MAX_PORTS && d.ports[port as usize].open => 1,
+        _ => 0,
+    }
+}
+
 /// C ABI: tear down the device.
 #[no_mangle]
 pub unsafe extern "C" fn virtio_serial_shutdown() {

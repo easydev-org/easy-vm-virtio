@@ -85,6 +85,16 @@ pub struct FileOpsTable {
     pub shutdown: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u8) -> i32>,
     /// Change the guest display resolution (host-driven; used on macOS IOFramebuffer).
     pub set_display: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32, u32) -> i32>,
+    /// evio extension: fixed GPU refresh rate in fps (0 = default).
+    pub gpu_fps: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32) -> i32>,
+    /// evio extension: hot-plug a virtual display (scanout, width, height).
+    pub display_add: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32, u32, u32) -> i32>,
+    /// evio extension: unplug a virtual display (scanout).
+    pub display_remove: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32) -> i32>,
+    /// evio extension: sound quality (rate_hz, bits, channels).
+    pub snd_params: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32, u32, u32) -> i32>,
+    /// evio extension: input report rate in Hz.
+    pub input_rate: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32) -> i32>,
 }
 
 struct TableOps(&'static FileOpsTable);
@@ -216,6 +226,36 @@ impl FileOps for TableOps {
     fn set_display(&self, width: u32, height: u32) -> i32 {
         match self.0.set_display {
             Some(f) => unsafe { f(self.0.ctx, width, height) },
+            None => -38,
+        }
+    }
+    fn gpu_fps(&self, fps: u32) -> i32 {
+        match self.0.gpu_fps {
+            Some(f) => unsafe { f(self.0.ctx, fps) },
+            None => -38,
+        }
+    }
+    fn display_add(&self, scanout: u32, width: u32, height: u32) -> i32 {
+        match self.0.display_add {
+            Some(f) => unsafe { f(self.0.ctx, scanout, width, height) },
+            None => -38,
+        }
+    }
+    fn display_remove(&self, scanout: u32) -> i32 {
+        match self.0.display_remove {
+            Some(f) => unsafe { f(self.0.ctx, scanout) },
+            None => -38,
+        }
+    }
+    fn snd_params(&self, rate_hz: u32, bits: u32, channels: u32) -> i32 {
+        match self.0.snd_params {
+            Some(f) => unsafe { f(self.0.ctx, rate_hz, bits, channels) },
+            None => -38,
+        }
+    }
+    fn input_rate(&self, hz: u32) -> i32 {
+        match self.0.input_rate {
+            Some(f) => unsafe { f(self.0.ctx, hz) },
             None => -38,
         }
     }

@@ -55,6 +55,16 @@ pub mod kind {
     pub const KILL: u8 = 12;
     pub const AUTH: u8 = 13;
     pub const SET_DISPLAY: u8 = 14;
+    /// evio extension: fixed GPU refresh rate (u32 fps; 0 = default/auto) -> i32 status.
+    pub const GPU_FPS: u8 = 15;
+    /// evio extension: hot-plug a virtual display (u32 scanout, u32 width, u32 height) -> i32.
+    pub const DISPLAY_ADD: u8 = 16;
+    /// evio extension: unplug a virtual display (u32 scanout) -> i32.
+    pub const DISPLAY_REMOVE: u8 = 17;
+    /// evio extension: sound quality (u32 rate_hz, u32 bits, u32 channels) -> i32.
+    pub const SND_PARAMS: u8 = 18;
+    /// evio extension: input report rate (u32 hz) -> i32.
+    pub const INPUT_RATE: u8 = 19;
 }
 
 /// Shutdown modes (same values as the hypervisor agent protocol).
