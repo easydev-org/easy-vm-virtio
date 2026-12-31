@@ -30,6 +30,8 @@ pub const CMD_POOL: usize = 8;
 struct GpuState {
     hal: HalPtr,
     cfg: GpuTransportCfg,
+    notify_addr: [usize; 4],
+    use_cached_notify: bool,
     queue: Option<SplitQueue>,
     negotiated: u64,
     /// Per-slot command buffer, response buffer and published descriptor head.
@@ -64,6 +66,18 @@ fn transport<'a>(hal: &'a HalPtr, cfg: &GpuTransportCfg) -> Option<DevTransport<
 }
 
 impl GpuState {
+    /// Ring the doorbell for queue `qidx` using a cached MMIO address resolved at init
+    /// (avoids re-probing the PCI capability list on every I/O).
+    fn ring(&self, qidx: u16) {
+        let a = self.notify_addr[qidx as usize];
+        if self.use_cached_notify && a != 0 {
+            unsafe { self.hal.raw(a, qidx) };
+        } else if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.notify(qidx);
+        }
+    }
+
+
     fn init(&mut self) -> bool {
         let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX | EVIO_ALL;
         let negotiated = {
@@ -92,6 +106,16 @@ impl GpuState {
             }
         };
         self.queue = Some(q);
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            let mut any = false;
+            for q in 0..4usize {
+                if let Some(a) = t.notify_addr(q as u16) {
+                    self.notify_addr[q] = a;
+                    any = true;
+                }
+            }
+            self.use_cached_notify = any;
+        }
         for i in 0..CMD_POOL {
             self.slot_head[i] = u16::MAX;
             self.slot_ready[i] = 0;
@@ -160,9 +184,7 @@ impl GpuState {
 
     /// Ring the controlq doorbell once for a batch of `submit_cmd_ext(_, false)` commands.
     fn kick(&mut self) {
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(0);
-        }
+        self.ring(0);
     }
 
     /// Reap all completed commands from the used ring into per-slot state. Returns count.
@@ -507,6 +529,8 @@ unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: GpuTransportCfg) -> i
     let mut st = GpuState {
         hal: HalPtr(hal),
         cfg,
+        notify_addr: [0; 4],
+        use_cached_notify: false,
         queue: None,
         negotiated: 0,
         cmd_bufs: [None; CMD_POOL],

@@ -31,6 +31,8 @@ pub const MAX_SND_INSTANCES: usize = 2;
 struct SndState {
     hal: HalPtr,
     cfg: SndTransportCfg,
+    notify_addr: [usize; 4],
+    use_cached_notify: bool,
     ctrlq: Option<SplitQueue>,
     txq: Option<SplitQueue>,
     negotiated: u64,
@@ -71,6 +73,18 @@ fn rd32(t: &DevTransport<'_>, off: usize) -> u32 {
 }
 
 impl SndState {
+    /// Ring the doorbell for queue `qidx` using a cached MMIO address resolved at init
+    /// (avoids re-probing the PCI capability list on every I/O).
+    fn ring(&self, qidx: u16) {
+        let a = self.notify_addr[qidx as usize];
+        if self.use_cached_notify && a != 0 {
+            unsafe { self.hal.raw(a, qidx) };
+        } else if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.notify(qidx);
+        }
+    }
+
+
     fn init(&mut self) -> bool {
         let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX | EVIO_ALL;
         let negotiated = {
@@ -111,6 +125,16 @@ impl SndState {
         };
         self.ctrlq = Some(ctrlq);
         self.txq = Some(txq);
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            let mut any = false;
+            for q in 0..4usize {
+                if let Some(a) = t.notify_addr(q as u16) {
+                    self.notify_addr[q] = a;
+                    any = true;
+                }
+            }
+            self.use_cached_notify = any;
+        }
         let (Some(cb), Some(rb)) = (
             unsafe { self.hal.dma_alloc(64, 64) },
             unsafe { self.hal.dma_alloc(RESP_BUF_LEN, 64) },
@@ -155,9 +179,7 @@ impl SndState {
         q.set_desc(h_cmd, cb.dma, n as u32, DESC_F_NEXT, h_resp);
         q.set_desc(h_resp, rb.dma, RESP_BUF_LEN as u32, DESC_F_WRITE, u16::MAX);
         unsafe { q.publish(&self.hal, h_cmd) };
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(VQ_CONTROL);
-        }
+        self.ring(VQ_CONTROL);
         let mut spins = 0u32;
         loop {
             if let Some((id, len)) = self.ctrlq.as_mut().and_then(|q| q.pop_used(&self.hal)) {
@@ -246,9 +268,7 @@ impl SndState {
         q.set_desc(h_stat, ts.dma, 8, DESC_F_WRITE, u16::MAX);
         unsafe { q.publish(&self.hal, h_data) };
         if notify {
-            if let Some(t) = transport(&self.hal, &self.cfg) {
-                t.notify(VQ_TX);
-            }
+            self.ring(VQ_TX);
         }
         self.tx_desc[i] = h_data;
         self.tx_len[i] = len;
@@ -259,9 +279,7 @@ impl SndState {
 
     /// Ring the TX doorbell once for a batch of slots published with `notify=false`.
     fn tx_kick(&mut self) {
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(VQ_TX);
-        }
+        self.ring(VQ_TX);
     }
 
     /// Reap completed TX periods. Returns the number completed (0 if none), and records each
@@ -356,6 +374,8 @@ unsafe fn init_inst_with(inst: i32, hal: *const crate::hal::HalTable, cfg: SndTr
     let mut st = SndState {
         hal: HalPtr(hal),
         cfg,
+        notify_addr: [0; 4],
+        use_cached_notify: false,
         ctrlq: None,
         txq: None,
         negotiated: 0,

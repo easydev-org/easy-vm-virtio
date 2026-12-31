@@ -30,6 +30,8 @@ pub enum RngTransportCfg {
 struct RngState {
     hal: HalPtr,
     cfg: RngTransportCfg,
+    notify_addr: [usize; 4],
+    use_cached_notify: bool,
     queue: Option<SplitQueue>,
     event_idx: bool,
     negotiated: u64,
@@ -58,6 +60,18 @@ fn transport<'a>(hal: &'a HalPtr, cfg: &RngTransportCfg) -> Option<DevTransport<
 }
 
 impl RngState {
+    /// Ring the doorbell for queue `qidx` using a cached MMIO address resolved at init
+    /// (avoids re-probing the PCI capability list on every I/O).
+    fn ring(&self, qidx: u16) {
+        let a = self.notify_addr[qidx as usize];
+        if self.use_cached_notify && a != 0 {
+            unsafe { self.hal.raw(a, qidx) };
+        } else if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.notify(qidx);
+        }
+    }
+
+
     fn init(&mut self) -> bool {
         let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX | EVIO_ALL;
         let negotiated = {
@@ -87,6 +101,16 @@ impl RngState {
             }
         };
         self.queue = Some(q);
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            let mut any = false;
+            for q in 0..4usize {
+                if let Some(a) = t.notify_addr(q as u16) {
+                    self.notify_addr[q] = a;
+                    any = true;
+                }
+            }
+            self.use_cached_notify = any;
+        }
         for i in 0..RNG_POOL {
             self.descs[i] = u16::MAX;
             self.lens[i] = 0;
@@ -120,9 +144,7 @@ impl RngState {
         q.set_desc(head, b.dma, MAX_REQUEST as u32, DESC_F_WRITE, u16::MAX);
         unsafe { q.publish(&self.hal, head) };
         self.descs[i] = head;
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(0);
-        }
+        self.ring(0);
         i as i32
     }
 
@@ -201,9 +223,7 @@ impl RngState {
         let Some(head) = q.alloc_desc() else { return -16 };
         q.set_desc(head, b.dma, MAX_REQUEST as u32, DESC_F_WRITE, u16::MAX);
         unsafe { q.publish(&self.hal, head) };
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(0);
-        }
+        self.ring(0);
         self.descs[i] = head;
 
         let t_start = self.hal.now_us();
@@ -288,6 +308,8 @@ unsafe fn init_inst_with(inst: i32, hal: *const crate::hal::HalTable, cfg: RngTr
     let mut st = RngState {
         hal: HalPtr(hal),
         cfg,
+        notify_addr: [0; 4],
+        use_cached_notify: false,
         queue: None,
         event_idx: false,
         negotiated: 0,

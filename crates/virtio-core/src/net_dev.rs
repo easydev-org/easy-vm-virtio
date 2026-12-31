@@ -43,6 +43,8 @@ pub enum NetTransportCfg {
 struct NetState {
     hal: HalPtr,
     cfg: NetTransportCfg,
+    notify_addr: [usize; 4],
+    use_cached_notify: bool,
     rxq: Option<SplitQueue>,
     txq: Option<SplitQueue>,
     negotiated: u64,
@@ -79,6 +81,18 @@ fn transport<'a>(hal: &'a HalPtr, cfg: &NetTransportCfg) -> Option<DevTransport<
 }
 
 impl NetState {
+    /// Ring the doorbell for queue `qidx` using a cached MMIO address resolved at init
+    /// (avoids re-probing the PCI capability list on every I/O).
+    fn ring(&self, qidx: u16) {
+        let a = self.notify_addr[qidx as usize];
+        if self.use_cached_notify && a != 0 {
+            unsafe { self.hal.raw(a, qidx) };
+        } else if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.notify(qidx);
+        }
+    }
+
+
     fn init(&mut self) -> bool {
         let wanted = VERSION_1 | RING_INDIRECT_DESC | RING_EVENT_IDX | feat::MAC | feat::STATUS | feat::MTU | EVIO_ALL;
         let negotiated = {
@@ -115,6 +129,16 @@ impl NetState {
         };
         self.rxq = Some(rxq);
         self.txq = Some(txq);
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            let mut any = false;
+            for q in 0..4usize {
+                if let Some(a) = t.notify_addr(q as u16) {
+                    self.notify_addr[q] = a;
+                    any = true;
+                }
+            }
+            self.use_cached_notify = any;
+        }
         for i in 0..RX_POOL {
             self.rx_desc[i] = u16::MAX;
             self.rx_posted[i] = false;
@@ -166,9 +190,7 @@ impl NetState {
             self.rx_desc[i] = head;
             self.rx_posted[i] = true;
         }
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(0);
-        }
+        self.ring(0);
     }
 
     fn tx(&mut self, frame: &[u8]) -> i32 {
@@ -196,9 +218,7 @@ impl NetState {
         unsafe { self.hal.dma_sync_for_device(&b) };
         q.set_desc(head, b.dma, len as u32, 0, u16::MAX);
         unsafe { q.publish(&self.hal, head) };
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(1);
-        }
+        self.ring(1);
         self.tx_desc[i] = head;
         self.tx_flen[i] = frame.len();
         self.tx_next = (i + 1) % TX_POOL;
@@ -279,9 +299,7 @@ impl NetState {
     }
 
     fn tx_kick(&mut self) {
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(1);
-        }
+        self.ring(1);
     }
 
     fn rx(&mut self, out: &mut [u8]) -> i32 {
@@ -322,9 +340,7 @@ impl NetState {
                         }
                     }
                 }
-                if let Some(t) = transport(&self.hal, &self.cfg) {
-                    t.notify(0);
-                }
+                self.ring(0);
             }
             return n as i32;
         }
@@ -404,6 +420,8 @@ unsafe fn init_with(cfg: NetTransportCfg, hal: *const crate::hal::HalTable, inst
     arr[inst as usize] = Some(NetState {
         hal: HalPtr(hal),
         cfg,
+        notify_addr: [0; 4],
+        use_cached_notify: false,
         rxq: None,
         txq: None,
         negotiated: 0,

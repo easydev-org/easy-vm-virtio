@@ -122,6 +122,15 @@ impl<'a> DevTransport<'a> {
         }
     }
 
+    /// Resolve the MMIO notify address for `queue_index` (modern PCI only). Callers cache it
+    /// at init so the per-I/O hot path does not re-probe the PCI capability list.
+    pub fn notify_addr(&self, queue_index: u16) -> Option<usize> {
+        match self {
+            DevTransport::Mmio(_) => None,
+            DevTransport::Pci(p) => p.notify_addr(queue_index),
+        }
+    }
+
     /// Read a byte from the device-specific configuration space.
     pub fn config_read8(&self, off: usize) -> Option<u8> {
         match self {
