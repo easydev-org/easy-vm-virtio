@@ -961,6 +961,7 @@ struct evio_blk_dev {
 	int inited;
 	spinlock_t lock;
 	struct list_head inflight;
+	struct evio_blk_req *by_tok[64]; /* token low bits -> req lookup (avoid list scan) */
 	atomic_t inflight_count;
 	atomic_t irq_seen;
 	wait_queue_head_t done_wq;
@@ -987,9 +988,19 @@ static irqreturn_t evio_blk_irq(int irq, void *data)
 	(void)irq;
 	atomic_inc(&d->irq_seen);
 	d->stat_irq++;
-	/* Wake the completion thread. (Reaping inside the IRQ handler was tried: it
-	 * serialises blk-mq again — maxinflight dropped to 2 — so keep hardirq minimal.) */
-	wake_up_interruptible(&d->done_wq);
+	/* Threaded IRQ: the hardirq handler only wakes the per-vector IRQ thread, which
+	 * reaps completions and calls blk_mq_end_request. This is the same model native
+	 * virtio_blk uses (request_threaded_irq) and avoids our own wakeup thread. */
+	return IRQ_WAKE_THREAD;
+}
+
+static irqreturn_t evio_blk_irq_thread(int irq, void *data)
+{
+	struct evio_blk_dev *d = data;
+
+	(void)irq;
+	while (evio_blk_reap(d) > 0)
+		;
 	return IRQ_HANDLED;
 }
 
@@ -1014,14 +1025,12 @@ static int evio_blk_reap(struct evio_blk_dev *d)
 			int inf = atomic_read(&d->inflight_count);
 			if (inf > d->stat_max_inflight) d->stat_max_inflight = inf;
 			d->stat_n += nb;
-			if ((d->stat_n % 1024) < (u64)nb)
-				pr_info("evio-blk: stat n=%llu irq=%llu maxinf=%d maxbatch=%d submax=%d busy=%llu lat_avg=%lluns lat_max=%lluns qrq=%llu saw=%d irq_seen=%d\n",
+			if ((d->stat_n % 8192) < (u64)nb)
+				pr_info("evio-blk: stat n=%llu irq=%llu maxinf=%d maxbatch=%d submax=%d busy=%llu lat_avg=%lluns lat_max=%lluns submit_avg=%lluns\n",
 					d->stat_n, d->stat_irq, d->stat_max_inflight, d->stat_max_batch,
 					d->stat_sub_max, d->stat_busy,
 					d->stat_lat_sum / d->stat_n, d->stat_lat_max,
-					d->stat_qrq, d->stat_saw, atomic_read(&d->irq_seen));
-			if ((d->stat_n % 1024) < (u64)nb && d->stat_n)
-				pr_info("evio-blk: submit_avg=%lluns\n", d->stat_sub_ns / d->stat_n);
+					d->stat_sub_ns / d->stat_n);
 		}
 		for (int b = 0; b < nb; b++) {
 			struct evio_blk_req *r, *tmp, *found = NULL;
@@ -1029,11 +1038,13 @@ static int evio_blk_reap(struct evio_blk_dev *d)
 			u8 st = sts[b];
 
 			spin_lock_irqsave(&d->lock, flags);
-			list_for_each_entry_safe(r, tmp, &d->inflight, node) {
-				if (r->token == tok) { found = r; break; }
+			r = d->by_tok[tok & 63];
+			if (r && r->token == tok) {
+				found = r;
+				d->by_tok[tok & 63] = NULL;
+				list_del(&found->node);
 			}
 			if (found) {
-				list_del(&found->node);
 				spin_unlock_irqrestore(&d->lock, flags);
 				atomic_dec(&d->inflight_count);
 				if (found->submit_ns) {
@@ -1156,6 +1167,7 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 		if ((s64)tok >= 0) {
 			r->token = tok;
 			list_add_tail(&r->node, &d->inflight);
+			d->by_tok[tok & 63] = r;
 			{
 				int inf = atomic_inc_return(&d->inflight_count);
 				d->stat_submit++;
@@ -1440,7 +1452,7 @@ static int evio_blk_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (d->irq > 0) {
 		if (d->irq > 1) {
 			int v = pci_irq_vector(pdev, 1);
-			int irc = request_irq(v, evio_blk_irq, IRQF_SHARED, "evio-blk", d);
+			int irc = request_threaded_irq(v, evio_blk_irq, evio_blk_irq_thread, IRQF_SHARED, "evio-blk", d);
 			if (irc == 0) {
 				d->irq_registered = true;
 				pr_info("evio-blk: irq vector=%d registered\n", v);
