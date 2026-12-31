@@ -244,6 +244,14 @@ impl<'a> VirtioPci<'a> {
         self.common_write16(common::QUEUE_SIZE, size);
     }
 
+    /// Program the MSI-X vector for the currently selected queue (virtio-pci modern
+    /// common cfg 0x1a). Must be called after `select_queue` and before `enable_queue`;
+    /// devices interpret NO_VECTOR (0xffff) as "do not raise an interrupt for this
+    /// queue", so without this write no completion IRQ is ever injected.
+    pub fn set_queue_msix_vector(&self, vector: u16) {
+        self.common_write16(common::QUEUE_MSIX_VECTOR, vector);
+    }
+
     pub fn enable_queue(&self, enable: bool) {
         self.common_write16(common::QUEUE_ENABLE, if enable { 1 } else { 0 });
     }
@@ -388,6 +396,10 @@ impl<'a> VirtioPci<'a> {
         self.set_queue_desc(base_dma);
         self.set_queue_driver(base_dma + layout.avail_off as u64);
         self.set_queue_device(base_dma + layout.used_off as u64);
+        // Use MSI-X vector 0 for this queue (the driver/shim allocates the vector and
+        // enables MSI-X on the PCI function; leaving queue_msix_vector at NO_VECTOR made
+        // the device suppress every completion interrupt).
+        self.set_queue_msix_vector(1);
         self.enable_queue(true);
         Some((q, layout))
     }

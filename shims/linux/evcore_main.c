@@ -936,6 +936,20 @@ struct evio_blk_vol {
 
 struct evio_blk_dev;
 
+struct evio_blk_dev;
+
+/* One in-flight async SG request: the whole bio submitted as one indirect table. */
+struct evio_blk_req {
+	struct list_head node;
+	struct request *rq;
+	u64 token;
+	int nseg;
+	bool write;
+	dma_addr_t dma_addrs[64];
+	u32 lens[64];
+	u64 submit_ns;
+};
+
 struct evio_blk_dev {
 	struct pci_dev *pdev;
 	void __iomem *bar_va[EVCORE_BARS];
@@ -945,9 +959,105 @@ struct evio_blk_dev {
 	struct evio_blk_vol *vols[EVIO_BLK_MAX_VOLS];
 	int inst;
 	int inited;
+	spinlock_t lock;
+	struct list_head inflight;
+	atomic_t inflight_count;
+	atomic_t irq_seen;
+	wait_queue_head_t done_wq;
+	struct task_struct *complete_thread;
+	bool stop_thread;
+	int irq;
+	bool irq_registered;
+	u64 stat_n, stat_irq;
+	int stat_max_inflight, stat_max_batch;
 };
 
+
 static struct evio_blk_dev *evio_blk_active;
+
+/* Completion IRQ: the backend raises an interrupt when it posts used-ring entries.
+ * Only wake the completion thread here (the IRQ may be shared). */
+static irqreturn_t evio_blk_irq(int irq, void *data)
+{
+	struct evio_blk_dev *d = data;
+
+	(void)irq;
+	atomic_inc(&d->irq_seen);
+	wake_up_interruptible(&d->done_wq);
+	return IRQ_HANDLED;
+}
+
+/* Reap all finished SG requests and complete the corresponding block requests. */
+static int evio_blk_reap(struct evio_blk_dev *d)
+{
+	u64 toks[64];
+	u8 sts[64];
+	int nb, total = 0;
+
+	for (;;) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&d->lock, flags);
+		nb = virtio_blk_poll_sg_vol_batch_inst(d->inst, toks, sts, 64);
+		spin_unlock_irqrestore(&d->lock, flags);
+		if (nb <= 0)
+			break;
+		total += nb;
+		if (nb > d->stat_max_batch) d->stat_max_batch = nb;
+		{
+			int inf = atomic_read(&d->inflight_count);
+			if (inf > d->stat_max_inflight) d->stat_max_inflight = inf;
+			d->stat_n += nb;
+			if ((d->stat_n % 1024) < (u64)nb)
+				pr_info("evio-blk: stat n=%llu irq=%llu maxinflight=%d maxbatch=%d\n",
+					d->stat_n, d->stat_irq, d->stat_max_inflight, d->stat_max_batch);
+		}
+		for (int b = 0; b < nb; b++) {
+			struct evio_blk_req *r, *tmp, *found = NULL;
+			u64 tok = toks[b];
+			u8 st = sts[b];
+
+			spin_lock_irqsave(&d->lock, flags);
+			list_for_each_entry_safe(r, tmp, &d->inflight, node) {
+				if (r->token == tok) { found = r; break; }
+			}
+			if (found) {
+				list_del(&found->node);
+				spin_unlock_irqrestore(&d->lock, flags);
+				atomic_dec(&d->inflight_count);
+				for (int i = 0; i < found->nseg; i++)
+					dma_unmap_page(&d->pdev->dev, found->dma_addrs[i],
+						       found->lens[i],
+						       found->write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+				blk_mq_end_request(found->rq, st == 0 ? BLK_STS_OK : BLK_STS_IOERR);
+				kfree(found);
+			} else {
+				spin_unlock_irqrestore(&d->lock, flags);
+			}
+		}
+	}
+	return total;
+}
+
+/* Completion thread: sleeps until the completion IRQ (or a safety timeout), then reaps. */
+static int evio_blk_complete_thread(void *arg)
+{
+	struct evio_blk_dev *d = arg;
+
+	while (!kthread_should_stop() && !READ_ONCE(d->stop_thread)) {
+		int seen = atomic_read(&d->irq_seen);
+
+		/* The wait condition MUST turn true on the event (IRQ sequence bump) — otherwise
+		 * wait_event_interruptible_timeout always sleeps the full timeout. */
+		wait_event_interruptible_timeout(d->done_wq,
+			atomic_read(&d->irq_seen) != seen ||
+			kthread_should_stop() || READ_ONCE(d->stop_thread),
+			msecs_to_jiffies(2));
+		while (evio_blk_reap(d) > 0)
+			;
+	}
+	return 0;
+}
 
 static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 				   const struct blk_mq_queue_data *bd)
@@ -964,6 +1074,7 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	if (!d || !v || !d->inited)
 		return BLK_STS_IOERR;
+	evio_blk_reap(d);
 	if (v->read_only && req_op(rq) == REQ_OP_WRITE) {
 		blk_mq_end_request(rq, BLK_STS_IOERR);
 		return BLK_STS_OK;
@@ -972,49 +1083,69 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 	switch (req_op(rq)) {
 	case REQ_OP_READ:
 	case REQ_OP_WRITE: {
-		/* One SG/indirect request for the whole bio: map every bvec page to a DMA
-		 * address and submit a single indirect descriptor table (one queue notify)
-		 * with zero bounce copies. */
+		struct evio_blk_req *r;
+		bool is_write = req_op(rq) == REQ_OP_WRITE;
 		u64 addrs[64];
 		u32 lens[64];
-		dma_addr_t dma_addrs[64];
 		int nseg = 0;
-		bool is_write = req_op(rq) == REQ_OP_WRITE;
+		u64 tok;
+		unsigned long flags;
 
+		r = kzalloc(sizeof(*r), GFP_ATOMIC);
+		if (!r) {
+			blk_mq_end_request(rq, BLK_STS_RESOURCE);
+			return BLK_STS_OK;
+		}
+		INIT_LIST_HEAD(&r->node);
+		r->rq = rq;
+		r->write = is_write;
 		rq_for_each_segment(bv, rq, iter) {
 			if (nseg >= 64) {
 				st = BLK_STS_NOTSUPP;
 				break;
 			}
-			dma_addrs[nseg] = dma_map_page(&d->pdev->dev, bv.bv_page,
-						       bv.bv_offset, bv.bv_len,
-						       is_write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
-			if (dma_mapping_error(&d->pdev->dev, dma_addrs[nseg])) {
+			r->dma_addrs[nseg] = dma_map_page(&d->pdev->dev, bv.bv_page,
+							  bv.bv_offset, bv.bv_len,
+							  is_write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+			if (dma_mapping_error(&d->pdev->dev, r->dma_addrs[nseg])) {
 				st = BLK_STS_RESOURCE;
 				break;
 			}
-			addrs[nseg] = (u64)dma_addrs[nseg];
+			r->lens[nseg] = bv.bv_len;
+			addrs[nseg] = (u64)r->dma_addrs[nseg];
 			lens[nseg] = bv.bv_len;
 			nseg++;
 		}
-		if (st == BLK_STS_OK && nseg > 0) {
-			if (is_write)
-				rc = virtio_blk_write_sg_vol_inst(d->inst, v->id, sector >> 9,
-								  addrs, lens, nseg);
-			else
-				rc = virtio_blk_read_sg_vol_inst(d->inst, v->id, sector >> 9,
-								 addrs, lens, nseg);
-			if (rc < 0) {
-				pr_err("evio-blk: vol=%u op=%d sec=%llu nseg=%d rc=%d\n",
-				       v->id, req_op(rq), (unsigned long long)(sector >> 9),
-				       nseg, rc);
-				st = BLK_STS_IOERR;
-			}
+		if (st != BLK_STS_OK || nseg == 0) {
+			for (int i = 0; i < nseg; i++)
+				dma_unmap_page(&d->pdev->dev, r->dma_addrs[i], r->lens[i],
+					       is_write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+			kfree(r);
+			blk_mq_end_request(rq, st != BLK_STS_OK ? st : BLK_STS_IOERR);
+			return BLK_STS_OK;
 		}
+		r->nseg = nseg;
+		r->submit_ns = ktime_get_ns();
+		spin_lock_irqsave(&d->lock, flags);
+		tok = virtio_blk_submit_sg_vol_async_inst(d->inst, is_write ? 1 : 0, v->id,
+							  sector >> 9, addrs, lens, nseg);
+		if ((s64)tok >= 0) {
+			r->token = tok;
+			list_add_tail(&r->node, &d->inflight);
+			atomic_inc(&d->inflight_count);
+			spin_unlock_irqrestore(&d->lock, flags);
+			return BLK_STS_OK;
+		}
+		spin_unlock_irqrestore(&d->lock, flags);
 		for (int i = 0; i < nseg; i++)
-			dma_unmap_page(&d->pdev->dev, dma_addrs[i], lens[i],
+			dma_unmap_page(&d->pdev->dev, r->dma_addrs[i], r->lens[i],
 				       is_write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
-		break;
+		kfree(r);
+		if ((s64)tok == -16)
+			blk_mq_end_request(rq, BLK_STS_RESOURCE);
+		else
+			blk_mq_end_request(rq, BLK_STS_IOERR);
+		return BLK_STS_OK;
 	}
 	case REQ_OP_FLUSH:
 		rc = virtio_blk_flush_vol_inst(d->inst, v->id);
@@ -1101,9 +1232,9 @@ static struct evio_blk_vol *evio_blk_vol_create(struct evio_blk_dev *d, u32 id,
 	memset(&v->tag_set, 0, sizeof(v->tag_set));
 	v->tag_set.ops = &evio_blk_mq_ops;
 	v->tag_set.nr_hw_queues = 1;
-	v->tag_set.queue_depth = 16;
+	v->tag_set.queue_depth = 64;
 	v->tag_set.numa_node = NUMA_NO_NODE;
-	v->tag_set.flags = BLK_MQ_F_BLOCKING;
+	v->tag_set.flags = 0; /* queue_rq is non-blocking async */
 	v->tag_set.driver_data = d;
 	rc = blk_mq_alloc_tag_set(&v->tag_set);
 	if (rc)
@@ -1263,6 +1394,24 @@ static int evio_blk_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		rc = -ENODEV;
 		goto err_blk;
 	}
+	spin_lock_init(&d->lock);
+	INIT_LIST_HEAD(&d->inflight);
+	atomic_set(&d->inflight_count, 0);
+	atomic_set(&d->irq_seen, 0);
+	init_waitqueue_head(&d->done_wq);
+	d->stat_n = 0; d->stat_irq = 0; d->stat_max_inflight = 0; d->stat_max_batch = 0;
+	d->irq = pci_alloc_irq_vectors(pdev, 2, 2, PCI_IRQ_MSIX | PCI_IRQ_MSI);
+	if (d->irq > 0) {
+		if (d->irq > 1 && request_irq(pci_irq_vector(pdev, 1), evio_blk_irq, IRQF_SHARED, "evio-blk", d) == 0)
+			d->irq_registered = true;
+		else
+			pr_warn("evio-blk: request_irq(%d) failed, polling completion\n", d->irq);
+	} else {
+		pr_warn("evio-blk: no irq vectors rc=%d\n", d->irq);
+	}
+	d->complete_thread = kthread_run(evio_blk_complete_thread, d, "evio-blk-complete");
+	if (IS_ERR(d->complete_thread))
+		d->complete_thread = NULL;
 	d->inited = 1;
 	d->vols[0] = evio_blk_vol_create(d, 0, cap, false, bs);
 	if (!d->vols[0]) {
@@ -1299,6 +1448,23 @@ static void evio_blk_remove(struct pci_dev *pdev)
 	if (!d)
 		return;
 	d->inited = 0;
+	WRITE_ONCE(d->stop_thread, true);
+	if (d->complete_thread) {
+		kthread_stop(d->complete_thread);
+		d->complete_thread = NULL;
+	}
+	for (;;) {
+		evio_blk_reap(d);
+		if (atomic_read(&d->inflight_count) == 0)
+			break;
+		msleep(1);
+	}
+	if (d->irq_registered) {
+		free_irq(d->irq, d);
+		d->irq_registered = false;
+	}
+	if (d->irq > 0)
+		pci_free_irq_vectors(pdev);
 	if (evio_blk_active == d)
 		evio_blk_active = NULL;
 	for (i = 0; i < EVIO_BLK_MAX_VOLS; i++) {
