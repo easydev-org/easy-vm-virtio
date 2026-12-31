@@ -1716,14 +1716,17 @@ static netdev_tx_t evio_net_start_xmit(struct sk_buff *skb, struct net_device *n
 	 * synchronous tx_inst (notify + spin until reaped), so every packet paid a full round trip
 	 * and throughput collapsed to ~10k pps vs 90k+ for the native driver. */
 	rc = virtio_net_tx_post_inst(d->inst, skb->data, len);
+	if (rc == -16) {
+		/* TX pool full: stop the queue and tell the stack to requeue this skb (do NOT free
+		 * it). The poll thread calls netif_wake_queue once completions free slots. */
+		netif_stop_queue(ndev);
+		return NETDEV_TX_BUSY;
+	}
 	if (rc < 0) {
 		ndev->stats.tx_dropped++;
 		dev_kfree_skb(skb);
 		return NETDEV_TX_OK;
 	}
-	/* If the TX pool is full, stop the queue and let the completion poll restart it. */
-	if (rc == -16)
-		netif_stop_queue(ndev);
 	ndev->stats.tx_packets++;
 	ndev->stats.tx_bytes += skb->len;
 	dev_kfree_skb(skb);
