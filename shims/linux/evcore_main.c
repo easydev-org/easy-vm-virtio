@@ -2998,6 +2998,11 @@ struct evaux_dev {
 	struct hwrng rng;
 	int rng_registered;
 	struct input_dev *input;
+	/* Own virtio-input core instance (keyboard and tablet are two separate devices; the
+	 * core's legacy single-instance ABI keeps one DEFAULT_INST, so both shim devices using it
+	 * drained/acked the same queue — the second device's init overwrote DEFAULT_INST and the
+	 * first device's events were lost). */
+	int32_t input_inst;
 	struct task_struct *input_thread;
 	volatile int input_stop;
 	int input_opened;
@@ -3133,7 +3138,7 @@ static void evaux_input_drain(struct evaux_dev *d)
 	uint8_t ev[8];
 
 	for (;;) {
-		int rc = virtio_input_read(ev);
+		int rc = virtio_input_read_inst(d->input_inst, ev);
 		u16 ty, code;
 		u32 val;
 
@@ -3146,7 +3151,7 @@ static void evaux_input_drain(struct evaux_dev *d)
 		if (ty == 0x00 && code == 0x00)
 			input_sync(d->input);
 	}
-	(void)virtio_input_ack_irq();
+	(void)virtio_input_ack_irq_inst(d->input_inst);
 }
 
 static int evaux_input_thread(void *arg)
@@ -3704,6 +3709,7 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!d)
 		return -ENOMEM;
 	d->pdev = pdev;
+	d->input_inst = -1;
 	d->hctx.pdev = pdev;
 	d->did = pdev->device;
 	rc = pci_enable_device(pdev);
@@ -3750,13 +3756,17 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		ev_input_selftest(&d->hal, &bars, &t);
 		dev_info(&pdev->dev, "virtio-input selftest %s name=\"%s\"\n",
 			 t.pass ? "PASS" : "FAIL", t.name);
-		if (virtio_input_init_pci(&d->hal, &bars) != 0) {
+		d->input_inst = virtio_input_alloc_inst();
+		if (d->input_inst < 0 ||
+		    virtio_input_init_pci_inst(d->input_inst, &d->hal, &bars) != 0) {
 			rc = -ENODEV;
 			goto err_unmap;
 		}
 		d->input = input_allocate_device();
 		if (!d->input) {
-			virtio_input_shutdown();
+			virtio_input_shutdown_inst(d->input_inst);
+			virtio_input_free_inst(d->input_inst);
+			d->input_inst = -1;
 			rc = -ENOMEM;
 			goto err_unmap;
 		}
@@ -3766,14 +3776,14 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		d->input->id.vendor = 0x1af4;
 		d->input->id.product = 0x1052;
 		d->input->id.version = 1;
-		if (virtio_input_evbits(EV_KEY, evb) == 0) {
+		if (virtio_input_evbits_inst(d->input_inst, EV_KEY, evb) == 0) {
 			for (i = 0; i < 128 * 8; i++)
 				if (evb[i / 8] & (1 << (i % 8)))
 					__set_bit(i, d->input->keybit);
 		}
 		__set_bit(EV_KEY, d->input->evbit);
 		__set_bit(EV_SYN, d->input->evbit);
-		if (virtio_input_evbits(EV_REL, evb) == 0) {
+		if (virtio_input_evbits_inst(d->input_inst, EV_REL, evb) == 0) {
 			int any = 0;
 			for (i = 0; i < 128 * 8; i++)
 				if (evb[i / 8] & (1 << (i % 8))) {
@@ -3790,7 +3800,7 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			dev_warn(&pdev->dev, "input_register_device failed %d\n", rc);
 			input_free_device(d->input);
 			d->input = NULL;
-			virtio_input_shutdown();
+			virtio_input_shutdown_inst(d->input_inst);
 			goto err_unmap;
 		}
 		init_waitqueue_head(&d->input_wq);
@@ -3890,7 +3900,11 @@ static void evaux_remove(struct pci_dev *pdev)
 		d->input = NULL;
 	}
 	if (d->did == 0x1052)
-		virtio_input_shutdown();
+		if (d->input_inst >= 0) {
+			virtio_input_shutdown_inst(d->input_inst);
+			virtio_input_free_inst(d->input_inst);
+			d->input_inst = -1;
+		}
 #if defined(CONFIG_SND) && IS_ENABLED(CONFIG_SND_PCM)
 	if (d->did == 0x1059 && d->snd_card)
 		evsnd_free(d);

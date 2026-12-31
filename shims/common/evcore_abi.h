@@ -194,6 +194,7 @@ extern int32_t virtio_input_absinfo_inst(int32_t inst, uint8_t axis, uint32_t *o
 extern int32_t virtio_input_read_inst(int32_t inst, uint8_t *out);
 extern int32_t virtio_input_wait_inst(int32_t inst, uint8_t *out, uint32_t timeout_us);
 extern void virtio_input_shutdown_inst(int32_t inst);
+extern uint8_t virtio_input_ack_irq_inst(int32_t inst);
 extern int32_t virtio_input_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern int32_t virtio_input_init(const struct HalTable *hal, size_t base);
 extern uint64_t virtio_input_features(void);

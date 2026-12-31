@@ -219,8 +219,7 @@ impl InputState {
 /// Shims call this from their threaded IRQ handler after `virtio_input_read` has drained
 /// the used ring, so the level interrupt is deasserted before returning.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_input_ack_irq() -> u8 {
-    let inst = DEFAULT_INST;
+pub unsafe extern "C" fn virtio_input_ack_irq_inst(inst: i32) -> u8 {
     with_inst(inst, |d| {
         if let Some(t) = transport(&d.hal, &d.cfg) {
             t.ack_interrupt() as u8
@@ -229,6 +228,13 @@ pub unsafe extern "C" fn virtio_input_ack_irq() -> u8 {
         }
     })
     .unwrap_or(0)
+}
+
+/// C ABI: acknowledge the device interrupt for the default (legacy) instance.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_ack_irq() -> u8 {
+    let inst = DEFAULT_INST;
+    virtio_input_ack_irq_inst(inst)
 }
 
 fn with_inst<R>(inst: i32, f: impl FnOnce(&mut InputState) -> R) -> Option<R> {
