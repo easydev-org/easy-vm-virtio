@@ -144,19 +144,22 @@ extern void *memset(void *dst, int c, size_t n);
 
 /* ---- report buffer ---- */
 
+static void ev_com1_write(const char *p, size_t n);
+
 static void ev_log(void *ctx, u8 level, const u8 *msg, size_t len)
 {
 	(void)ctx;
+	(void)level;
 	char buf[256];
-	size_t n = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+	size_t n = len < sizeof(buf) - 2 ? len : sizeof(buf) - 2;
 
 	memcpy(buf, msg, n);
+	buf[n++] = '\n';
 	buf[n] = '\0';
-	(void)level;
-	(void)buf;
+	/* Emit through COM1 directly (the HAL log is used for EVBENCH lines and other
+	 * driver diagnostics before/around the EVCORE_REPORT section). */
+	ev_com1_write(buf, n);
 }
-
-static void ev_com1_write(const char *p, size_t n);
 
 static void ev_report(const char *fmt, ...)
 {

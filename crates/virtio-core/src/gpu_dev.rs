@@ -788,6 +788,8 @@ pub unsafe extern "C" fn virtio_gpu_bench(hal: *const crate::hal::HalTable, bars
         return -1;
     }
     let h = &*hal;
+    // The selftest path may have left the device initialised (some shims keep it alive).
+    virtio_gpu_shutdown();
     let rc = virtio_gpu_init_pci(hal, bars);
     if rc != 0 {
         let mut lb = crate::bench::LineBuf::new("gpu");

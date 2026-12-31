@@ -350,6 +350,7 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
                 cap, bs, feats, rn, wn, fl, rn2, String::from_utf8_lossy(&cmp[..23]));
             unsafe { virtio_core::blk_dev::virtio_blk_shutdown() };
             out.push(SelftestResult { name: "BLK", pass });
+            unsafe { virtio_core::blk_dev::virtio_blk_bench(hal, bars); }
         }
         virtio_core::device_id::RNG => {
             if !want("rng") { return out; }
@@ -368,6 +369,7 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
                 feats, n1, n2, a[0], a[1], a[2], a[3]);
             unsafe { virtio_core::rng_dev::virtio_rng_shutdown_inst(0) };
             out.push(SelftestResult { name: "RNG", pass });
+            unsafe { virtio_core::rng_dev::virtio_rng_bench(hal, bars); }
         }
         virtio_core::device_id::BALLOON => {
             if !want("balloon") { return out; }
@@ -430,6 +432,7 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
                 feats, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], link, tx, rx);
             unsafe { virtio_core::net_dev::virtio_net_shutdown_inst(0) };
             out.push(SelftestResult { name: "NET", pass: tx == 60 && rx >= 0 && mac.iter().any(|&b| b != 0) });
+            unsafe { virtio_core::net_dev::virtio_net_bench(hal, bars); }
         }
         virtio_core::device_id::EVIO_CHANNEL => {
             if !want("evio") { return out; }
@@ -527,6 +530,7 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
             eprintln!("evcore-redox: gpu feats=0x{:x} disp={}x{} fb={}x{} flush={}", feats, w, h, fw, fh, flush);
             let pass = disp == 0 && w > 0 && h > 0 && fb == 0 && flush == 0;
             out.push(SelftestResult { name: "GPU", pass });
+            unsafe { virtio_core::gpu_dev::virtio_gpu_bench(hal, bars); }
         }
         virtio_core::device_id::SND => {
             if !want("snd") { return out; }
@@ -571,6 +575,7 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
             eprintln!("evcore-redox: snd feats=0x{:x} streams={} setup={} start={} play={} stop={} release={}", feats, streams, setup, start, play, stop, release);
             let pass = found && setup == 0 && start == 0 && play == 0;
             out.push(SelftestResult { name: "SND", pass });
+            unsafe { virtio_core::snd_dev::virtio_snd_bench(hal, bars); }
         }
         virtio_core::device_id::CONSOLE => {
             if !want("serial") { return out; }
