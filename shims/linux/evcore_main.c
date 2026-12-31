@@ -978,6 +978,8 @@ static struct evio_blk_dev *evio_blk_active;
 
 /* Completion IRQ: the backend raises an interrupt when it posts used-ring entries.
  * Only wake the completion thread here (the IRQ may be shared). */
+static int evio_blk_reap(struct evio_blk_dev *d);
+
 static irqreturn_t evio_blk_irq(int irq, void *data)
 {
 	struct evio_blk_dev *d = data;
@@ -985,6 +987,8 @@ static irqreturn_t evio_blk_irq(int irq, void *data)
 	(void)irq;
 	atomic_inc(&d->irq_seen);
 	d->stat_irq++;
+	/* Wake the completion thread. (Reaping inside the IRQ handler was tried: it
+	 * serialises blk-mq again — maxinflight dropped to 2 — so keep hardirq minimal.) */
 	wake_up_interruptible(&d->done_wq);
 	return IRQ_HANDLED;
 }
@@ -1428,10 +1432,16 @@ static int evio_blk_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	d->stat_qrq = 0; d->stat_saw = 0;
 	d->irq = pci_alloc_irq_vectors(pdev, 2, 2, PCI_IRQ_MSIX | PCI_IRQ_MSI);
 	if (d->irq > 0) {
-		if (d->irq > 1 && request_irq(pci_irq_vector(pdev, 1), evio_blk_irq, IRQF_SHARED, "evio-blk", d) == 0)
-			d->irq_registered = true;
-		else
-			pr_warn("evio-blk: request_irq(%d) failed, polling completion\n", d->irq);
+		if (d->irq > 1) {
+			int v = pci_irq_vector(pdev, 1);
+			int irc = request_irq(v, evio_blk_irq, IRQF_SHARED, "evio-blk", d);
+			if (irc == 0) {
+				d->irq_registered = true;
+				pr_info("evio-blk: irq vector=%d registered\n", v);
+			} else {
+				pr_warn("evio-blk: request_irq(vec=%d) failed rc=%d, polling completion\n", v, irc);
+			}
+		}
 	} else {
 		pr_warn("evio-blk: no irq vectors rc=%d\n", d->irq);
 	}
