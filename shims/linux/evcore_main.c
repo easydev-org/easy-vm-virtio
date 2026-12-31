@@ -2892,30 +2892,42 @@ static ssize_t evio_vport_write(struct file *filp, const char __user *ubuf, size
 		kfree(kbuf);
 		return -EFAULT;
 	}
+	/* Post as many chunks as the TX slot ring accepts (up to 8) BEFORE polling for
+	 * completions: the core now has TX_SLOTS buffers per port and notifies the host on each
+	 * write, so the host can drain a whole burst in one notify pass. Polling only when the
+	 * ring is full (or after all data was posted) turns the old write->wait->write loop into
+	 * a pipelined burst. */
 	while (done < count) {
+		int posted = 0;
+
 		for (tries = 0; tries < 2000; tries++) {
-			virtio_serial_poll_port(port);
 			n = virtio_serial_write_port(port, kbuf + done, count - done);
 			if (n > 0) {
 				done += (size_t)n;
-				break;
+				posted++;
+				if (posted >= 8)
+					break;
+				continue;
 			}
-			if (n != -4) { /* -4 = tx in flight, retry */
-				kfree(kbuf);
-				return done ? (ssize_t)done : n;
+			if (n == -4) { /* all TX slots busy: poll and retry */
+				virtio_serial_poll_port(port);
+				if (posted > 0)
+					break;
+				udelay(20);
+				if (signal_pending(current)) {
+					kfree(kbuf);
+					return done ? (ssize_t)done : -ERESTARTSYS;
+				}
+				continue;
 			}
-			/* tx still in flight: spin briefly reaping the used ring (the host
-			 * completes synchronously on the notify) instead of sleeping. */
-			udelay(20);
-			if (signal_pending(current)) {
-				kfree(kbuf);
-				return done ? (ssize_t)done : -ERESTARTSYS;
-			}
+			kfree(kbuf);
+			return done ? (ssize_t)done : n;
 		}
 		if (tries == 2000) {
 			kfree(kbuf);
 			return done ? (ssize_t)done : -EAGAIN;
 		}
+		virtio_serial_poll_port(port);
 	}
 	kfree(kbuf);
 	*ppos += done;

@@ -65,6 +65,8 @@ impl Hal for HalPtr {
 const MAX_PORTS: usize = 4;
 const RX_BUF_LEN: usize = 4096;
 const TX_BUF_LEN: usize = 4096;
+/// Concurrent TX frames per port (batch doorbell).
+const TX_SLOTS: usize = 8;
 /// Descriptor pool slots (must be <= the queue size, which is 16).
 const RXQ_SLOTS: usize = 8;
 const CTRL_RX_SLOTS: usize = 8;
@@ -83,6 +85,11 @@ struct PortState {
     rx_avail_len: usize,
     tx_buf: Option<DmaBuf>,
     tx_inflight: bool,
+    /// Ring of TX buffers for batching (port write path): up to TX_SLOTS frames in flight.
+    tx_slots: [Option<DmaBuf>; TX_SLOTS],
+    tx_slot_busy: [bool; TX_SLOTS],
+    tx_slot_head: [u16; TX_SLOTS],
+    tx_next: usize,
 }
 
 impl PortState {
@@ -97,6 +104,10 @@ impl PortState {
             rx_avail_len: 0,
             tx_buf: None,
             tx_inflight: false,
+            tx_slots: [None; TX_SLOTS],
+            tx_slot_busy: [false; TX_SLOTS],
+            tx_slot_head: [u16::MAX; TX_SLOTS],
+            tx_next: 0,
         }
     }
 }
@@ -324,6 +335,11 @@ impl SerialDevice {
             if let Some(b) = unsafe { self.hal.dma_alloc(TX_BUF_LEN, 4096) } {
                 self.ports[idx].tx_buf = Some(b);
             }
+            for sl in 0..TX_SLOTS {
+                if let Some(b) = unsafe { self.hal.dma_alloc(TX_BUF_LEN, 4096) } {
+                    self.ports[idx].tx_slots[sl] = Some(b);
+                }
+            }
         }
         self.ports[idx].id = pid;
         for _ in 0..PORT_RX_POSTS {
@@ -449,9 +465,20 @@ impl SerialDevice {
                 unsafe { self.hal.dma_free(buf) };
             }
         }
-        if let Some(q) = self.port_tx[idx].as_mut() {
-            if let Some((id, _len)) = q.pop_used(&self.hal) {
-                q.free_chain(id as u16);
+        loop {
+            let got = self.port_tx[idx].as_mut().and_then(|q| q.pop_used(&self.hal));
+            let Some((id, _len)) = got else { break };
+            let head = id as u16;
+            if let Some(q) = self.port_tx[idx].as_mut() {
+                q.free_chain(head);
+            }
+            for sl in 0..TX_SLOTS {
+                if self.ports[idx].tx_slot_busy[sl] && self.ports[idx].tx_slot_head[sl] == head {
+                    self.ports[idx].tx_slot_busy[sl] = false;
+                    self.ports[idx].tx_slot_head[sl] = u16::MAX;
+                }
+            }
+            if !self.ports[idx].tx_slot_busy.iter().any(|b| *b) {
                 self.ports[idx].tx_inflight = false;
             }
         }
@@ -468,10 +495,19 @@ impl SerialDevice {
         if data.len() > TX_BUF_LEN {
             return -2;
         }
-        if self.ports[idx].tx_inflight {
-            return -4;
+        // Pick a free TX slot (ring of TX_SLOTS buffers) so a burst of writes can queue
+        // several frames before the host drains them (batch doorbell: the caller notifies
+        // once via virtio_serial_write_kick or on each write when no batching).
+        let mut slot = None;
+        for k in 0..TX_SLOTS {
+            let i = (self.ports[idx].tx_next + k) % TX_SLOTS;
+            if !self.ports[idx].tx_slot_busy[i] {
+                slot = Some(i);
+                break;
+            }
         }
-        let Some(buf) = self.ports[idx].tx_buf else { return -5 };
+        let Some(sl) = slot else { return -4; };
+        let Some(buf) = self.ports[idx].tx_slots[sl] else { return -5 };
         unsafe {
             core::ptr::copy_nonoverlapping(data.as_ptr(), buf.virt, data.len());
             self.hal.dma_sync_for_device(&buf);
@@ -480,6 +516,9 @@ impl SerialDevice {
         let Some(head) = q.alloc_desc() else { return -6 };
         q.set_desc(head, buf.dma, data.len() as u32, 0, u16::MAX);
         unsafe { q.publish(&self.hal, head) };
+        self.ports[idx].tx_slot_busy[sl] = true;
+        self.ports[idx].tx_slot_head[sl] = head;
+        self.ports[idx].tx_next = (sl + 1) % TX_SLOTS;
         self.ports[idx].tx_inflight = true;
         self.ring(serial::port_txq(port));
         data.len() as i32
