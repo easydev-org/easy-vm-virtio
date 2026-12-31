@@ -2284,10 +2284,10 @@ static int evio_gpu_thread(void *arg)
 {
 	struct evio_gpu_dev *g = arg;
 
-	msleep(20);
+	msleep(4);
 	while (!kthread_should_stop() && !g->stop) {
 		evio_gpu_flush_dirty(g);
-		msleep(16);
+		msleep(4);
 	}
 	return 0;
 }
@@ -2807,49 +2807,42 @@ static irqreturn_t evaux_input_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static void evaux_input_drain(struct evaux_dev *d)
+{
+	uint8_t ev[8];
+
+	for (;;) {
+		int rc = virtio_input_read(ev);
+		u16 ty, code;
+		u32 val;
+
+		if (rc != 1)
+			break;
+		ty = ev[0] | (ev[1] << 8);
+		code = ev[2] | (ev[3] << 8);
+		val = ev[4] | (ev[5] << 8) | (ev[6] << 16) | (ev[7] << 24);
+		input_event(d->input, ty, code, (int)val);
+		if (ty == 0x00 && code == 0x00)
+			input_sync(d->input);
+	}
+	(void)virtio_input_ack_irq();
+}
+
 static int evaux_input_thread(void *arg)
 {
 	struct evaux_dev *d = arg;
-	uint8_t ev[8];
 
 	while (!d->input_stop) {
-		bool any = false;
-
-		/* Clear the pending flag BEFORE draining: an IRQ arriving during the drain
-		 * sets it again and is therefore never lost (the old code compared a
-		 * "seen" counter read just before sleeping, which raced with an IRQ that
-		 * fired between the last drain and the counter read -> 10ms sleeps). */
-		d->input_irq_pending = 0;
-		for (;;) {
-			int rc = virtio_input_read(ev);
-
-			if (rc != 1)
-				break;
-			any = true;
-			{
-				u16 ty = ev[0] | (ev[1] << 8);
-				u16 code = ev[2] | (ev[3] << 8);
-				u32 val = ev[4] | (ev[5] << 8) | (ev[6] << 16) | (ev[7] << 24);
-
-				input_event(d->input, ty, code, (int)val);
-				/* Only emit SYN when the device itself sent SYN_REPORT. */
-				if (ty == 0x00 && code == 0x00)
-					input_sync(d->input);
-			}
-		}
-		if (any) {
-			/* Acknowledge the level interrupt after draining the queue. */
-			(void)virtio_input_ack_irq();
-			continue;
-		}
+		evaux_input_drain(d);
 		if (!d->input_irq_registered) {
 			usleep_range_state(100, 300, TASK_INTERRUPTIBLE);
 			continue;
 		}
-		/* Sleep until the input IRQ sets input_irq_pending; 10ms timeout is a safety net. */
+		/* Sleep until an IRQ or the 10ms safety timeout; drain first at loop top. */
 		wait_event_interruptible_timeout(d->input_wq,
 			d->input_stop || d->input_irq_pending,
 			msecs_to_jiffies(10));
+		d->input_irq_pending = 0;
 	}
 	return 0;
 }
