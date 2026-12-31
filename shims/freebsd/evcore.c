@@ -128,6 +128,7 @@ struct evcore_softc {
 	int balloon_mode;
 	int net_mode;
 	int input_mode;
+	int32_t input_inst;
 	int gpu_mode;
 	struct evio_gpu_state gpu;
 	int snd_mode;
@@ -500,7 +501,7 @@ evcore_input_thread(void *arg)
 	uint8_t ev[8];
 
 	while (!sc->input_stop) {
-		int n = virtio_input_read(ev);
+		int n = virtio_input_read_inst(sc->input_inst, ev);
 		if (n == 1) {
 			uint16_t ty = ev[0] | (ev[1] << 8);
 			uint16_t code = ev[2] | (ev[3] << 8);
@@ -2316,26 +2317,28 @@ evcore_attach(device_t dev)
 		device_printf(dev, "input name=\"%s\" has_key=%d feats=0x%jx\n",
 		    t.name, t.has_key, (uintmax_t)t.feats);
 		device_printf(dev, t.pass ? "INPUT_TEST PASS\n" : "INPUT_TEST FAIL\n");
-		if (virtio_input_init_pci(&sc->hal, &bars) == 0) {
+		sc->input_inst = virtio_input_alloc_inst();
+		if (sc->input_inst >= 0 &&
+		    virtio_input_init_pci_inst(sc->input_inst, &sc->hal, &bars) == 0) {
 			sc->evdev = evdev_alloc();
 			if (sc->evdev != NULL) {
 				uint8_t evb[128];
 				int i;
 				char nm[80];
 
-				virtio_input_name((uint8_t *)nm, sizeof(nm));
+				virtio_input_name_inst(sc->input_inst, (uint8_t *)nm, sizeof(nm));
 				nm[sizeof(nm) - 1] = 0;
 				evdev_set_name(sc->evdev, nm[0] ? nm : "Easy Hypervisor virtio-input");
 				evdev_set_id(sc->evdev, 0x1af4, 0x1052, 1, 0);
 				evdev_set_phys(sc->evdev, "evcore/input0");
 				evdev_support_event(sc->evdev, EV_SYN);
 				evdev_support_event(sc->evdev, EV_KEY);
-				if (virtio_input_evbits(EV_KEY, evb) == 0) {
+				if (virtio_input_evbits_inst(sc->input_inst, EV_KEY, evb) == 0) {
 					for (i = 0; i < 128 * 8 && i < KEY_CNT; i++)
 						if (evb[i / 8] & (1 << (i % 8)))
 							evdev_support_key(sc->evdev, i);
 				}
-				if (virtio_input_evbits(EV_REL, evb) == 0) {
+				if (virtio_input_evbits_inst(sc->input_inst, EV_REL, evb) == 0) {
 					int any = 0;
 					for (i = 0; i < 128 * 8 && i < REL_CNT; i++)
 						if (evb[i / 8] & (1 << (i % 8))) {
@@ -2355,10 +2358,14 @@ evcore_attach(device_t dev)
 				} else {
 					evdev_free(sc->evdev);
 					sc->evdev = NULL;
-					virtio_input_shutdown();
+					virtio_input_shutdown_inst(sc->input_inst);
+					virtio_input_free_inst(sc->input_inst);
+					sc->input_inst = -1;
 				}
 			} else {
-				virtio_input_shutdown();
+				virtio_input_shutdown_inst(sc->input_inst);
+				virtio_input_free_inst(sc->input_inst);
+				sc->input_inst = -1;
 			}
 		}
 		if (!sc->input_mode)

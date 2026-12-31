@@ -109,6 +109,7 @@ struct evcore_softc {
 	int balloon_mode;
 	int net_mode;
 	int input_mode;
+	int32_t input_inst;
 	int gpu_mode;
 	int snd_mode;
 	int evio_mode;
@@ -1853,7 +1854,9 @@ evcore_input_attach(struct evcore_softc *sc)
 	kbd = config_found_sm(&sc->sc_dev, &a, wskbddevprint, evcore_wskbd_submatch);
 	if (kbd == NULL) {
 		printf("evcore: config_found(wskbd) failed\n");
-		virtio_input_shutdown();
+		virtio_input_shutdown_inst(sc->input_inst);
+		virtio_input_free_inst(sc->input_inst);
+		sc->input_inst = -1;
 		sc->input_mode = 0;
 		return;
 	}
@@ -1874,7 +1877,9 @@ evcore_input_start(void *arg)
 	if (kthread_create(evcore_input_thread, sc, &sc->input_proc, "evinput") != 0) {
 		printf("evcore: kthread_create(evinput) failed\n");
 		sc->wskbd = NULL;
-		virtio_input_shutdown();
+		virtio_input_shutdown_inst(sc->input_inst);
+		virtio_input_free_inst(sc->input_inst);
+		sc->input_inst = -1;
 		sc->input_mode = 0;
 		return;
 	}
@@ -1887,7 +1892,7 @@ evcore_input_thread(void *arg)
 	uint8_t ev[8];
 
 	while (!sc->input_stop) {
-		int n = virtio_input_read(ev);
+		int n = virtio_input_read_inst(sc->input_inst, ev);
 		if (n == 1) {
 			uint16_t ty = (uint16_t)(ev[0] | (ev[1] << 8));
 			uint16_t code = (uint16_t)(ev[2] | (ev[3] << 8));
@@ -2611,7 +2616,9 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		printf("evcore: input name=\"%s\" has_key=%d feats=0x%llx\n",
 		    t.name, t.has_key, (unsigned long long)t.feats);
 		printf(t.pass ? "evcore: INPUT_TEST PASS\n" : "evcore: INPUT_TEST FAIL\n");
-		if (virtio_input_init_pci(&sc->hal, &bars) == 0) {
+		sc->input_inst = virtio_input_alloc_inst();
+		if (sc->input_inst >= 0 &&
+		    virtio_input_init_pci_inst(sc->input_inst, &sc->hal, &bars) == 0) {
 			sc->input_mode = 1;
 			evcore_input_attach(sc);
 			if (sc->input_mode)
