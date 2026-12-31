@@ -1102,6 +1102,11 @@ fn evrp_start() -> bool {
         proc_kill: Some(ops_proc_kill),
         shutdown: Some(ops_shutdown),
         set_display: None,
+        gpu_fps: None,
+        display_add: None,
+        display_remove: None,
+        snd_params: None,
+        input_rate: None,
     };
     *EVRP_OPS.lock().unwrap() = Some(OpsBox(table));
     // virtio_serial_init_pci stored a COPY of `hal` inside the Rust device, so

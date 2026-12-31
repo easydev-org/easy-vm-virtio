@@ -1109,7 +1109,7 @@ static int32_t d_ctrl_port(uint32_t port, const uint8_t *mac, uint8_t add)
 struct FileOpsTable sRpcOps = {
 	nullptr,
 	d_read_file, d_write_file, d_stat_file, d_list_dir, d_delete_file,
-	d_proc_spawn, d_proc_poll, d_proc_kill, d_shutdown, d_set_display,
+	d_proc_spawn, d_proc_poll, d_proc_kill, d_shutdown, d_set_display, nullptr, nullptr, nullptr, nullptr, nullptr,
 };
 
 static void evcore_rpc_thread(void *arg, wait_result_t)

@@ -553,6 +553,11 @@ static struct FileOpsTable sRpcOps = {
 	.proc_kill = ops_proc_kill,
 	.shutdown = ops_shutdown,
 	.set_display = NULL,
+	.gpu_fps = NULL,
+	.display_add = NULL,
+	.display_remove = NULL,
+	.snd_params = NULL,
+	.input_rate = NULL,
 };
 
 static struct BarMap sSerialBars;

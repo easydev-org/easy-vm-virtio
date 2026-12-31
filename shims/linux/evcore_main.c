@@ -55,6 +55,8 @@
 #include <linux/input.h>
 #include <linux/input-event-codes.h>
 #include <linux/fb.h>
+#include <linux/miscdevice.h>
+#include <linux/uaccess.h>
 #if defined(CONFIG_SND) && IS_ENABLED(CONFIG_SND_PCM)
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -137,6 +139,8 @@ static u32 evio_snd_ch_req;     /* channels; 0 = unrestricted */
 static u32 evio_input_rate_hz;  /* Hz; 0 = default (10 ms poll / IRQ-driven) */
 
 static struct evcore_dev *evcore_dev;
+static void evio_vport_init_devs(void);
+static void evio_vport_remove_devs(void);
 static struct evcore_job evcore_jobs[EVCORE_MAX_JOBS];
 static DEFINE_MUTEX(evcore_jobs_lock);
 static volatile int evcore_shutdown_mode = -1;
@@ -2728,6 +2732,7 @@ static int evcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		dev_err(&pdev->dev, "virtio_rpc_init failed rc=%d\n", rc);
 		goto err_unmap;
 	}
+	evio_vport_init_devs();
 	sc->running = 1;
 	sc->thread = kthread_create_on_node(evcore_thread, sc, NUMA_NO_NODE, "evcore");
 	if (IS_ERR(sc->thread)) {
@@ -2769,6 +2774,7 @@ static void evcore_remove(struct pci_dev *pdev)
 		kthread_stop(sc->thread);
 		sc->thread = NULL;
 	}
+	evio_vport_remove_devs();
 	if (sc->port > 0)
 		virtio_serial_shutdown();
 	for (i = 0; i < EVCORE_BARS; i++) {
@@ -2787,6 +2793,156 @@ static void evcore_remove(struct pci_dev *pdev)
 	kfree(sc);
 }
 
+
+/* ---- /dev/vport0pN: expose the virtio-serial ports of the evcore (1af4:1043) device ----
+ * The native virtio_console driver names its char devices /dev/vport<device>p<port>; evio keeps
+ * that convention (device 0 = the evcore serial function) so userspace can read/write the ports
+ * exactly like the native driver's nodes. Data path = virtio_serial_{read,write}_port(). */
+#define EVIO_VPORT_MAX 4
+struct evio_vport {
+	struct miscdevice misc;
+	u32 port;
+};
+static struct evio_vport evio_vport_devs[EVIO_VPORT_MAX];
+static int evio_vport_registered[EVIO_VPORT_MAX];
+static void evio_vport_init_devs(void);
+static void evio_vport_remove_devs(void);
+
+static ssize_t evio_vport_read(struct file *filp, char __user *ubuf, size_t count, loff_t *ppos)
+{
+	struct evio_vport *v = container_of(filp->private_data, struct evio_vport, misc);
+	u32 port = v->port;
+	u8 *kbuf;
+	int n, tries;
+
+	if (!count || count > 4096)
+		count = count ? 4096 : 1;
+	kbuf = kmalloc(count, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+	for (tries = 0; tries < 2000; tries++) {
+		virtio_serial_poll_port(port);
+		n = virtio_serial_read_port(port, kbuf, count);
+		if (n > 0) {
+			if (copy_to_user(ubuf, kbuf, (size_t)n)) {
+				kfree(kbuf);
+				return -EFAULT;
+			}
+			kfree(kbuf);
+			*ppos += n;
+			return n;
+		}
+		if (filp->f_flags & O_NONBLOCK) {
+			kfree(kbuf);
+			return -EAGAIN;
+		}
+		usleep_range_state(500, 1000, TASK_INTERRUPTIBLE);
+		if (signal_pending(current)) {
+			kfree(kbuf);
+			return -ERESTARTSYS;
+		}
+	}
+	kfree(kbuf);
+	return 0;
+}
+
+static ssize_t evio_vport_write(struct file *filp, const char __user *ubuf, size_t count, loff_t *ppos)
+{
+	struct evio_vport *v = container_of(filp->private_data, struct evio_vport, misc);
+	u32 port = v->port;
+	u8 *kbuf;
+	int n, tries;
+	size_t done = 0;
+
+	if (!count)
+		return 0;
+	if (count > 4096)
+		count = 4096;
+	kbuf = kmalloc(count, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+	if (copy_from_user(kbuf, ubuf, count)) {
+		kfree(kbuf);
+		return -EFAULT;
+	}
+	while (done < count) {
+		for (tries = 0; tries < 2000; tries++) {
+			virtio_serial_poll_port(port);
+			n = virtio_serial_write_port(port, kbuf + done, count - done);
+			if (n > 0) {
+				done += (size_t)n;
+				break;
+			}
+			if (n != -4) { /* -4 = tx in flight, retry */
+				kfree(kbuf);
+				return done ? (ssize_t)done : n;
+			}
+			/* tx still in flight: spin briefly reaping the used ring (the host
+			 * completes synchronously on the notify) instead of sleeping. */
+			udelay(20);
+			if (signal_pending(current)) {
+				kfree(kbuf);
+				return done ? (ssize_t)done : -ERESTARTSYS;
+			}
+		}
+		if (tries == 2000) {
+			kfree(kbuf);
+			return done ? (ssize_t)done : -EAGAIN;
+		}
+	}
+	kfree(kbuf);
+	*ppos += done;
+	return done;
+}
+
+static int evio_vport_open(struct inode *inode, struct file *filp)
+{
+	struct evio_vport *v = container_of(filp->private_data, struct evio_vport, misc);
+	u32 port = v->port;
+
+	virtio_serial_poll_port(port);
+	if (!virtio_serial_port_open(port))
+		return -ENODEV;
+	return 0;
+}
+
+static const struct file_operations evio_vport_fops = {
+	.owner = THIS_MODULE,
+	.open = evio_vport_open,
+	.read = evio_vport_read,
+	.write = evio_vport_write,
+};
+
+static void evio_vport_init_devs(void)
+{
+	static const char *names[EVIO_VPORT_MAX] = {
+		"vport0p0", "vport0p1", "vport0p2", "vport0p3",
+	};
+	int i;
+
+	for (i = 0; i < EVIO_VPORT_MAX; i++) {
+		if (evio_vport_registered[i])
+			continue;
+		evio_vport_devs[i].port = (u32)i;
+		evio_vport_devs[i].misc.minor = MISC_DYNAMIC_MINOR;
+		evio_vport_devs[i].misc.name = names[i];
+		evio_vport_devs[i].misc.fops = &evio_vport_fops;
+		if (misc_register(&evio_vport_devs[i].misc) == 0)
+			evio_vport_registered[i] = 1;
+	}
+}
+
+static void evio_vport_remove_devs(void)
+{
+	int i;
+
+	for (i = 0; i < EVIO_VPORT_MAX; i++) {
+		if (evio_vport_registered[i]) {
+			misc_deregister(&evio_vport_devs[i].misc);
+			evio_vport_registered[i] = 0;
+		}
+	}
+}
 
 /* ---- auxiliary virtio devices: rng (hwrng), input (evdev), balloon, gpu, snd ---- */
 

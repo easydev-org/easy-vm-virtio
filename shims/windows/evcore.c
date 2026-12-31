@@ -1875,7 +1875,7 @@ static int32_t w_ctrl_port(uint32_t port, const uint8_t *mac, uint8_t add)
 static struct FileOpsTable sEvrpOps = {
 	NULL,
 	w_read_file, w_write_file, w_stat_file, w_list_dir, w_delete_file,
-	w_proc_spawn, w_proc_poll, w_proc_kill, w_shutdown, w_set_display,
+	w_proc_spawn, w_proc_poll, w_proc_kill, w_shutdown, w_set_display, NULL, NULL, NULL, NULL, NULL,
 };
 
 static int sEvrpStarted = 0;

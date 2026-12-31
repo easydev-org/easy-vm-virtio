@@ -124,6 +124,10 @@ pub struct SerialDevice {
     ports: [PortState; MAX_PORTS],
     active_port: u32,
     active_ready: bool,
+    /// Cached notify MMIO addresses per queue (avoids re-probing the PCI capability list on
+    /// every write/notify — a per-I/O VM-exit storm).
+    notify_addr: [usize; 8],
+    use_cached_notify: bool,
 }
 
 static IN_USE: AtomicBool = AtomicBool::new(false);
@@ -146,6 +150,8 @@ impl SerialDevice {
             ports: [PortState::new(), PortState::new(), PortState::new(), PortState::new()],
             active_port: 0,
             active_ready: false,
+            notify_addr: [0; 8],
+            use_cached_notify: false,
         }
     }
 
@@ -157,6 +163,16 @@ impl SerialDevice {
             TransportCfg::Pci { bars } => {
                 DevTransport::Pci(unsafe { VirtioPci::probe(&self.hal, bars).unwrap() })
             }
+        }
+    }
+
+    /// Ring the doorbell for queue `q` via the cached MMIO address when available.
+    fn ring(&self, q: u16) {
+        let a = self.notify_addr[q as usize % 8];
+        if self.use_cached_notify && a != 0 {
+            unsafe { self.hal.raw(a, q) };
+        } else {
+            self.transport().notify(q);
         }
     }
 
@@ -201,6 +217,21 @@ impl SerialDevice {
             t.driver_ok();
             (q0, q1, q2, q3)
         };
+        {
+            let mut addrs = [0usize; 8];
+            let mut any = false;
+            {
+                let t = self.transport();
+                for q in 0..8usize {
+                    if let Some(a) = t.notify_addr(q as u16) {
+                        addrs[q] = a;
+                        any = true;
+                    }
+                }
+            }
+            self.notify_addr = addrs;
+            self.use_cached_notify = any;
+        }
         self.ctrl_rx = Some(q0);
         self.ctrl_tx = Some(q1);
         self.port_rx[0] = Some(q2);
@@ -208,8 +239,8 @@ impl SerialDevice {
         self.ports[0].id = 0;
         // Notify again now that DRIVER_OK is set, then post receive buffers and announce
         // DEVICE_READY.
-        self.transport().notify(serial::CONTROL_RXQ);
-        self.transport().notify(serial::port_rxq(0));
+        self.ring(serial::CONTROL_RXQ);
+        self.ring(serial::port_rxq(0));
         for _ in 0..CTRL_RX_SLOTS {
             self.post_ctrl_rx();
         }
@@ -230,7 +261,7 @@ impl SerialDevice {
         unsafe { q.publish(&self.hal, head) };
         self.ctrl_rx_pending = true;
         if self.driver_ok() {
-            self.transport().notify(serial::CONTROL_RXQ);
+            self.ring(serial::CONTROL_RXQ);
         }
     }
 
@@ -245,7 +276,7 @@ impl SerialDevice {
         unsafe { q.publish(&self.hal, head) };
         self.ports[idx].rx_pending = true;
         if self.driver_ok() {
-            self.transport().notify(serial::port_rxq(port));
+            self.ring(serial::port_rxq(port));
         }
     }
 
@@ -270,7 +301,7 @@ impl SerialDevice {
         q.set_desc(head, buf.dma, enc.len() as u32, 0, u16::MAX);
         unsafe { q.publish(&self.hal, head) };
         self.ctrl_tx_inflight = true;
-        self.transport().notify(serial::CONTROL_TXQ);
+        self.ring(serial::CONTROL_TXQ);
     }
 
     fn setup_port(&mut self, pid: u32) -> bool {
@@ -450,7 +481,7 @@ impl SerialDevice {
         q.set_desc(head, buf.dma, data.len() as u32, 0, u16::MAX);
         unsafe { q.publish(&self.hal, head) };
         self.ports[idx].tx_inflight = true;
-        self.transport().notify(serial::port_txq(port));
+        self.ring(serial::port_txq(port));
         data.len() as i32
     }
 

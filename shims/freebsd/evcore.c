@@ -1211,6 +1211,11 @@ static struct FileOpsTable evcore_ops = {
 	.proc_poll = ops_proc_poll,
 	.proc_kill = ops_proc_kill,
 	.shutdown = ops_shutdown,
+	.gpu_fps = NULL,
+	.display_add = NULL,
+	.display_remove = NULL,
+	.snd_params = NULL,
+	.input_rate = NULL,
 };
 
 

@@ -1172,6 +1172,11 @@ static struct FileOpsTable evcore_ops = {
 	.proc_kill = ops_proc_kill,
 	.shutdown = ops_shutdown,
 	.set_display = NULL,
+	.gpu_fps = NULL,
+	.display_add = NULL,
+	.display_remove = NULL,
+	.snd_params = NULL,
+	.input_rate = NULL,
 };
 
 /* ---- real virtio-blk block device (cb_ops, major/minor nodes) ---- */
