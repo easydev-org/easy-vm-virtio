@@ -201,10 +201,36 @@ impl RngState {
         self.descs.iter().filter(|d| **d != u16::MAX).count() as i32
     }
 
+    /// Submit up to the whole pool without ringing the doorbell (caller rings once).
+    fn fill_pool(&mut self, max: usize) -> usize {
+        let mut n = 0usize;
+        while n < max {
+            let mut slot = None;
+            for i in 0..RNG_POOL {
+                if self.descs[i] == u16::MAX && self.lens[i] == 0 { slot = Some(i); break; }
+            }
+            let Some(i) = slot else { break; };
+            let Some(b) = self.bufs[i] else { break; };
+            let Some(head) = self.queue.as_mut().and_then(|q| q.alloc_desc()) else { break };
+            if let Some(q) = self.queue.as_mut() {
+                q.set_desc(head, b.dma, MAX_REQUEST as u32, DESC_F_WRITE, u16::MAX);
+                unsafe { q.publish(&self.hal, head) };
+            }
+            self.descs[i] = head;
+            n += 1;
+        }
+        if n > 0 { self.ring(0); }
+        n
+    }
+
     fn read(&mut self, out: &mut [u8]) -> i32 {
         // Use any outstanding completion first, otherwise post a fresh request.
+        self.reap();
         if self.ready > 0 {
             let n = self.poll(out);
+            // Keep the pool topped up so the next read() finds a completed request
+            // immediately (hwrng reads 32-byte chunks; a full pool hides the round trip).
+            let _ = self.fill_pool(RNG_POOL);
             if n > 0 {
                 return n;
             }
@@ -225,6 +251,9 @@ impl RngState {
         unsafe { q.publish(&self.hal, head) };
         self.ring(0);
         self.descs[i] = head;
+        // Parallel prefill: park requests for the rest of the pool so subsequent reads
+        // complete without another round trip.
+        let _ = self.fill_pool(RNG_POOL - 1);
 
         let t_start = self.hal.now_us();
         let mut spins = 0u32;
@@ -253,7 +282,11 @@ impl RngState {
             if spins > 5_000_000 || self.hal.now_us().saturating_sub(t_start) > 3_000_000 {
                 return -5; // EIO timeout
             }
-            self.hal.delay_us(50);
+            if spins > 2000 {
+                self.hal.delay_us(50);
+            } else {
+                core::hint::spin_loop();
+            }
         }
     }
 }
