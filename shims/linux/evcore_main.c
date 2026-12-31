@@ -54,6 +54,7 @@
 #include <linux/mm.h>
 #include <linux/input.h>
 #include <linux/input-event-codes.h>
+#include <linux/fb.h>
 #if defined(CONFIG_SND) && IS_ENABLED(CONFIG_SND_PCM)
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -97,6 +98,7 @@ struct evio_gpu_dev {
 	struct mutex lock;
 	uint32_t flushes;
 	uint32_t dirty_bands;
+	struct fb_info *fb_info;
 };
 
 /* Per-device HAL context used for the block/net drivers (they do not write to evcore_dev). */
@@ -2290,6 +2292,91 @@ static int evio_gpu_thread(void *arg)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_FB) && IS_ENABLED(CONFIG_FB_DEVICE)
+/* fbdev front-end for the evio-gpu framebuffer so /dev/fb0 + mmap works exactly like the
+ * native virtio_gpu DRM fbdev. The pixels live in the virtio-gpu DMA framebuffer returned by
+ * virtio_gpu_framebuffer(); evio_gpu_thread watches dirty bands and flushes them to the host. */
+static int evio_fb_mmap(struct fb_info *info, struct vm_area_struct *vma)
+{
+	unsigned long len = vma->vm_end - vma->vm_start;
+	unsigned long size = (unsigned long)info->screen_size;
+
+	if (len > size)
+		return -EINVAL;
+	return remap_pfn_range(vma, vma->vm_start,
+			       virt_to_phys((void *)info->screen_buffer) >> PAGE_SHIFT,
+			       len, vma->vm_page_prot);
+}
+
+static const struct fb_ops evio_fb_ops = {
+	.owner = THIS_MODULE,
+	.fb_fillrect = sys_fillrect,
+	.fb_copyarea = sys_copyarea,
+	.fb_imageblit = sys_imageblit,
+	.fb_mmap = evio_fb_mmap,
+};
+
+static int evio_gpu_fbdev_init(struct evio_gpu_dev *g, struct device *dev)
+{
+	struct fb_info *info;
+	u8 *fb = virtio_gpu_framebuffer();
+	int rc;
+
+	if (!fb || !g->width || !g->height || !g->stride)
+		return -ENODEV;
+	info = framebuffer_alloc(0, dev);
+	if (!info)
+		return -ENOMEM;
+	strscpy(info->fix.id, "eviogpufb", sizeof(info->fix.id));
+	info->fix.smem_start = virt_to_phys(fb);
+	info->fix.smem_len = g->stride * g->height;
+	info->fix.type = FB_TYPE_PACKED_PIXELS;
+	info->fix.visual = FB_VISUAL_TRUECOLOR;
+	info->fix.line_length = g->stride;
+	info->fix.accel = FB_ACCEL_NONE;
+	info->var.xres = g->width;
+	info->var.yres = g->height;
+	info->var.xres_virtual = g->width;
+	info->var.yres_virtual = g->height;
+	info->var.bits_per_pixel = 32;
+	info->var.red.offset = 16; info->var.red.length = 8;
+	info->var.green.offset = 8; info->var.green.length = 8;
+	info->var.blue.offset = 0; info->var.blue.length = 8;
+	info->var.transp.offset = 24; info->var.transp.length = 8;
+	info->screen_buffer = fb;
+	info->screen_size = info->fix.smem_len;
+	info->fbops = &evio_fb_ops;
+	info->flags = FBINFO_VIRTFB;
+	info->par = g;
+	rc = fb_alloc_cmap(&info->cmap, 256, 0);
+	if (rc) {
+		framebuffer_release(info);
+		return rc;
+	}
+	rc = register_framebuffer(info);
+	if (rc) {
+		fb_dealloc_cmap(&info->cmap);
+		framebuffer_release(info);
+		return rc;
+	}
+	g->fb_info = info;
+	return 0;
+}
+
+static void evio_gpu_fbdev_fini(struct evio_gpu_dev *g)
+{
+	if (!g->fb_info)
+		return;
+	unregister_framebuffer(g->fb_info);
+	fb_dealloc_cmap(&g->fb_info->cmap);
+	framebuffer_release(g->fb_info);
+	g->fb_info = NULL;
+}
+#else
+static int evio_gpu_fbdev_init(struct evio_gpu_dev *g, struct device *dev) { return 0; }
+static void evio_gpu_fbdev_fini(struct evio_gpu_dev *g) {}
+#endif
+
 static int evio_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct evio_gpu_dev *g;
@@ -2373,11 +2460,14 @@ static int evio_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	wake_up_process(g->thread);
 	dev_set_drvdata(&pdev->dev, g);
 	evio_gpu_global = g;
+	rc = evio_gpu_fbdev_init(g, &pdev->dev);
+	if (rc)
+		dev_warn(&pdev->dev, "evio-gpu: fbdev registration failed rc=%d\n", rc);
+	else
+		dev_info(&pdev->dev, "evio-gpu: /dev/fb0 registered\n");
 	dev_info(&pdev->dev,
 		 "evio-gpu: framebuffer %ux%u stride=%u bands=%u\n",
 		 g->width, g->height, g->stride, g->band_count);
-	/* bench: temporarily take over the GPU? bench init/shutdown resets the device; skip after
-	 * probe keep-alive, run before starting the flush thread instead. */
 	return 0;
 
 err_fb:
@@ -2401,6 +2491,7 @@ static void evio_gpu_remove(struct pci_dev *pdev)
 		return;
 	if (evio_gpu_global == g)
 		evio_gpu_global = NULL;
+	evio_gpu_fbdev_fini(g);
 	if (g->thread) {
 		g->stop = 1;
 		kthread_stop(g->thread);
@@ -2710,10 +2801,16 @@ static int evaux_input_thread(void *arg)
 			u32 val = ev[4] | (ev[5] << 8) | (ev[6] << 16) | (ev[7] << 24);
 
 			input_event(d->input, ty, code, (int)val);
-			input_sync(d->input);
-		} else {
-			msleep(5);
+			/* Only emit SYN once the device actually sent SYN (the evio input
+			 * driver is event-by-event; events are already complete units from
+			 * the host, and the core emits the SYN_REPORT event as its own
+			 * event). Previously every event got an extra SYN, doubling events
+			 * and making consumers see pairs. */
+			if (ty == 0x00 && code == 0x00)
+				input_sync(d->input);
+			continue; /* keep draining while buffers are ready */
 		}
+		usleep_range_state(100, 300, TASK_INTERRUPTIBLE);
 	}
 	return 0;
 }

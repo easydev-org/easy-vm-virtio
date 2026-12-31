@@ -32,6 +32,11 @@ struct InputState {
     bufs: [Option<DmaBuf>; EV_POOL],
     posted: [bool; EV_POOL],
     descs: [u16; EV_POOL],
+    /// Events decoded from a completed buffer that did not fit the caller's single-event out
+    /// slot. `pop_event` returns them one per call before reaping the next buffer.
+    spool: [Option<Event>; EV_BUF_LEN / EVENT_LEN],
+    spool_head: u8,
+    spool_len: u8,
 }
 
 /// Maximum number of simultaneously initialised virtio-input instances.
@@ -128,6 +133,16 @@ impl InputState {
 
     /// Pop one event from a completed buffer. Returns 1 if an event was written, 0 if none.
     fn pop_event(&mut self, out: &mut Event) -> i32 {
+        // Drain events already decoded from a previous buffer first.
+        if self.spool_len > 0 {
+            if let Some(ev) = self.spool[self.spool_head as usize].take() {
+                *out = ev;
+                self.spool_head = (self.spool_head + 1) % (EV_BUF_LEN / EVENT_LEN) as u8;
+                self.spool_len -= 1;
+                return 1;
+            }
+            self.spool_len = 0;
+        }
         let got = self.queue.as_mut().and_then(|q| q.pop_used(&self.hal));
         let Some((id, len)) = got else {
             self.post_all();
@@ -148,10 +163,17 @@ impl InputState {
                 unsafe { self.hal.dma_sync_for_cpu(&b) };
                 let flen = (len as usize).min(EV_BUF_LEN);
                 let data = unsafe { core::slice::from_raw_parts(b.virt, flen) };
+                // Spool every event in the buffer (a 64-byte buffer can hold up to 8
+                // events). Previously only the first was returned and the rest dropped.
+                let cap = (EV_BUF_LEN / EVENT_LEN) as u8;
                 for chunk in data.chunks_exact(EVENT_LEN) {
                     if let Some(ev) = Event::decode(chunk) {
                         if first.is_none() {
                             first = Some(ev);
+                        } else if self.spool_len < cap {
+                            let tail = (self.spool_head as usize + self.spool_len as usize) % cap as usize;
+                            self.spool[tail] = Some(ev);
+                            self.spool_len += 1;
                         }
                         n_events += 1;
                     }
@@ -228,6 +250,9 @@ unsafe fn init_inst_with(inst: i32, hal: *const crate::hal::HalTable, cfg: Input
         hal: HalPtr(hal),
         cfg,
         queue: None,
+        spool: [None; EV_BUF_LEN / EVENT_LEN],
+        spool_head: 0,
+        spool_len: 0,
         negotiated: 0,
         bufs: [None; EV_POOL],
         posted: [false; EV_POOL],
