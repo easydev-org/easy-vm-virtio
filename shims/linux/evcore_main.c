@@ -808,6 +808,31 @@ static int32_t ops_proc_kill(void *ctx, uint64_t pid)
 	return ret ? ret : 0;
 }
 
+static struct evio_gpu_dev *evio_gpu_global;
+
+static int32_t ops_set_display(void *ctx, u32 width, u32 height)
+{
+	int rc;
+
+	(void)ctx;
+	if (width == 0 || height == 0 || width > 4096 || height > 4096)
+		return -22;
+	if (!evio_gpu_global) {
+		if (virtio_gpu_resize(width, height) == 0)
+			return 0;
+		return -19;
+	}
+	rc = virtio_gpu_resize(width, height);
+	if (rc == 0) {
+		evio_gpu_global->width = virtio_gpu_width();
+		evio_gpu_global->height = virtio_gpu_height();
+		evio_gpu_global->stride = virtio_gpu_stride();
+		evio_gpu_global->band_count =
+			(evio_gpu_global->height + EVIO_GPU_BAND_H - 1) / EVIO_GPU_BAND_H;
+	}
+	return rc;
+}
+
 static struct FileOpsTable evcore_ops = {
 	.ctx = NULL,
 	.read_file = ops_read_file,
@@ -819,7 +844,7 @@ static struct FileOpsTable evcore_ops = {
 	.proc_poll = ops_proc_poll,
 	.proc_kill = ops_proc_kill,
 	.shutdown = ops_shutdown,
-	.set_display = NULL,
+	.set_display = ops_set_display,
 };
 
 /* ---- worker thread ---- */
@@ -2094,6 +2119,7 @@ static int evio_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	wake_up_process(g->thread);
 	dev_set_drvdata(&pdev->dev, g);
+	evio_gpu_global = g;
 	dev_info(&pdev->dev,
 		 "evio-gpu: framebuffer %ux%u stride=%u bands=%u\n",
 		 g->width, g->height, g->stride, g->band_count);
@@ -2118,6 +2144,8 @@ static void evio_gpu_remove(struct pci_dev *pdev)
 
 	if (!g)
 		return;
+	if (evio_gpu_global == g)
+		evio_gpu_global = NULL;
 	if (g->thread) {
 		g->stop = 1;
 		kthread_stop(g->thread);
