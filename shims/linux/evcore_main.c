@@ -3111,7 +3111,9 @@ static int evaux_rng_read(struct hwrng *rng, void *data, size_t max, bool wait)
 }
 
 /* MSI-X/INTx handler: wake the input thread (all real work happens in the thread; events are
- * delivered to evdev from process context). */
+ * delivered to evdev from process context). Draining from hardirq/threaded-IRQ context was
+ * tried and dropped events (the kthread is the proven path); the kthread polls the queue and
+ * drains immediately when woken. */
 static irqreturn_t evaux_input_irq(int irq, void *data)
 {
 	struct evaux_dev *d = data;

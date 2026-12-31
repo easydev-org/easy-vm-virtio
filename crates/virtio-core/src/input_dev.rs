@@ -143,6 +143,10 @@ impl InputState {
             }
             self.spool_len = 0;
         }
+        // Poll the used ring ONCE per pop_event call: a buffer may carry several events, and the
+        // spool returns them one per call WITHOUT re-polling (polling again before the spool is
+        // drained returned 0 and made the shim's drain loop stop early, losing the rest of the
+        // buffer — measured 180/200 keys).
         let got = self.queue.as_mut().and_then(|q| q.pop_used(&self.hal));
         let Some((id, len)) = got else {
             self.post_all();
