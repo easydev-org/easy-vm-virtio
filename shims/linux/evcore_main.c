@@ -2731,33 +2731,60 @@ static int evaux_balloon_thread(void *arg)
 		/* Loop until the core's own count (d->actual tracked by inflate/deflate)
 		 * reaches the target. NOTE: virtio_balloon_actual() reads the core state
 		 * that our own inflate() updates, so it works as the loop guard. */
-		while (virtio_balloon_actual() < target &&
-		       d->balloon_npages < EVBALLOON_MAX_PAGES) {
-			struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
-			uint32_t pfn;
+		/* Batch inflation/deflation: the core supports up to MAX_PFNS=256 PFNs per
+		 * queue request, so do not pay one notify + spin + config write per page. */
+		{
+			u32 pfns[256];
+			int have = 0;
 
-			if (!pg)
-				break;
-			pfn = (uint32_t)page_to_pfn(pg);
-			if (virtio_balloon_inflate(&pfn, 1) != 1) {
-				__free_page(pg);
-				break;
+			while (virtio_balloon_actual() < target &&
+			       d->balloon_npages < EVBALLOON_MAX_PAGES && have < 256) {
+				struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+
+				if (!pg)
+					break;
+				pfns[have++] = (u32)page_to_pfn(pg);
+				d->balloon_pages[d->balloon_npages++] = pg;
 			}
-			d->balloon_pages[d->balloon_npages++] = pg;
+			if (have > 0) {
+				int r = virtio_balloon_inflate(pfns, have);
+				if (r < have) {
+					/* Roll back pages not accepted by the core. */
+					while (have > (r > 0 ? r : 0)) {
+						have--;
+						d->balloon_npages--;
+						__free_page(d->balloon_pages[d->balloon_npages]);
+					}
+				}
+			}
 		}
-		while (virtio_balloon_actual() > target && d->balloon_npages > 0) {
-			struct page *pg = d->balloon_pages[d->balloon_npages - 1];
-			uint32_t pfn = (uint32_t)page_to_pfn(pg);
+		{
+			u32 pfns[256];
+			int have = 0;
 
-			if (virtio_balloon_deflate(&pfn, 1) != 1)
-				break;
-			d->balloon_npages--;
-			__free_page(pg);
+			while (virtio_balloon_actual() > target && d->balloon_npages > 0 && have < 256) {
+				struct page *pg = d->balloon_pages[d->balloon_npages - 1];
+
+				pfns[have++] = (u32)page_to_pfn(pg);
+				d->balloon_npages--;
+			}
+			if (have > 0) {
+				int r = virtio_balloon_deflate(pfns, have);
+				int accepted = r > 0 ? r : 0;
+				/* Free pages: accepted ones were returned to the host; pages the host
+				 * rejected stay ballooned (put back). */
+				for (int i = 0; i < have; i++) {
+					if (i < accepted)
+						__free_page(pfn_to_page(pfns[i]));
+					else
+						d->balloon_pages[d->balloon_npages++] = pfn_to_page(pfns[i]);
+				}
+			}
 		}
 		/* Keep the device config `actual` in sync with the core state. */
 		if (virtio_balloon_actual() == 0 && d->balloon_npages == 0)
 			(void)virtio_balloon_config_actual();
-		msleep(100);
+		msleep(10);
 	}
 	return 0;
 }

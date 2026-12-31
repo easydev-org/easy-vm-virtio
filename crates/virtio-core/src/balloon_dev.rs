@@ -18,7 +18,7 @@ use crate::transport::DevTransport;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Maximum number of PFNs sent in a single queue request.
-pub const MAX_PFNS: usize = 16;
+pub const MAX_PFNS: usize = 256;
 
 /// Where the virtio-balloon device lives.
 #[derive(Clone, Copy)]
