@@ -2728,6 +2728,9 @@ static int evaux_balloon_thread(void *arg)
 		/* Refresh num_pages / actual from the device config space. */
 		(void)virtio_balloon_config_actual();
 		target = virtio_balloon_num_pages();
+		/* Loop until the core's own count (d->actual tracked by inflate/deflate)
+		 * reaches the target. NOTE: virtio_balloon_actual() reads the core state
+		 * that our own inflate() updates, so it works as the loop guard. */
 		while (virtio_balloon_actual() < target &&
 		       d->balloon_npages < EVBALLOON_MAX_PAGES) {
 			struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
