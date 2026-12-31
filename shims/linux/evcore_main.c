@@ -2829,6 +2829,14 @@ static void evcore_remove(struct pci_dev *pdev)
 struct evio_vport {
 	struct miscdevice misc;
 	u32 port;
+	/* Coalescing buffer for writable ports: small guest writes are accumulated and posted in
+	 * up to 4 KiB chunks (each chunk = 1 virtqueue notify to the host). Without this every
+	 * 64-byte write costs a notify + completion-ISR round trip (~135 KB/s on a serial port
+	 * where the host sleeps between chunks). */
+	u8 *pend;
+	size_t pend_len;
+	struct delayed_work flush_work;
+	struct workqueue_struct *flush_wq;
 };
 static struct evio_vport evio_vport_devs[EVIO_VPORT_MAX];
 static int evio_vport_registered[EVIO_VPORT_MAX];
@@ -2873,11 +2881,10 @@ static ssize_t evio_vport_read(struct file *filp, char __user *ubuf, size_t coun
 	return 0;
 }
 
-static ssize_t evio_vport_write(struct file *filp, const char __user *ubuf, size_t count, loff_t *ppos)
+/* Push one chunk (<= 4096 bytes) to the port: post into the TX slot ring, kick once, poll for the
+ * completion. Returns the bytes accepted or a negative errno. */
+static ssize_t evio_vport_push(u32 port, const u8 *kbuf, size_t count)
 {
-	struct evio_vport *v = container_of(filp->private_data, struct evio_vport, misc);
-	u32 port = v->port;
-	u8 *kbuf;
 	int n, tries;
 	size_t done = 0;
 
@@ -2885,13 +2892,6 @@ static ssize_t evio_vport_write(struct file *filp, const char __user *ubuf, size
 		return 0;
 	if (count > 4096)
 		count = 4096;
-	kbuf = kmalloc(count, GFP_KERNEL);
-	if (!kbuf)
-		return -ENOMEM;
-	if (copy_from_user(kbuf, ubuf, count)) {
-		kfree(kbuf);
-		return -EFAULT;
-	}
 	/* Post as many chunks as the TX slot ring accepts (up to 8) BEFORE polling for
 	 * completions: the core now has TX_SLOTS buffers per port and notifies the host on each
 	 * write, so the host can drain a whole burst in one notify pass. Polling only when the
@@ -2932,9 +2932,68 @@ static ssize_t evio_vport_write(struct file *filp, const char __user *ubuf, size
 		if (!kicked) virtio_serial_kick_port(port);
 		virtio_serial_poll_port(port);
 	}
-	kfree(kbuf);
-	*ppos += done;
 	return done;
+}
+
+static void evio_vport_flush_work(struct work_struct *work)
+{
+	struct evio_vport *v = container_of(to_delayed_work(work), struct evio_vport, flush_work);
+	if (v->pend && v->pend_len) {
+		(void)evio_vport_push(v->port, v->pend, v->pend_len);
+		v->pend_len = 0;
+	}
+}
+
+static ssize_t evio_vport_write(struct file *filp, const char __user *ubuf, size_t count, loff_t *ppos)
+{
+	struct evio_vport *v = container_of(filp->private_data, struct evio_vport, misc);
+	u32 port = v->port;
+	size_t off = 0;
+
+	if (!count)
+		return 0;
+	if (!v->pend) {
+		v->pend = kmalloc(4096, GFP_KERNEL);
+		if (!v->pend)
+			return -ENOMEM;
+		v->pend_len = 0;
+	}
+	/* Copy into the coalescing buffer; flush a full 4 KiB chunk (or on fsync/close). */
+	while (off < count) {
+		size_t room = 4096 - v->pend_len;
+		size_t take = count - off < room ? count - off : room;
+		if (copy_from_user(v->pend + v->pend_len, ubuf + off, take))
+			return off ? (ssize_t)off : -EFAULT;
+		v->pend_len += take;
+		off += take;
+		if (v->pend_len == 4096) {
+			ssize_t r = evio_vport_push(port, v->pend, v->pend_len);
+			if (r < 0) return r;
+			v->pend_len = 0;
+		}
+	}
+	/* Deferred flush: small writes are coalesced in the 4 KiB buffer but must still reach
+	 * the host after a short idle (10 ms), not only on close or when 4 KiB accumulates. */
+	if (v->pend_len && v->flush_wq)
+		queue_delayed_work(v->flush_wq, &v->flush_work, msecs_to_jiffies(10));
+	*ppos += off;
+	return (ssize_t)off;
+}
+
+static int evio_vport_release(struct inode *inode, struct file *filp)
+{
+	struct evio_vport *v = container_of(filp->private_data, struct evio_vport, misc);
+	if (v->flush_wq)
+		cancel_delayed_work_sync(&v->flush_work);
+	if (v->pend && v->pend_len) {
+		(void)evio_vport_push(v->port, v->pend, v->pend_len);
+		v->pend_len = 0;
+	}
+	if (v->pend) {
+		kfree(v->pend);
+		v->pend = NULL;
+	}
+	return 0;
 }
 
 static int evio_vport_open(struct inode *inode, struct file *filp)
@@ -2951,6 +3010,7 @@ static int evio_vport_open(struct inode *inode, struct file *filp)
 static const struct file_operations evio_vport_fops = {
 	.owner = THIS_MODULE,
 	.open = evio_vport_open,
+	.release = evio_vport_release,
 	.read = evio_vport_read,
 	.write = evio_vport_write,
 };
@@ -2966,6 +3026,10 @@ static void evio_vport_init_devs(void)
 		if (evio_vport_registered[i])
 			continue;
 		evio_vport_devs[i].port = (u32)i;
+		if (!evio_vport_devs[i].flush_wq) {
+			evio_vport_devs[i].flush_wq = alloc_ordered_workqueue("evport-flush", 0);
+			INIT_DELAYED_WORK(&evio_vport_devs[i].flush_work, evio_vport_flush_work);
+		}
 		evio_vport_devs[i].misc.minor = MISC_DYNAMIC_MINOR;
 		evio_vport_devs[i].misc.name = names[i];
 		evio_vport_devs[i].misc.fops = &evio_vport_fops;
