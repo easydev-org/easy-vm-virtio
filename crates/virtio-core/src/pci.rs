@@ -280,6 +280,15 @@ impl<'a> VirtioPci<'a> {
         }
     }
 
+    /// Resolve the MMIO address the driver writes a 16-bit notify value to for queue
+    /// `queue_index` (selects the queue to read QUEUE_NOTIFY_OFF, then caches the result in
+    /// callers that do not want to re-probe caps per I/O). Returns None for MMIO devices.
+    pub fn notify_addr(&self, queue_index: u16) -> Option<usize> {
+        self.select_queue(queue_index);
+        let off = self.queue_notify_off() as usize;
+        Some(self.notify_base() + off * self.caps.notify.notify_multiplier as usize)
+    }
+
     /// Notify the device that queue `queue_index` has new buffers.
     pub fn notify(&self, queue_index: u16) {
         // QUEUE_NOTIFY_OFF belongs to the selected queue: select it first.

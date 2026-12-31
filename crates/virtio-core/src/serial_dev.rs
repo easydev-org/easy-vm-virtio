@@ -31,6 +31,14 @@ impl HalPtr {
     fn t(&self) -> &HalTable {
         unsafe { &*self.0 }
     }
+
+    /// Write a 16-bit value to MMIO address `a` through the HAL (used for cached doorbell
+    /// addresses that bypass the full transport re-probe on every notify).
+    #[inline]
+    pub unsafe fn raw(&self, a: usize, v: u16) {
+        let h = self.t();
+        (h.mmio_write16)(h.ctx, a, v)
+    }
 }
 
 impl Hal for HalPtr {

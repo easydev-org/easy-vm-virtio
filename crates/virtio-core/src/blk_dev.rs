@@ -65,6 +65,13 @@ struct BatchSlot {
 struct BlkState {
     hal: HalPtr,
     cfg: BlkTransportCfg,
+    /// Cached notify MMIO address (modern PCI: notify_base + QUEUE_NOTIFY_OFF*multiplier)
+    /// and notify value, resolved once at init. Calling `VirtioPci::probe()` on every submit
+    /// walked the PCI capability list (PCI config reads = VM exits) and was the dominant
+    /// per-I/O submit latency (measured ~200 us/IO at qd1).
+    notify_addr: usize,
+    notify_val: u16,
+    use_cached_notify: bool,
     queue: Option<SplitQueue>,
     event_idx: bool,
     config: Config,
@@ -236,6 +243,15 @@ impl BlkState {
             }
         };
         self.queue = Some(q);
+        // Resolve the notify address once (modern PCI) so per-I/O submit does not re-probe
+        // the capability list / PCI config space.
+        if let Some(DevTransport::Pci(p)) = transport(&self.hal, &self.cfg) {
+            if let Some(addr) = p.notify_addr(0) {
+                self.notify_addr = addr;
+                self.notify_val = 0;
+                self.use_cached_notify = true;
+            }
+        }
         let (Some(req), Some(data), Some(status)) = (
             unsafe { self.hal.dma_alloc(REQ_HDR_LEN, 16) },
             unsafe { self.hal.dma_alloc(MAX_IO_CHUNK, 4096) },
@@ -288,6 +304,16 @@ impl BlkState {
         true
     }
 
+    /// Ring the queue doorbell. Uses the cached MMIO address resolved at init when
+    /// available (avoids re-probing PCI caps on every I/O).
+    fn ring(&self) {
+        if self.use_cached_notify && self.notify_addr != 0 {
+            unsafe { self.hal.raw(self.notify_addr, self.notify_val) };
+        } else if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.notify(0);
+        }
+    }
+
     fn submit(&mut self, req: &Request, data: *mut u8, dlen_in: usize, data_write_to_device: bool) -> i32 {
         self.submit_vol(0, req, data, dlen_in, data_write_to_device)
     }
@@ -331,9 +357,7 @@ impl BlkState {
         q.set_desc(h_req, rb.dma, REQ_HDR_LEN as u32, DESC_F_NEXT, h_data.unwrap_or(h_stat));
         q.set_desc(h_stat, sb.dma, 1, DESC_F_WRITE, u16::MAX);
         unsafe { q.publish(&self.hal, h_req) };
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(0);
-        }
+        self.ring();
         self.in_use = true;
 
         // Poll until the used ring reports completion (bounded wait).
@@ -487,7 +511,7 @@ impl BlkState {
             if write { DESC_F_NEXT } else { DESC_F_NEXT | DESC_F_WRITE }, h_stat);
         q.set_desc(h_stat, sh.dma, 1, DESC_F_WRITE, u16::MAX);
         unsafe { q.publish(&self.hal, h_req) };
-        if let Some(t) = transport(&self.hal, &self.cfg) { t.notify(0); }
+        self.ring();
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1).max(1);
         self.inflight[i] = Inflight { active: true, head: h_req, token, write, buf, len, status: 0xff, done: false };
@@ -717,7 +741,7 @@ impl BlkState {
         };
         if let Some(q) = self.queue.as_mut() { unsafe { q.publish(&self.hal, head) } };
         let _ = notify;
-        if let Some(t) = transport(&self.hal, &self.cfg) { t.notify(0); }
+        self.ring();
         Ok((i, head))
     }
 
@@ -772,7 +796,7 @@ impl BlkState {
         q.set_desc(h_data, data_dma, dlen as u32, DESC_F_NEXT, h_stat);
         q.set_desc(h_stat, sb.dma, 1, DESC_F_WRITE, u16::MAX);
         unsafe { q.publish(&self.hal, h_req) };
-        if let Some(t) = transport(&self.hal, &self.cfg) { t.notify(0); }
+        self.ring();
         self.in_use = true;
         let mut spins = 0u32;
         loop {
@@ -842,9 +866,7 @@ impl BlkState {
         for h in heads.iter().take(n) {
             unsafe { q.publish(&self.hal, *h) };
         }
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(0);
-        }
+        self.ring();
         self.in_use = true;
         // Poll until all n requests complete.
         let mut completed = [false; MAX_BATCH];
@@ -975,6 +997,9 @@ pub unsafe extern "C" fn virtio_blk_init_pci_inst(
     let mut st = BlkState {
         hal: HalPtr(hal),
         cfg: BlkTransportCfg::Pci { bars: *bars },
+        notify_addr: 0,
+        notify_val: 0,
+        use_cached_notify: false,
         queue: None,
         event_idx: false,
         config: Config::default(),
@@ -1019,6 +1044,9 @@ pub unsafe extern "C" fn virtio_blk_init_mmio_inst(
     let mut st = BlkState {
         hal: HalPtr(hal),
         cfg: BlkTransportCfg::Mmio { base },
+        notify_addr: 0,
+        notify_val: 0,
+        use_cached_notify: false,
         queue: None,
         event_idx: false,
         config: Config::default(),

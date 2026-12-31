@@ -970,7 +970,7 @@ struct evio_blk_dev {
 	bool irq_registered;
 	u64 stat_n, stat_irq, stat_submit, stat_busy;
 	int stat_max_inflight, stat_max_batch, stat_sub_max;
-	u64 stat_lat_sum, stat_lat_max, stat_qrq, stat_saw;
+	u64 stat_lat_sum, stat_lat_max, stat_qrq, stat_saw, stat_sub_ns;
 };
 
 
@@ -1020,6 +1020,8 @@ static int evio_blk_reap(struct evio_blk_dev *d)
 					d->stat_sub_max, d->stat_busy,
 					d->stat_lat_sum / d->stat_n, d->stat_lat_max,
 					d->stat_qrq, d->stat_saw, atomic_read(&d->irq_seen));
+			if ((d->stat_n % 1024) < (u64)nb && d->stat_n)
+				pr_info("evio-blk: submit_avg=%lluns\n", d->stat_sub_ns / d->stat_n);
 		}
 		for (int b = 0; b < nb; b++) {
 			struct evio_blk_req *r, *tmp, *found = NULL;
@@ -1160,6 +1162,10 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 				if (inf > d->stat_sub_max) d->stat_sub_max = inf;
 			}
 			spin_unlock_irqrestore(&d->lock, flags);
+			{
+				u64 dt = ktime_get_ns() - r->submit_ns;
+				d->stat_sub_ns += dt;
+			}
 			return BLK_STS_OK;
 		}
 		spin_unlock_irqrestore(&d->lock, flags);
@@ -1429,7 +1435,7 @@ static int evio_blk_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	d->stat_n = 0; d->stat_irq = 0; d->stat_max_inflight = 0; d->stat_max_batch = 0;
 	d->stat_submit = 0; d->stat_busy = 0; d->stat_sub_max = 0;
 	d->stat_lat_sum = 0; d->stat_lat_max = 0;
-	d->stat_qrq = 0; d->stat_saw = 0;
+	d->stat_qrq = 0; d->stat_saw = 0; d->stat_sub_ns = 0;
 	d->irq = pci_alloc_irq_vectors(pdev, 2, 2, PCI_IRQ_MSIX | PCI_IRQ_MSI);
 	if (d->irq > 0) {
 		if (d->irq > 1) {
