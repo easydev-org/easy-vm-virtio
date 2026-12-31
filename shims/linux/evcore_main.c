@@ -968,8 +968,9 @@ struct evio_blk_dev {
 	bool stop_thread;
 	int irq;
 	bool irq_registered;
-	u64 stat_n, stat_irq;
-	int stat_max_inflight, stat_max_batch;
+	u64 stat_n, stat_irq, stat_submit, stat_busy;
+	int stat_max_inflight, stat_max_batch, stat_sub_max;
+	u64 stat_lat_sum, stat_lat_max, stat_qrq, stat_saw;
 };
 
 
@@ -983,6 +984,7 @@ static irqreturn_t evio_blk_irq(int irq, void *data)
 
 	(void)irq;
 	atomic_inc(&d->irq_seen);
+	d->stat_irq++;
 	wake_up_interruptible(&d->done_wq);
 	return IRQ_HANDLED;
 }
@@ -1009,8 +1011,11 @@ static int evio_blk_reap(struct evio_blk_dev *d)
 			if (inf > d->stat_max_inflight) d->stat_max_inflight = inf;
 			d->stat_n += nb;
 			if ((d->stat_n % 1024) < (u64)nb)
-				pr_info("evio-blk: stat n=%llu irq=%llu maxinflight=%d maxbatch=%d\n",
-					d->stat_n, d->stat_irq, d->stat_max_inflight, d->stat_max_batch);
+				pr_info("evio-blk: stat n=%llu irq=%llu maxinf=%d maxbatch=%d submax=%d busy=%llu lat_avg=%lluns lat_max=%lluns qrq=%llu saw=%d irq_seen=%d\n",
+					d->stat_n, d->stat_irq, d->stat_max_inflight, d->stat_max_batch,
+					d->stat_sub_max, d->stat_busy,
+					d->stat_lat_sum / d->stat_n, d->stat_lat_max,
+					d->stat_qrq, d->stat_saw, atomic_read(&d->irq_seen));
 		}
 		for (int b = 0; b < nb; b++) {
 			struct evio_blk_req *r, *tmp, *found = NULL;
@@ -1025,6 +1030,11 @@ static int evio_blk_reap(struct evio_blk_dev *d)
 				list_del(&found->node);
 				spin_unlock_irqrestore(&d->lock, flags);
 				atomic_dec(&d->inflight_count);
+				if (found->submit_ns) {
+					u64 dt = ktime_get_ns() - found->submit_ns;
+					d->stat_lat_sum += dt;
+					if (dt > d->stat_lat_max) d->stat_lat_max = dt;
+				}
 				for (int i = 0; i < found->nseg; i++)
 					dma_unmap_page(&d->pdev->dev, found->dma_addrs[i],
 						       found->lens[i],
@@ -1074,7 +1084,15 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	if (!d || !v || !d->inited)
 		return BLK_STS_IOERR;
-	evio_blk_reap(d);
+	d->stat_qrq++;
+	{
+		int inf = atomic_read(&d->inflight_count);
+		if (inf > d->stat_saw) d->stat_saw = inf;
+	}
+	/* NOTE: do NOT reap completions here. Calling blk_mq_end_request() from inside
+	 * queue_rq() makes blk-mq treat the queue as synchronous and dispatch only one
+	 * request at a time (measured max in-flight 2 with 8 threads). Completions are
+	 * reaped solely by the completion thread woken by the MSI-X IRQ. */
 	if (v->read_only && req_op(rq) == REQ_OP_WRITE) {
 		blk_mq_end_request(rq, BLK_STS_IOERR);
 		return BLK_STS_OK;
@@ -1132,7 +1150,11 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 		if ((s64)tok >= 0) {
 			r->token = tok;
 			list_add_tail(&r->node, &d->inflight);
-			atomic_inc(&d->inflight_count);
+			{
+				int inf = atomic_inc_return(&d->inflight_count);
+				d->stat_submit++;
+				if (inf > d->stat_sub_max) d->stat_sub_max = inf;
+			}
 			spin_unlock_irqrestore(&d->lock, flags);
 			return BLK_STS_OK;
 		}
@@ -1141,9 +1163,10 @@ static blk_status_t evio_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 			dma_unmap_page(&d->pdev->dev, r->dma_addrs[i], r->lens[i],
 				       is_write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
 		kfree(r);
-		if ((s64)tok == -16)
+		if ((s64)tok == -16) {
+			d->stat_busy++;
 			blk_mq_end_request(rq, BLK_STS_RESOURCE);
-		else
+		} else
 			blk_mq_end_request(rq, BLK_STS_IOERR);
 		return BLK_STS_OK;
 	}
@@ -1400,6 +1423,9 @@ static int evio_blk_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	atomic_set(&d->irq_seen, 0);
 	init_waitqueue_head(&d->done_wq);
 	d->stat_n = 0; d->stat_irq = 0; d->stat_max_inflight = 0; d->stat_max_batch = 0;
+	d->stat_submit = 0; d->stat_busy = 0; d->stat_sub_max = 0;
+	d->stat_lat_sum = 0; d->stat_lat_max = 0;
+	d->stat_qrq = 0; d->stat_saw = 0;
 	d->irq = pci_alloc_irq_vectors(pdev, 2, 2, PCI_IRQ_MSIX | PCI_IRQ_MSI);
 	if (d->irq > 0) {
 		if (d->irq > 1 && request_irq(pci_irq_vector(pdev, 1), evio_blk_irq, IRQF_SHARED, "evio-blk", d) == 0)
