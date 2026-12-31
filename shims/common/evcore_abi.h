@@ -188,6 +188,7 @@ extern int32_t virtio_input_evbits(uint8_t ty, uint8_t *out);
 extern int32_t virtio_input_absinfo(uint8_t axis, uint32_t *out);
 extern int32_t virtio_input_read(uint8_t *out);
 extern int32_t virtio_input_wait(uint8_t *out, uint32_t timeout_us);
+extern uint8_t virtio_input_ack_irq(void);
 extern void virtio_input_shutdown(void);
 
 extern int32_t evio_channel_init_pci(const struct HalTable *hal, const struct BarMap *bars);

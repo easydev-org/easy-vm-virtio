@@ -2682,6 +2682,11 @@ struct evaux_dev {
 	struct task_struct *input_thread;
 	volatile int input_stop;
 	int input_opened;
+	wait_queue_head_t input_wq;
+	int input_irq;
+	bool input_irq_registered;
+	volatile int input_irq_seen;
+	volatile int input_irq_pending;
 	/* Native virtio-balloon: a kthread follows config num_pages and
 	 * inflates/deflates pages allocated from the kernel page allocator. */
 #define EVBALLOON_MAX_PAGES 8192
@@ -2702,6 +2707,7 @@ struct evaux_dev {
 	u8 snd_channels;
 	u32 snd_buffer_bytes;
 	u32 snd_period_bytes;
+	u64 snd_period_ns;
 	u32 snd_frame_bytes;
 	unsigned int snd_hw_ptr;
 	struct BarMap snd_bars;
@@ -2788,29 +2794,62 @@ static int evaux_rng_read(struct hwrng *rng, void *data, size_t max, bool wait)
 	return rc;
 }
 
+/* MSI-X/INTx handler: wake the input thread (all real work happens in the thread; events are
+ * delivered to evdev from process context). */
+static irqreturn_t evaux_input_irq(int irq, void *data)
+{
+	struct evaux_dev *d = data;
+
+	(void)irq;
+	d->input_irq_seen++;
+	d->input_irq_pending = 1;
+	wake_up_interruptible(&d->input_wq);
+	return IRQ_HANDLED;
+}
+
 static int evaux_input_thread(void *arg)
 {
 	struct evaux_dev *d = arg;
 	uint8_t ev[8];
 
 	while (!d->input_stop) {
-		int rc = virtio_input_read(ev);
-		if (rc == 1) {
-			u16 ty = ev[0] | (ev[1] << 8);
-			u16 code = ev[2] | (ev[3] << 8);
-			u32 val = ev[4] | (ev[5] << 8) | (ev[6] << 16) | (ev[7] << 24);
+		bool any = false;
 
-			input_event(d->input, ty, code, (int)val);
-			/* Only emit SYN once the device actually sent SYN (the evio input
-			 * driver is event-by-event; events are already complete units from
-			 * the host, and the core emits the SYN_REPORT event as its own
-			 * event). Previously every event got an extra SYN, doubling events
-			 * and making consumers see pairs. */
-			if (ty == 0x00 && code == 0x00)
-				input_sync(d->input);
-			continue; /* keep draining while buffers are ready */
+		/* Clear the pending flag BEFORE draining: an IRQ arriving during the drain
+		 * sets it again and is therefore never lost (the old code compared a
+		 * "seen" counter read just before sleeping, which raced with an IRQ that
+		 * fired between the last drain and the counter read -> 10ms sleeps). */
+		d->input_irq_pending = 0;
+		for (;;) {
+			int rc = virtio_input_read(ev);
+
+			if (rc != 1)
+				break;
+			any = true;
+			{
+				u16 ty = ev[0] | (ev[1] << 8);
+				u16 code = ev[2] | (ev[3] << 8);
+				u32 val = ev[4] | (ev[5] << 8) | (ev[6] << 16) | (ev[7] << 24);
+
+				input_event(d->input, ty, code, (int)val);
+				/* Only emit SYN when the device itself sent SYN_REPORT. */
+				if (ty == 0x00 && code == 0x00)
+					input_sync(d->input);
+			}
 		}
-		usleep_range_state(100, 300, TASK_INTERRUPTIBLE);
+		if (any) {
+			/* Acknowledge the level interrupt after draining the queue. */
+			(void)virtio_input_ack_irq();
+			continue;
+		}
+		if (!d->input_irq_registered) {
+			usleep_range_state(100, 300, TASK_INTERRUPTIBLE);
+			continue;
+		}
+		/* Sleep until the input IRQ sets input_irq_pending; 10ms timeout is a safety net. */
+		wait_event_interruptible_timeout(d->input_wq,
+			d->input_stop || d->input_irq_pending,
+			msecs_to_jiffies(10));
 	}
 	return 0;
 }
@@ -3042,6 +3081,7 @@ static int evsnd_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		if (virtio_snd_pcm_start_inst(0, d->snd_stream_id, 1) != 0)
 			return -EIO;
+		d->snd_hw_ptr = 0;
 		d->snd_running = 1;
 		wake_up_process(d->snd_thread);
 		return 0;
@@ -3079,6 +3119,7 @@ static int evsnd_thread(void *arg)
 {
 	struct evaux_dev *d = arg;
 	u8 *tmp = kmalloc(32 * 1024, GFP_KERNEL);
+	s64 next_period_ns = 0;
 
 	if (!tmp)
 		return -ENOMEM;
@@ -3133,10 +3174,45 @@ static int evsnd_thread(void *arg)
 		}
 		snd_pcm_stream_unlock_irqrestore(substream, flags);
 
+		/* Real-time pacing: the evio snd path must consume at the PCM rate like the
+		 * native virtio-snd backend does (48kHz period = period_frames/rate seconds), or
+		 * ALSA's hw_ptr races ahead of real playback. Sleep until the period's due time
+		 * before submitting it; the native virtio-snd also paces one period per
+		 * interrupt at the same period duration. */
+		{
+			s64 now = ktime_get_ns();
+
+			if (next_period_ns == 0)
+				next_period_ns = now;
+			if (now < next_period_ns) {
+				u64 wait = (u64)(next_period_ns - now);
+
+				snd_pcm_stream_unlock_irqrestore(substream, flags);
+				usleep_range_state((unsigned int)(wait / 1000 >= 1 ? wait / 1000 : 1),
+						   (unsigned int)(wait / 1000 + 200),
+						   TASK_INTERRUPTIBLE);
+				continue;
+			}
+		}
 		rc = virtio_snd_pcm_write_inst(0, d->snd_stream_id, tmp, bytes);
 		if (rc < 0) {
 			msleep(2);
 			continue;
+		}
+		{
+			static const u32 rate_tbl[13] = {5512, 8000, 11025, 16000, 22050, 32000, 44100,
+							  48000, 64000, 88200, 96000, 176400, 192000};
+			u64 rate_hz = d->snd_rate < 13 ? rate_tbl[d->snd_rate] : 48000;
+			unsigned long pframes = frames ? frames : 1;
+
+			d->snd_period_ns = (u64)pframes * 1000000000ULL / rate_hz;
+			{
+				s64 now = ktime_get_ns();
+
+				next_period_ns = (next_period_ns == 0 ? now : next_period_ns) + (s64)d->snd_period_ns;
+				if (next_period_ns < now)
+					next_period_ns = now;
+			}
 		}
 		snd_pcm_stream_lock_irqsave(substream, flags);
 		if (runtime->state == SNDRV_PCM_STATE_RUNNING ||
@@ -3348,7 +3424,21 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			virtio_input_shutdown();
 			goto err_unmap;
 		}
+		init_waitqueue_head(&d->input_wq);
+		d->input_irq = pci_alloc_irq_vectors(pdev, 2, 2, PCI_IRQ_MSIX | PCI_IRQ_MSI);
+		if (d->input_irq > 1) {
+			int irc = request_irq(pci_irq_vector(pdev, 1), evaux_input_irq,
+					      IRQF_SHARED, "evcore-input", d);
+
+			if (irc == 0) {
+				d->input_irq_registered = true;
+				dev_info(&pdev->dev, "virtio-input irq vector=%d\n",
+					 pci_irq_vector(pdev, 1));
+			}
+		}
 		d->input_stop = 0;
+		d->input_irq_seen = 0;
+		d->input_irq_pending = 0;
 		d->input_thread = kthread_run(evaux_input_thread, d, "evcore-input");
 		if (IS_ERR(d->input_thread))
 			d->input_thread = NULL;

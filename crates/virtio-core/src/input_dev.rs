@@ -211,6 +211,22 @@ impl InputState {
     }
 }
 
+/// C ABI: acknowledge the device interrupt (read ISR status) for the default instance.
+/// Shims call this from their threaded IRQ handler after `virtio_input_read` has drained
+/// the used ring, so the level interrupt is deasserted before returning.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_input_ack_irq() -> u8 {
+    let inst = DEFAULT_INST;
+    with_inst(inst, |d| {
+        if let Some(t) = transport(&d.hal, &d.cfg) {
+            t.ack_interrupt() as u8
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
 fn with_inst<R>(inst: i32, f: impl FnOnce(&mut InputState) -> R) -> Option<R> {
     if inst < 0 || inst as usize >= MAX_INPUT_INSTANCES {
         return None;
