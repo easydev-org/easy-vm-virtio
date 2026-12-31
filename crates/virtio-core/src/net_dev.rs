@@ -241,7 +241,7 @@ impl NetState {
 
     /// Non-blocking TX: queue one frame and return 0 immediately (reaps completed
     /// descriptors first). The synchronous `tx()` stays for old callers.
-    fn tx_post(&mut self, frame: &[u8]) -> i32 {
+    fn tx_post_ext(&mut self, frame: &[u8], notify: bool) -> i32 {
         if frame.is_empty() || frame.len() > MAX_FRAME {
             return -22;
         }
@@ -264,14 +264,24 @@ impl NetState {
         unsafe { self.hal.dma_sync_for_device(&b) };
         q.set_desc(head, b.dma, len as u32, 0, u16::MAX);
         unsafe { q.publish(&self.hal, head) };
-        if let Some(t) = transport(&self.hal, &self.cfg) {
-            t.notify(1);
+        if notify {
+            self.tx_kick();
         }
         self.tx_desc[i] = head;
         self.tx_flen[i] = frame.len();
         self.tx_next = (i + 1) % TX_POOL;
         self.in_use = true;
         0
+    }
+
+    fn tx_post(&mut self, frame: &[u8]) -> i32 {
+        self.tx_post_ext(frame, true)
+    }
+
+    fn tx_kick(&mut self) {
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.notify(1);
+        }
     }
 
     fn rx(&mut self, out: &mut [u8]) -> i32 {
@@ -495,18 +505,26 @@ pub unsafe extern "C" fn virtio_net_tx_poll_inst(inst: i32) -> i32 {
     with_inst(inst, |d| { d.tx_reap(); d.tx_desc.iter().filter(|x| **x != u16::MAX).count() as i32 }).unwrap_or(-1)
 }
 
+/// C ABI: batch TX: queue a frame on `inst` WITHOUT ringing the doorbell; call
+/// `virtio_net_tx_kick_inst` once after posting several frames to submit them with a single
+/// notify (batch doorbell). Returns 0 or negative errno.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_tx_post_batch_inst(inst: i32, frame: *const u8, len: usize) -> i32 {
+    if frame.is_null() || len == 0 { return -1; }
+    let slice = core::slice::from_raw_parts(frame, len);
+    with_inst(inst, |d| d.tx_post_ext(slice, false)).unwrap_or(-1)
+}
+
+/// C ABI: ring the TX doorbell once for all frames posted via `virtio_net_tx_post_batch_inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_tx_kick_inst(inst: i32) -> i32 {
+    with_inst(inst, |d| { d.tx_kick(); 0 }).unwrap_or(-1)
+}
+
+/// C ABI: default-instance (0) batch TX post / kick.
+/// C ABI: default-instance (0) TX doorbell kick.
 /// C ABI: non-blocking TX on the default instance 0.
-#[no_mangle]
-pub unsafe extern "C" fn virtio_net_tx_post(frame: *const u8, len: usize) -> i32 {
-    virtio_net_tx_post_inst(0, frame, len)
-}
-
 /// C ABI: reap completed TX descriptors on the default instance 0; returns in-flight count.
-#[no_mangle]
-pub unsafe extern "C" fn virtio_net_tx_poll() -> i32 {
-    virtio_net_tx_poll_inst(0)
-}
-
 /// C ABI: receive one Ethernet frame on instance `inst` if available.
 #[no_mangle]
 pub unsafe extern "C" fn virtio_net_rx_inst(inst: i32, buf: *mut u8, len: usize) -> i32 {
@@ -531,77 +549,19 @@ pub unsafe extern "C" fn virtio_net_shutdown_inst(inst: i32) {
 }
 
 /// C ABI: initialise a virtio-net PCI modern device on default instance 0.
-#[no_mangle]
-pub unsafe extern "C" fn virtio_net_init_pci(
-    hal: *const crate::hal::HalTable,
-    bars: *const BarMap,
-) -> i32 {
-    let inst = alloc_inst();
-    if inst < 0 {
-        return -1;
-    }
-    let rc = virtio_net_init_pci_inst(inst, hal, bars);
-    if rc != 0 {
-        free_inst(inst);
-    }
-    rc
-}
-
 /// C ABI: initialise a virtio-net MMIO device at `base` on default instance 0.
-#[no_mangle]
-pub unsafe extern "C" fn virtio_net_init(hal: *const crate::hal::HalTable, base: usize) -> i32 {
-    let inst = alloc_inst();
-    if inst < 0 {
-        return -1;
-    }
-    let rc = virtio_net_init_mmio_inst(inst, hal, base);
-    if rc != 0 {
-        free_inst(inst);
-    }
-    rc
-}
-
 /// C ABI: negotiated feature bits (default instance 0).
-#[no_mangle]
-pub unsafe extern "C" fn virtio_net_features() -> u64 {
-    virtio_net_features_inst(0)
-}
-
 /// C ABI: copy the 6-byte MAC address into `out` (default instance 0).
-#[no_mangle]
-pub unsafe extern "C" fn virtio_net_mac(out: *mut u8) -> i32 {
-    virtio_net_mac_inst(0, out)
-}
-
 /// C ABI: 1 when link is up (default instance 0).
-#[no_mangle]
-pub unsafe extern "C" fn virtio_net_link_up() -> i32 {
-    virtio_net_link_up_inst(0)
-}
-
 /// C ABI: transmit one Ethernet frame (default instance 0).
-#[no_mangle]
-pub unsafe extern "C" fn virtio_net_tx(frame: *const u8, len: usize) -> i32 {
-    virtio_net_tx_inst(0, frame, len)
-}
-
 /// C ABI: receive one Ethernet frame (default instance 0).
-#[no_mangle]
-pub unsafe extern "C" fn virtio_net_rx(buf: *mut u8, len: usize) -> i32 {
-    virtio_net_rx_inst(0, buf, len)
-}
-
 /// C ABI: tear down the default instance 0.
-#[no_mangle]
-pub unsafe extern "C" fn virtio_net_shutdown() {
-    virtio_net_shutdown_inst(0);
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
     fn pool_sizes() {
         assert!(super::RX_POOL as u16 >= 2);
+        assert!(super::TX_POOL >= 8);
         assert_eq!(super::HDR_LEN, 12);
     }
 }

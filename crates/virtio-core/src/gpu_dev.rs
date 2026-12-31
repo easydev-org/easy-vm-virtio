@@ -24,14 +24,21 @@ pub enum GpuTransportCfg {
 const CTRL_Q_SIZE: u16 = 64;
 const RESP_BUF_LEN: usize = 64 + MAX_SCANOUTS * 24;
 const CMD_BUF_LEN: usize = 128;
+/// Number of concurrent in-flight control-queue commands (each slot owns its cmd/resp pair).
+pub const CMD_POOL: usize = 8;
 
 struct GpuState {
     hal: HalPtr,
     cfg: GpuTransportCfg,
     queue: Option<SplitQueue>,
     negotiated: u64,
-    cmd_buf: Option<DmaBuf>,
-    resp_buf: Option<DmaBuf>,
+    /// Per-slot command buffer, response buffer and published descriptor head.
+    cmd_bufs: [Option<DmaBuf>; CMD_POOL],
+    resp_bufs: [Option<DmaBuf>; CMD_POOL],
+    slot_head: [u16; CMD_POOL],
+    slot_ready: [u8; CMD_POOL],
+    slot_resp_len: [u32; CMD_POOL],
+    cmd_next: usize,
     fb: Option<DmaBuf>,
     width: u32,
     height: u32,
@@ -85,14 +92,20 @@ impl GpuState {
             }
         };
         self.queue = Some(q);
-        let (Some(cb), Some(rb)) = (
-            unsafe { self.hal.dma_alloc(CMD_BUF_LEN, 64) },
-            unsafe { self.hal.dma_alloc(RESP_BUF_LEN, 64) },
-        ) else {
-            return false;
-        };
-        self.cmd_buf = Some(cb);
-        self.resp_buf = Some(rb);
+        for i in 0..CMD_POOL {
+            self.slot_head[i] = u16::MAX;
+            self.slot_ready[i] = 0;
+            self.slot_resp_len[i] = 0;
+            let (Some(cb), Some(rb)) = (
+                unsafe { self.hal.dma_alloc(CMD_BUF_LEN, 64) },
+                unsafe { self.hal.dma_alloc(RESP_BUF_LEN, 64) },
+            ) else {
+                return false;
+            };
+            self.cmd_bufs[i] = Some(cb);
+            self.resp_bufs[i] = Some(rb);
+        }
+        self.cmd_next = 0;
         self.next_resource = 1;
         if let Some(t) = transport(&self.hal, &self.cfg) {
             t.driver_ok();
@@ -100,42 +113,148 @@ impl GpuState {
         true
     }
 
-    /// Send one control command (`cmd_len` bytes in cmd_buf), wait for the response, and copy
-    /// it into `out` (up to `cap` bytes). Returns response length or negative errno.
-    fn ctrl(&mut self, cmd_len: usize, out: *mut u8, cap: usize) -> i32 {
-        let (Some(cb), Some(rb)) = (self.cmd_buf, self.resp_buf) else {
-            return -19;
-        };
+    /// Non-blocking submit: copy `cmd` into a free slot, publish its cmd+resp descriptor pair.
+    /// When `notify` is false the doorbell is deferred to `kick()`. Returns slot id or negative.
+    fn submit_raw(&mut self, cmd: &[u8], notify: bool) -> i32 {
+        if cmd.is_empty() || cmd.len() > CMD_BUF_LEN {
+            return -22;
+        }
+        // Reap completions first so a full pool does not falsely report EBUSY.
+        let _ = self.poll_done();
+        let mut slot = None;
+        for k in 0..CMD_POOL {
+            let i = (self.cmd_next + k) % CMD_POOL;
+            if self.slot_head[i] == u16::MAX {
+                slot = Some(i);
+                break;
+            }
+        }
+        let Some(i) = slot else { return -16; };
+        let (Some(cb), Some(rb)) = (self.cmd_bufs[i], self.resp_bufs[i]) else { return -19 };
         let Some(q) = self.queue.as_mut() else { return -19 };
         let Some(h_cmd) = q.alloc_desc() else { return -16 };
         let Some(h_resp) = q.alloc_desc() else { q.free_chain(h_cmd); return -16 };
-        unsafe { core::ptr::write_bytes(rb.virt, 0, RESP_BUF_LEN) };
+        let dst = unsafe { core::slice::from_raw_parts_mut(cb.virt, CMD_BUF_LEN) };
+        dst[..cmd.len()].copy_from_slice(cmd);
         unsafe {
+            core::ptr::write_bytes(rb.virt, 0, RESP_BUF_LEN);
             self.hal.dma_sync_for_device(&cb);
             self.hal.dma_sync_for_device(&rb);
         }
-        q.set_desc(h_cmd, cb.dma, cmd_len as u32, DESC_F_NEXT, h_resp);
+        q.set_desc(h_cmd, cb.dma, cmd.len() as u32, DESC_F_NEXT, h_resp);
         q.set_desc(h_resp, rb.dma, RESP_BUF_LEN as u32, DESC_F_WRITE, u16::MAX);
         unsafe { q.publish(&self.hal, h_cmd) };
+        if notify {
+            self.kick();
+        }
+        self.slot_head[i] = h_cmd;
+        self.slot_ready[i] = 0;
+        self.slot_resp_len[i] = 0;
+        self.cmd_next = (i + 1) % CMD_POOL;
+        i as i32
+    }
+
+    fn submit_cmd_ext(&mut self, c: &CmdBuf, notify: bool) -> i32 {
+        self.submit_raw(c.as_slice(), notify)
+    }
+
+    /// Ring the controlq doorbell once for a batch of `submit_cmd_ext(_, false)` commands.
+    fn kick(&mut self) {
         if let Some(t) = transport(&self.hal, &self.cfg) {
             t.notify(0);
         }
-        let mut spins = 0u32;
+    }
+
+    /// Reap all completed commands from the used ring into per-slot state. Returns count.
+    fn poll_done(&mut self) -> i32 {
+        let mut n = 0;
         loop {
-            if let Some((id, len)) = self.queue.as_mut().and_then(|q| q.pop_used(&self.hal)) {
-                if let Some(q) = self.queue.as_mut() {
-                    q.free_chain(id as u16);
+            let got = self.queue.as_mut().and_then(|q| q.pop_used(&self.hal));
+            let Some((id, len)) = got else { break };
+            let head = id as u16;
+            if let Some(q) = self.queue.as_mut() {
+                q.free_chain(head);
+            }
+            for i in 0..CMD_POOL {
+                if self.slot_head[i] == head {
+                    if let Some(rb) = self.resp_bufs[i] {
+                        unsafe { self.hal.dma_sync_for_cpu(&rb) };
+                    }
+                    self.slot_head[i] = u16::MAX;
+                    self.slot_resp_len[i] = len;
+                    let ok = if let Some(rb) = self.resp_bufs[i] {
+                        let rn = (len as usize).min(RESP_BUF_LEN);
+                        let data = unsafe { core::slice::from_raw_parts(rb.virt, rn) };
+                        rn >= 4 && gpu::resp_type(data) < cmd::RESP_ERR_UNSPEC
+                    } else {
+                        false
+                    };
+                    self.slot_ready[i] = if ok { 1 } else { 2 };
+                    n += 1;
+                    break;
                 }
-                unsafe { self.hal.dma_sync_for_cpu(&rb) };
-                let n = (len as usize).min(RESP_BUF_LEN);
-                let data = unsafe { core::slice::from_raw_parts(rb.virt, n) };
-                let ty = gpu::resp_type(data);
-                if ty >= cmd::RESP_ERR_UNSPEC {
+            }
+        }
+        n
+    }
+
+    /// Pop one completed slot; copies the response into `out` (up to `cap`) and returns bytes
+    /// copied (>=0), or 0 when nothing completed yet, or negative on error.
+    fn poll_cmd(&mut self, out: *mut u8, cap: usize) -> i32 {
+        self.poll_done();
+        for i in 0..CMD_POOL {
+            if self.slot_ready[i] != 0 {
+                let ok = self.slot_ready[i] == 1;
+                let rn = self.slot_resp_len[i] as usize;
+                self.slot_ready[i] = 0;
+                self.slot_resp_len[i] = 0;
+                if !ok {
                     return -5;
                 }
+                let n = rn.min(RESP_BUF_LEN);
                 if !out.is_null() && cap > 0 {
-                    let c = n.min(cap);
-                    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), out, c) };
+                    if let Some(rb) = self.resp_bufs[i] {
+                        let data = unsafe { core::slice::from_raw_parts(rb.virt, n) };
+                        let c = n.min(cap);
+                        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), out, c) };
+                        return c as i32;
+                    }
+                }
+                return n as i32;
+            }
+        }
+        0
+    }
+
+    fn inflight(&self) -> i32 {
+        self.slot_head.iter().filter(|h| **h != u16::MAX).count() as i32
+    }
+
+    /// Synchronous helper on top of the command pool: submit and wait for this slot.
+    fn ctrl_wait(&mut self, slot: i32, out: *mut u8, cap: usize) -> i32 {
+        if slot < 0 {
+            return slot;
+        }
+        let i = slot as usize;
+        let mut spins = 0u32;
+        loop {
+            let _ = self.poll_done();
+            if self.slot_head[i] == u16::MAX && self.slot_ready[i] != 0 {
+                let ok = self.slot_ready[i] == 1;
+                let rn = self.slot_resp_len[i] as usize;
+                self.slot_ready[i] = 0;
+                self.slot_resp_len[i] = 0;
+                if !ok {
+                    return -5;
+                }
+                let n = rn.min(RESP_BUF_LEN);
+                if !out.is_null() && cap > 0 {
+                    if let Some(rb) = self.resp_bufs[i] {
+                        let data = unsafe { core::slice::from_raw_parts(rb.virt, n) };
+                        let c = n.min(cap);
+                        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), out, c) };
+                        return c as i32;
+                    }
                 }
                 return n as i32;
             }
@@ -148,22 +267,53 @@ impl GpuState {
         }
     }
 
+    /// Synchronous command over the slot pool: submit `cmd` with immediate notify and wait
+    /// for its response. Returns response length or negative errno.
+    fn ctrl_bytes(&mut self, cmd: &[u8], out: *mut u8, cap: usize) -> i32 {
+        if cmd.is_empty() || cmd.len() > CMD_BUF_LEN {
+            return -22;
+        }
+        let _ = self.poll_done();
+        let mut slot = None;
+        for k in 0..CMD_POOL {
+            let i = (self.cmd_next + k) % CMD_POOL;
+            if self.slot_head[i] == u16::MAX && self.slot_ready[i] == 0 {
+                slot = Some(i);
+                break;
+            }
+        }
+        let Some(i) = slot else { return -16; };
+        let (Some(cb), Some(rb)) = (self.cmd_bufs[i], self.resp_bufs[i]) else { return -19 };
+        let Some(q) = self.queue.as_mut() else { return -19 };
+        let Some(h_cmd) = q.alloc_desc() else { return -16 };
+        let Some(h_resp) = q.alloc_desc() else { q.free_chain(h_cmd); return -16 };
+        let dst = unsafe { core::slice::from_raw_parts_mut(cb.virt, CMD_BUF_LEN) };
+        dst[..cmd.len()].copy_from_slice(cmd);
+        unsafe {
+            core::ptr::write_bytes(rb.virt, 0, RESP_BUF_LEN);
+            self.hal.dma_sync_for_device(&cb);
+            self.hal.dma_sync_for_device(&rb);
+        }
+        q.set_desc(h_cmd, cb.dma, cmd.len() as u32, DESC_F_NEXT, h_resp);
+        q.set_desc(h_resp, rb.dma, RESP_BUF_LEN as u32, DESC_F_WRITE, u16::MAX);
+        unsafe { q.publish(&self.hal, h_cmd) };
+        self.kick();
+        self.slot_head[i] = h_cmd;
+        self.slot_ready[i] = 0;
+        self.slot_resp_len[i] = 0;
+        self.cmd_next = (i + 1) % CMD_POOL;
+        self.ctrl_wait(i as i32, out, cap)
+    }
+
     fn send_cmd(&mut self, c: &CmdBuf) -> i32 {
-        let Some(cb) = self.cmd_buf else { return -19 };
-        let slice = unsafe { core::slice::from_raw_parts_mut(cb.virt, CMD_BUF_LEN) };
-        let s = c.as_slice();
-        slice[..s.len()].copy_from_slice(s);
-        self.ctrl(s.len(), core::ptr::null_mut(), 0)
+        let rc = self.ctrl_bytes(c.as_slice(), core::ptr::null_mut(), 0);
+        if rc < 0 { rc } else { 0 }
     }
 
     fn get_display_info(&mut self, modes: &mut [DisplayMode; MAX_SCANOUTS]) -> usize {
         let mut resp = [0u8; RESP_BUF_LEN];
         let c = CmdBuf::new(cmd::GET_DISPLAY_INFO);
-        let Some(cb) = self.cmd_buf else { return 0 };
-        let slice = unsafe { core::slice::from_raw_parts_mut(cb.virt, CMD_BUF_LEN) };
-        let s = c.as_slice();
-        slice[..s.len()].copy_from_slice(s);
-        let n = self.ctrl(s.len(), resp.as_mut_ptr(), RESP_BUF_LEN);
+        let n = self.ctrl_bytes(c.as_slice(), resp.as_mut_ptr(), RESP_BUF_LEN);
         if n < 0 {
             return 0;
         }
@@ -204,10 +354,7 @@ impl GpuState {
         ab[cmd_len..cmd_len + 8].copy_from_slice(&fb.dma.to_le_bytes());
         ab[cmd_len + 8..cmd_len + 12].copy_from_slice(&(size as u32).to_le_bytes());
         ab[cmd_len + 12..cmd_len + 16].copy_from_slice(&0u32.to_le_bytes());
-        let Some(cb) = self.cmd_buf else { return -19 };
-        let dst = unsafe { core::slice::from_raw_parts_mut(cb.virt, CMD_BUF_LEN) };
-        dst[..cmd_len + MEM_ENTRY_LEN].copy_from_slice(&ab[..cmd_len + MEM_ENTRY_LEN]);
-        if self.ctrl(cmd_len + MEM_ENTRY_LEN, core::ptr::null_mut(), 0) < 0 {
+        if self.ctrl_bytes(&ab[..cmd_len + MEM_ENTRY_LEN], core::ptr::null_mut(), 0) < 0 {
             return -5;
         }
         // SET_SCANOUT (optional: a shim that has its own console display can keep the
@@ -263,13 +410,7 @@ impl GpuState {
         ab[cmd_len..cmd_len + 8].copy_from_slice(&fb.dma.to_le_bytes());
         ab[cmd_len + 8..cmd_len + 12].copy_from_slice(&(size as u32).to_le_bytes());
         ab[cmd_len + 12..cmd_len + 16].copy_from_slice(&0u32.to_le_bytes());
-        let Some(cb) = self.cmd_buf else {
-            unsafe { self.hal.dma_free(fb) };
-            return -19;
-        };
-        let dst = unsafe { core::slice::from_raw_parts_mut(cb.virt, CMD_BUF_LEN) };
-        dst[..cmd_len + MEM_ENTRY_LEN].copy_from_slice(&ab[..cmd_len + MEM_ENTRY_LEN]);
-        if self.ctrl(cmd_len + MEM_ENTRY_LEN, core::ptr::null_mut(), 0) < 0 {
+        if self.ctrl_bytes(&ab[..cmd_len + MEM_ENTRY_LEN], core::ptr::null_mut(), 0) < 0 {
             let mut unref = CmdBuf::new(cmd::RESOURCE_UNREF);
             unref.u32(rid);
             let _ = self.send_cmd(&unref);
@@ -368,8 +509,12 @@ unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: GpuTransportCfg) -> i
         cfg,
         queue: None,
         negotiated: 0,
-        cmd_buf: None,
-        resp_buf: None,
+        cmd_bufs: [None; CMD_POOL],
+        resp_bufs: [None; CMD_POOL],
+        slot_head: [u16::MAX; CMD_POOL],
+        slot_ready: [0; CMD_POOL],
+        slot_resp_len: [0; CMD_POOL],
+        cmd_next: 0,
         fb: None,
         width: 0,
         height: 0,
@@ -543,6 +688,75 @@ pub unsafe extern "C" fn virtio_gpu_flush_rect(x: u32, y: u32, w: u32, h: u32) -
     with_dev(|d| d.flush_rect(x, y, w, h)).unwrap_or(-1)
 }
 
+/// C ABI: non-blocking raw control command submit (cmd is a wire-format virtio-gpu command).
+/// `notify` != 0 rings the doorbell immediately; 0 defers it to `virtio_gpu_cmd_kick()`
+/// (batch doorbell). Returns the slot id or negative errno. Up to CMD_POOL commands may be in
+/// flight concurrently.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_submit_raw(cmd: *const u8, len: usize, notify: u8) -> i32 {
+    if cmd.is_null() || len == 0 || len > CMD_BUF_LEN {
+        return -22;
+    }
+    let slice = core::slice::from_raw_parts(cmd, len);
+    with_dev(|d| d.submit_raw(slice, notify != 0)).unwrap_or(-1)
+}
+
+/// C ABI: non-blocking flush of one rectangle: enqueue TRANSFER_TO_HOST_2D + RESOURCE_FLUSH
+/// without waiting. Returns 0 or negative. `kick()` submits all queued commands at once.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_flush_rect_async(x: u32, y: u32, w: u32, h: u32) -> i32 {
+    with_dev(|d| {
+        if !d.ready {
+            return -19;
+        }
+        let (fw, fh) = (d.width, d.height);
+        if x >= fw || y >= fh || w == 0 || h == 0 {
+            return 0;
+        }
+        let w = w.min(fw - x);
+        let h = h.min(fh - y);
+        let rid = d.resource_id;
+        let mut c = CmdBuf::new(cmd::TRANSFER_TO_HOST_2D);
+        c.rect(x, y, w, h);
+        c.u64((y as u64) * (d.stride as u64) + (x as u64) * 4);
+        c.u32(rid);
+        c.u32(0);
+        let r = d.submit_raw(c.as_slice(), false);
+        if r < 0 {
+            return r;
+        }
+        let mut f = CmdBuf::new(cmd::RESOURCE_FLUSH);
+        f.rect(x, y, w, h);
+        f.u32(rid);
+        f.u32(0);
+        let r2 = d.submit_raw(f.as_slice(), false);
+        if r2 < 0 {
+            return r2;
+        }
+        0
+    })
+    .unwrap_or(-1)
+}
+
+/// C ABI: ring the controlq doorbell once for a batch of deferred submits.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_cmd_kick() -> i32 {
+    with_dev(|d| { d.kick(); 0 }).unwrap_or(-1)
+}
+
+/// C ABI: non-blocking reap: copy one completed command's response into `out` (up to `cap`).
+/// Returns response length (>0) for a completion, 0 when none is complete, or negative errno.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_cmd_poll(out: *mut u8, cap: usize) -> i32 {
+    with_dev(|d| d.poll_cmd(out, cap)).unwrap_or(-1)
+}
+
+/// C ABI: number of in-flight control commands.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_inflight() -> i32 {
+    with_dev(|d| d.inflight()).unwrap_or(-1)
+}
+
 /// C ABI: tear down the device.
 #[no_mangle]
 pub unsafe extern "C" fn virtio_gpu_shutdown() {
@@ -553,9 +767,24 @@ pub unsafe extern "C" fn virtio_gpu_shutdown() {
         if let Some(q) = d.queue {
             d.hal.dma_free(*q.buffer());
         }
-        for b in [d.cmd_buf, d.resp_buf, d.fb].into_iter().flatten() {
+        for b in d.cmd_bufs.into_iter().flatten() {
+            d.hal.dma_free(b);
+        }
+        for b in d.resp_bufs.into_iter().flatten() {
+            d.hal.dma_free(b);
+        }
+        if let Some(b) = d.fb {
             d.hal.dma_free(b);
         }
     }
     IN_USE.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn gpu_command_pool_sizes() {
+        assert!(super::CMD_POOL >= 4);
+        assert!(super::CMD_POOL <= super::CTRL_Q_SIZE as usize);
+    }
 }

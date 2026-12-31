@@ -295,7 +295,7 @@ evsnd_chan_io(void *arg)
 			memcpy(ssc->tmp, sndbuf_getbufofs(ch->buf,
 			    sndbuf_getreadyptr(ch->buf)), n);
 			mtx_unlock(&ssc->lock);
-			(void)virtio_snd_pcm_write(ssc->stream_id, ssc->tmp, n);
+			(void)virtio_snd_pcm_write_inst(0, ssc->stream_id, ssc->tmp, n);
 			mtx_lock(&ssc->lock);
 			ch->ptr = (ch->ptr + n) % ch->buf->bufsize;
 		}
@@ -326,10 +326,10 @@ evsnd_chan_trigger(kobj_t obj, void *data, int go)
 		ch->ptr = 0;
 		ch->run = 1;
 		mtx_unlock(&ssc->lock);
-		rc = virtio_snd_pcm_setup(ssc->stream_id, ch->buf->bufsize,
+		rc = virtio_snd_pcm_setup_inst(0, ssc->stream_id, ch->buf->bufsize,
 		    ch->buf->blksz, 2, 5 /* S16 */, evsnd_rate_code(rate));
 		if (rc == 0)
-			rc = virtio_snd_pcm_start(ssc->stream_id, 1);
+			rc = virtio_snd_pcm_start_inst(0, ssc->stream_id, 1);
 		mtx_lock(&ssc->lock);
 		callout_reset(&ssc->callout, 1, evsnd_chan_io, ssc);
 		break;
@@ -339,7 +339,7 @@ evsnd_chan_trigger(kobj_t obj, void *data, int go)
 		ch->run = 0;
 		callout_stop(&ssc->callout);
 		mtx_unlock(&ssc->lock);
-		(void)virtio_snd_pcm_start(ssc->stream_id, 0);
+		(void)virtio_snd_pcm_start_inst(0, ssc->stream_id, 0);
 		return (0);
 	default:
 		break;
@@ -523,7 +523,7 @@ evcore_rng_read(void *buf, u_int max)
 
 	if (max > 64)
 		max = 64;
-	n = virtio_rng_read((uint8_t *)buf, max);
+	n = virtio_rng_read_inst(0, (uint8_t *)buf, max);
 	return (n > 0 ? (u_int)n : 0);
 }
 
@@ -2243,7 +2243,7 @@ evcore_attach(device_t dev)
 		device_printf(dev, t.pass ? "RNG_TEST PASS\n" : "RNG_TEST FAIL\n");
 		/* Re-init after the selftest shut the device down and register as a
 		 * native random(4) entropy source. */
-		if (virtio_rng_init_pci(&sc->hal, &bars) == 0) {
+		if (virtio_rng_init_pci_inst(0, &sc->hal, &bars) == 0) {
 			sc->rng_src.rs_ident = "VirtIO Entropy Adapter (evcore)";
 			sc->rng_src.rs_source = RANDOM_PURE_VIRTIO;
 			sc->rng_src.rs_read = evcore_rng_read;
@@ -2448,7 +2448,7 @@ evcore_attach(device_t dev)
 		    t.streams, t.direction, t.setup_rc, t.play_rc);
 		device_printf(dev, t.pass ? "SND_TEST PASS\n" : "SND_TEST FAIL\n");
 		sc->snd_mode = 1;
-		if (virtio_snd_init_pci(&sc->hal, &bars) != 0) {
+		if (virtio_snd_init_pci_inst(0, &sc->hal, &bars) != 0) {
 			device_printf(dev, "virtio_snd_init_pci (native) failed\n");
 			evcore_unmap_bars(sc);
 			return (ENXIO);
@@ -2578,7 +2578,7 @@ evcore_detach(device_t dev)
 	}
 	if (sc->rng_mode) {
 		random_source_deregister(&sc->rng_src);
-		virtio_rng_shutdown();
+		virtio_rng_shutdown_inst(0);
 		sc->rng_mode = 0;
 		evcore_unmap_bars(sc);
 		return (0);
@@ -2602,7 +2602,7 @@ evcore_detach(device_t dev)
 	if (sc->snd_mode && sc->snd_sc != NULL) {
 		evsnd_sc = NULL;
 		sc->snd_sc = NULL;
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 		sc->snd_mode = 0;
 	}
 	if (sc->rng_mode || sc->balloon_mode ||

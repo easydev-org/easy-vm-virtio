@@ -2436,7 +2436,7 @@ static int evaux_rng_read(struct hwrng *rng, void *data, size_t max, bool wait)
 	int rc;
 
 	(void)wait;
-	rc = virtio_rng_read((uint8_t *)data, max);
+	rc = virtio_rng_read_inst(0, (uint8_t *)data, max);
 	if (rc < 0)
 		return 0;
 	return rc;
@@ -2549,7 +2549,7 @@ static int evsnd_open(struct snd_pcm_substream *substream)
 	int i;
 
 	(void)d;
-	if (virtio_snd_pcm_info(d->snd_stream_id, &dir, &feats, &formats, &rates,
+	if (virtio_snd_pcm_info_inst(0, d->snd_stream_id, &dir, &feats, &formats, &rates,
 				(uint8_t *)&chmin, (uint8_t *)&chmax) != 0)
 		return -ENODEV;
 	if (formats & (1ULL << 4))
@@ -2620,7 +2620,7 @@ static int evsnd_hw_params(struct snd_pcm_substream *substream,
 	if (!period_bytes)
 		return -EINVAL;
 	d->snd_period_bytes = period_bytes;
-	rc = virtio_snd_pcm_setup(d->snd_stream_id, d->snd_buffer_bytes,
+	rc = virtio_snd_pcm_setup_inst(0, d->snd_stream_id, d->snd_buffer_bytes,
 				  d->snd_period_bytes, d->snd_channels,
 				  d->snd_fmt, d->snd_rate);
 	if (rc != 0)
@@ -2632,7 +2632,7 @@ static int evsnd_hw_free(struct snd_pcm_substream *substream)
 {
 	struct evaux_dev *d = snd_pcm_substream_chip(substream);
 
-	(void)virtio_snd_pcm_release(d->snd_stream_id);
+	(void)virtio_snd_pcm_release_inst(0, d->snd_stream_id);
 	return 0;
 }
 
@@ -2642,7 +2642,7 @@ static int evsnd_prepare(struct snd_pcm_substream *substream)
 	int rc;
 
 	d->snd_hw_ptr = 0;
-	rc = virtio_snd_pcm_setup(d->snd_stream_id, d->snd_buffer_bytes,
+	rc = virtio_snd_pcm_setup_inst(0, d->snd_stream_id, d->snd_buffer_bytes,
 				  d->snd_period_bytes, d->snd_channels,
 				  d->snd_fmt, d->snd_rate);
 	if (rc != 0)
@@ -2658,7 +2658,7 @@ static int evsnd_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		if (virtio_snd_pcm_start(d->snd_stream_id, 1) != 0)
+		if (virtio_snd_pcm_start_inst(0, d->snd_stream_id, 1) != 0)
 			return -EIO;
 		d->snd_running = 1;
 		wake_up_process(d->snd_thread);
@@ -2667,7 +2667,7 @@ static int evsnd_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		d->snd_running = 0;
-		(void)virtio_snd_pcm_start(d->snd_stream_id, 0);
+		(void)virtio_snd_pcm_start_inst(0, d->snd_stream_id, 0);
 		return 0;
 	default:
 		return -EINVAL;
@@ -2751,7 +2751,7 @@ static int evsnd_thread(void *arg)
 		}
 		snd_pcm_stream_unlock_irqrestore(substream, flags);
 
-		rc = virtio_snd_pcm_write(d->snd_stream_id, tmp, bytes);
+		rc = virtio_snd_pcm_write_inst(0, d->snd_stream_id, tmp, bytes);
 		if (rc < 0) {
 			msleep(2);
 			continue;
@@ -2781,7 +2781,7 @@ static void evsnd_free(struct evaux_dev *d)
 		d->snd_pcm = NULL;
 		d->snd_sub = NULL;
 	}
-	virtio_snd_shutdown();
+	virtio_snd_shutdown_inst(0);
 }
 
 static int evsnd_register(struct evaux_dev *d, struct pci_dev *pdev)
@@ -2795,13 +2795,13 @@ static int evsnd_register(struct evaux_dev *d, struct pci_dev *pdev)
 	uint32_t streams = 0;
 	int rc, i;
 
-	if (virtio_snd_init_pci(&d->hal, &d->snd_bars) != 0)
+	if (virtio_snd_init_pci_inst(0, &d->hal, &d->snd_bars) != 0)
 		return -ENODEV;
 	/* locate an OUTPUT stream */
-	virtio_snd_counts(NULL, &streams, NULL, NULL);
+	virtio_snd_counts_inst(0, NULL, &streams, NULL, NULL);
 	for (i = 0; i < (int)streams && i < 8; i++) {
 		dir = 0;
-		if (virtio_snd_pcm_info(i, &dir, &feats, &formats, &rates,
+		if (virtio_snd_pcm_info_inst(0, i, &dir, &feats, &formats, &rates,
 					(uint8_t *)&chmin, (uint8_t *)&chmax) == 0 &&
 		    dir == 0) {
 			d->snd_stream_id = (u32)i;
@@ -2809,12 +2809,12 @@ static int evsnd_register(struct evaux_dev *d, struct pci_dev *pdev)
 		}
 	}
 	if (i >= (int)streams || i >= 8) {
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 		return -ENODEV;
 	}
 	rc = snd_card_new(&pdev->dev, -1, "evcore-snd", THIS_MODULE, 0, &card);
 	if (rc < 0) {
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 		return rc;
 	}
 	strscpy(card->driver, "evcore-snd", sizeof(card->driver));
@@ -2824,7 +2824,7 @@ static int evsnd_register(struct evaux_dev *d, struct pci_dev *pdev)
 	rc = snd_pcm_new(card, "evcore-snd", 0, 1, 0, &pcm);
 	if (rc < 0) {
 		snd_card_free(card);
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 		return rc;
 	}
 	pcm->nonatomic = true;
@@ -2835,13 +2835,13 @@ static int evsnd_register(struct evaux_dev *d, struct pci_dev *pdev)
 					    64 * 1024, 64 * 1024);
 	if (rc < 0) {
 		snd_card_free(card);
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 		return rc;
 	}
 	sub = pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
 	if (!sub) {
 		snd_card_free(card);
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 		return -ENODEV;
 	}
 	d->snd_card = card;
@@ -2853,7 +2853,7 @@ static int evsnd_register(struct evaux_dev *d, struct pci_dev *pdev)
 	if (rc < 0) {
 		d->snd_card = NULL;
 		snd_card_free(card);
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 		return rc;
 	}
 	d->snd_thread = kthread_run(evsnd_thread, d, "evcore-snd");
@@ -2897,7 +2897,7 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		ev_rng_selftest(&d->hal, &bars, &t);
 		dev_info(&pdev->dev, "virtio-rng selftest %s (n1=%d n2=%d)\n",
 			 t.pass ? "PASS" : "FAIL", t.n1, t.n2);
-		if (virtio_rng_init_pci(&d->hal, &bars) != 0) {
+		if (virtio_rng_init_pci_inst(0, &d->hal, &bars) != 0) {
 			rc = -ENODEV;
 			goto err_unmap;
 		}
@@ -2908,7 +2908,7 @@ static int evaux_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		rc = hwrng_register(&d->rng);
 		if (rc) {
 			dev_warn(&pdev->dev, "hwrng_register failed %d\n", rc);
-			virtio_rng_shutdown();
+			virtio_rng_shutdown_inst(0);
 			goto err_unmap;
 		}
 		d->rng_registered = 1;
@@ -3038,7 +3038,7 @@ static void evaux_remove(struct pci_dev *pdev)
 	if (d->rng_registered)
 		hwrng_unregister(&d->rng);
 	if (d->did == 0x1044)
-		virtio_rng_shutdown();
+		virtio_rng_shutdown_inst(0);
 	if (d->input_thread) {
 		d->input_stop = 1;
 		kthread_stop(d->input_thread);

@@ -5,7 +5,7 @@
  * The driver is a normal PnP function driver: AddDevice attaches an FDO to the
  * PCI PDO, IRP_MN_START_DEVICE maps the BARs and initialises the core, and a
  * control device \Device\EvioRng (\DosDevices\EvioRng) serves read requests
- * with random bytes from virtio_rng_read().
+ * with random bytes from virtio_rng_read_inst(0, ).
  */
 #include <ntddk.h>
 #include <stdint.h>
@@ -249,7 +249,7 @@ static NTSTATUS ev_rng_hw_start(PEVIO_RNG_DEVEXT d)
     d->hal.page_size = h_page_size;
     d->hal.log = h_log;
 
-    rc = virtio_rng_init_pci(&d->hal, &d->barmap);
+    rc = virtio_rng_init_pci_inst(0, &d->hal, &d->barmap);
     ev_rng_report_num("init_rc", (unsigned long)rc);
     if (rc != 0)
         return STATUS_UNSUCCESSFUL;
@@ -260,7 +260,7 @@ static NTSTATUS ev_rng_hw_start(PEVIO_RNG_DEVEXT d)
 static void ev_rng_hw_stop(PEVIO_RNG_DEVEXT d)
 {
     if (d->HwReady) {
-        virtio_rng_shutdown();
+        virtio_rng_shutdown_inst(0);
         d->HwReady = FALSE;
     }
     ev_rng_unmap_bars(d);
@@ -281,7 +281,7 @@ static NTSTATUS ev_rng_pnp(PDEVICE_OBJECT fdo, PIRP irp)
         ev_rng_report_num("slot", d->Slot);
         ev_rng_report_num("hw_start", (unsigned long)ev_rng_hw_start(d));
         d->Started = TRUE;
-        ev_rng_report_num("feats_lo", (unsigned long)(virtio_rng_features() & 0xffffffffULL));
+        ev_rng_report_num("feats_lo", (unsigned long)(virtio_rng_features_inst(0) & 0xffffffffULL));
         ev_rng_report_flush();
         IoSkipCurrentIrpStackLocation(irp);
         return IoCallDriver(d->Lower, irp);
@@ -356,7 +356,7 @@ static NTSTATUS ev_rng_read(PDEVICE_OBJECT dev, PIRP irp)
             ULONG chunk = len - done;
             int32_t n;
             if (chunk > 256) chunk = 256;
-            n = virtio_rng_read(buf + done, chunk);
+            n = virtio_rng_read_inst(0, buf + done, chunk);
             if (n <= 0) {
                 if (done == 0) st = STATUS_UNSUCCESSFUL;
                 break;
@@ -395,7 +395,7 @@ static NTSTATUS ev_rng_ioctl(PDEVICE_OBJECT dev, PIRP irp)
         out[0] = (d && d->HwReady) ? 1 : 0;
         out[1] = d ? (ULONG)d->reads : 0;
         out[2] = d ? (ULONG)d->bytes : 0;
-        out[3] = d ? (ULONG)(virtio_rng_features() & 0xffffffffULL) : 0;
+        out[3] = d ? (ULONG)(virtio_rng_features_inst(0) & 0xffffffffULL) : 0;
         irp->IoStatus.Information = 16;
         break;
     default:

@@ -256,7 +256,7 @@ static NTSTATUS ev_snd_hw_start(PEVIO_SND_DEVEXT d)
     d->hal.page_size = h_page_size;
     d->hal.log = h_log;
 
-    rc = virtio_snd_init_pci(&d->hal, &d->barmap);
+    rc = virtio_snd_init_pci_inst(0, &d->hal, &d->barmap);
     ev_snd_report_num("init_rc", (unsigned long)rc);
     if (rc != 0)
         return STATUS_UNSUCCESSFUL;
@@ -267,7 +267,7 @@ static NTSTATUS ev_snd_hw_start(PEVIO_SND_DEVEXT d)
 static void ev_snd_hw_stop(PEVIO_SND_DEVEXT d)
 {
     if (d->HwReady) {
-        virtio_snd_shutdown();
+        virtio_snd_shutdown_inst(0);
         d->HwReady = FALSE;
     }
     ev_snd_unmap_bars(d);
@@ -290,13 +290,13 @@ static NTSTATUS ev_snd_pnp(PDEVICE_OBJECT fdo, PIRP irp)
         d->Started = TRUE;
         {
             uint32_t j = 0, s = 0, c = 0, ctl = 0;
-            int32_t rc = d->HwReady ? virtio_snd_counts(&j, &s, &c, &ctl) : -1;
+            int32_t rc = d->HwReady ? virtio_snd_counts_inst(0, &j, &s, &c, &ctl) : -1;
             ev_snd_report_num("counts_rc", (unsigned long)rc);
             ev_snd_report_num("jacks", j);
             ev_snd_report_num("streams", s);
             ev_snd_report_num("chmaps", c);
             ev_snd_report_num("controls", ctl);
-            ev_snd_report_num("feats_lo", (unsigned long)(virtio_snd_features() & 0xffffffffULL));
+            ev_snd_report_num("feats_lo", (unsigned long)(virtio_snd_features_inst(0) & 0xffffffffULL));
         }
         ev_snd_report_flush();
         IoSkipCurrentIrpStackLocation(irp);
@@ -366,10 +366,10 @@ static NTSTATUS ev_snd_ioctl(PDEVICE_OBJECT dev, PIRP irp)
     case IOCTL_EVIO_SND_QUERY: {
         uint32_t j = 0, s = 0, c = 0, ctl = 0;
         if (outlen < 24) { st = STATUS_BUFFER_TOO_SMALL; break; }
-        virtio_snd_counts(&j, &s, &c, &ctl);
+        virtio_snd_counts_inst(0, &j, &s, &c, &ctl);
         buf[0] = 1;
         buf[1] = j; buf[2] = s; buf[3] = c; buf[4] = ctl;
-        buf[5] = (ULONG)(virtio_snd_features() & 0xffffffffULL);
+        buf[5] = (ULONG)(virtio_snd_features_inst(0) & 0xffffffffULL);
         irp->IoStatus.Information = 24;
         break;
     }
@@ -380,7 +380,7 @@ static NTSTATUS ev_snd_ioctl(PDEVICE_OBJECT dev, PIRP irp)
         uint64_t formats = 0, rates = 0;
         int32_t rc;
         if (outlen < 36) { st = STATUS_BUFFER_TOO_SMALL; break; }
-        rc = virtio_snd_pcm_info(sid, &dir, &feats, &formats, &rates, &chmin, &chmax);
+        rc = virtio_snd_pcm_info_inst(0, sid, &dir, &feats, &formats, &rates, &chmin, &chmax);
         buf[0] = (ULONG)rc;
         buf[1] = dir;
         buf[2] = feats;
@@ -396,7 +396,7 @@ static NTSTATUS ev_snd_ioctl(PDEVICE_OBJECT dev, PIRP irp)
     case IOCTL_EVIO_SND_PLAY: {
         uint32_t sid = (inlen >= 4) ? buf[0] : 0;
         uint32_t frames = (inlen >= 8) ? buf[1] : 256;
-        int32_t rc = virtio_snd_play_silence(sid, frames);
+        int32_t rc = virtio_snd_play_silence_inst(0, sid, frames);
         if (outlen < 4) { st = STATUS_BUFFER_TOO_SMALL; break; }
         buf[0] = (ULONG)rc;
         irp->IoStatus.Information = 4;
@@ -409,23 +409,23 @@ static NTSTATUS ev_snd_ioctl(PDEVICE_OBJECT dev, PIRP irp)
         uint64_t formats = 0, rates = 0;
         int32_t rc = 0;
         if (outlen < 20) { st = STATUS_BUFFER_TOO_SMALL; break; }
-        if (virtio_snd_counts(&j, &s, &c, &ctl) != 0 || s == 0) {
+        if (virtio_snd_counts_inst(0, &j, &s, &c, &ctl) != 0 || s == 0) {
             buf[0] = (ULONG)-1; irp->IoStatus.Information = 4; break;
         }
         for (uint32_t i = 0; i < s; i++) {
-            if (virtio_snd_pcm_info(i, &dir, &feats, &formats, &rates, &chmin, &chmax) == 0 && dir == 0) {
+            if (virtio_snd_pcm_info_inst(0, i, &dir, &feats, &formats, &rates, &chmin, &chmax) == 0 && dir == 0) {
                 sid = i;
                 break;
             }
         }
-        rc = virtio_snd_pcm_setup(sid, 4096, 1024, 2, 5 /*S16*/, 7 /*48000*/);
+        rc = virtio_snd_pcm_setup_inst(0, sid, 4096, 1024, 2, 5 /*S16*/, 7 /*48000*/);
         buf[0] = (ULONG)rc;
         buf[1] = 0; buf[2] = 0; buf[3] = 0; buf[4] = sid;
         if (rc == 0) {
-            buf[1] = (ULONG)virtio_snd_pcm_start(sid, 1);
-            buf[2] = (ULONG)virtio_snd_play_silence(sid, 256);
-            buf[3] = (ULONG)virtio_snd_pcm_start(sid, 0);
-            buf[4] = (ULONG)virtio_snd_pcm_release(sid);
+            buf[1] = (ULONG)virtio_snd_pcm_start_inst(0, sid, 1);
+            buf[2] = (ULONG)virtio_snd_play_silence_inst(0, sid, 256);
+            buf[3] = (ULONG)virtio_snd_pcm_start_inst(0, sid, 0);
+            buf[4] = (ULONG)virtio_snd_pcm_release_inst(0, sid);
         }
         irp->IoStatus.Information = 20;
         break;

@@ -353,20 +353,20 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
         }
         virtio_core::device_id::RNG => {
             if !want("rng") { return out; }
-            let rc = unsafe { virtio_core::rng_dev::virtio_rng_init_pci(hal, bars) };
+            let rc = unsafe { virtio_core::rng_dev::virtio_rng_init_pci_inst(0, hal, bars) };
             if rc != 0 {
                 out.push(SelftestResult { name: "RNG", pass: false });
                 return out;
             }
-            let feats = unsafe { virtio_core::rng_dev::virtio_rng_features() };
+            let feats = unsafe { virtio_core::rng_dev::virtio_rng_features_inst(0) };
             let mut a = [0u8; 32];
             let mut b = [0u8; 32];
-            let n1 = unsafe { virtio_core::rng_dev::virtio_rng_read(a.as_mut_ptr(), 32) };
-            let n2 = unsafe { virtio_core::rng_dev::virtio_rng_read(b.as_mut_ptr(), 32) };
+            let n1 = unsafe { virtio_core::rng_dev::virtio_rng_read_inst(0, a.as_mut_ptr(), 32) };
+            let n2 = unsafe { virtio_core::rng_dev::virtio_rng_read_inst(0, b.as_mut_ptr(), 32) };
             let pass = n1 == 32 && n2 == 32 && a != [0u8; 32] && a != b;
             eprintln!("evcore-redox: rng feats=0x{:x} n1={} n2={} data={:02x}{:02x}{:02x}{:02x}",
                 feats, n1, n2, a[0], a[1], a[2], a[3]);
-            unsafe { virtio_core::rng_dev::virtio_rng_shutdown() };
+            unsafe { virtio_core::rng_dev::virtio_rng_shutdown_inst(0) };
             out.push(SelftestResult { name: "RNG", pass });
         }
         virtio_core::device_id::BALLOON => {
@@ -398,15 +398,15 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
         }
         virtio_core::device_id::NET => {
             if !want("net") { return out; }
-            let rc = unsafe { virtio_core::net_dev::virtio_net_init_pci(hal, bars) };
+            let rc = unsafe { virtio_core::net_dev::virtio_net_init_pci_inst(0, hal, bars) };
             if rc != 0 {
                 out.push(SelftestResult { name: "NET", pass: false });
                 return out;
             }
-            let feats = unsafe { virtio_core::net_dev::virtio_net_features() };
+            let feats = unsafe { virtio_core::net_dev::virtio_net_features_inst(0) };
             let mut mac = [0u8; 6];
-            unsafe { virtio_core::net_dev::virtio_net_mac(mac.as_mut_ptr()) };
-            let link = unsafe { virtio_core::net_dev::virtio_net_link_up() };
+            unsafe { virtio_core::net_dev::virtio_net_mac_inst(0, mac.as_mut_ptr()) };
+            let link = unsafe { virtio_core::net_dev::virtio_net_link_up_inst(0) };
             let mut frame = [0u8; 60];
             frame[..6].copy_from_slice(&[0xff; 6]);
             frame[6..12].copy_from_slice(&mac);
@@ -423,12 +423,12 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
             frame[22..28].copy_from_slice(&mac);
             frame[28..32].copy_from_slice(&[10, 0, 2, 15]);
             frame[38..42].copy_from_slice(&[10, 0, 2, 2]);
-            let tx = unsafe { virtio_core::net_dev::virtio_net_tx(frame.as_ptr(), 60) };
+            let tx = unsafe { virtio_core::net_dev::virtio_net_tx_inst(0, frame.as_ptr(), 60) };
             let mut rxbuf = [0u8; 64];
-            let rx = unsafe { virtio_core::net_dev::virtio_net_rx(rxbuf.as_mut_ptr(), rxbuf.len()) };
+            let rx = unsafe { virtio_core::net_dev::virtio_net_rx_inst(0, rxbuf.as_mut_ptr(), rxbuf.len()) };
             eprintln!("evcore-redox: net feats=0x{:x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} tx={} rx={}",
                 feats, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], link, tx, rx);
-            unsafe { virtio_core::net_dev::virtio_net_shutdown() };
+            unsafe { virtio_core::net_dev::virtio_net_shutdown_inst(0) };
             out.push(SelftestResult { name: "NET", pass: tx == 60 && rx >= 0 && mac.iter().any(|&b| b != 0) });
         }
         virtio_core::device_id::EVIO_CHANNEL => {
@@ -530,14 +530,14 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
         }
         virtio_core::device_id::SND => {
             if !want("snd") { return out; }
-            let rc = unsafe { virtio_core::snd_dev::virtio_snd_init_pci(hal, bars) };
+            let rc = unsafe { virtio_core::snd_dev::virtio_snd_init_pci_inst(0, hal, bars) };
             if rc != 0 {
                 out.push(SelftestResult { name: "SND", pass: false });
                 return out;
             }
-            let feats = unsafe { virtio_core::snd_dev::virtio_snd_features() };
+            let feats = unsafe { virtio_core::snd_dev::virtio_snd_features_inst(0) };
             let (mut jacks, mut streams, mut chmaps, mut controls) = (0u32, 0u32, 0u32, 0u32);
-            unsafe { virtio_core::snd_dev::virtio_snd_counts(&mut jacks, &mut streams, &mut chmaps, &mut controls) };
+            unsafe { virtio_core::snd_dev::virtio_snd_counts_inst(0, &mut jacks, &mut streams, &mut chmaps, &mut controls) };
             let mut stream_id = 0u32;
             let mut found = false;
             for i in 0..streams.min(8) {
@@ -547,7 +547,7 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
                 let mut rt = 0u64;
                 let mut cmin = 0u8;
                 let mut cmax = 0u8;
-                if unsafe { virtio_core::snd_dev::virtio_snd_pcm_info(i, &mut d, &mut pf, &mut fm, &mut rt, &mut cmin, &mut cmax) } == 0 && d == 0 {
+                if unsafe { virtio_core::snd_dev::virtio_snd_pcm_info_inst(0, i, &mut d, &mut pf, &mut fm, &mut rt, &mut cmin, &mut cmax) } == 0 && d == 0 {
                     stream_id = i;
                     found = true;
                     break;
@@ -559,15 +559,15 @@ fn run_selftests(dev: &PciDev, hal_ctx: &HalCtx, hal: &HalTable, bars: &BarMap, 
             let mut stop = -1;
             let mut release = -1;
             if found {
-                setup = unsafe { virtio_core::snd_dev::virtio_snd_pcm_setup(stream_id, 4096, 1024, 2, 5, 7) };
+                setup = unsafe { virtio_core::snd_dev::virtio_snd_pcm_setup_inst(0, stream_id, 4096, 1024, 2, 5, 7) };
                 if setup == 0 {
-                    start = unsafe { virtio_core::snd_dev::virtio_snd_pcm_start(stream_id, 1) };
-                    play = unsafe { virtio_core::snd_dev::virtio_snd_play_silence(stream_id, 256) };
-                    stop = unsafe { virtio_core::snd_dev::virtio_snd_pcm_start(stream_id, 0) };
-                    release = unsafe { virtio_core::snd_dev::virtio_snd_pcm_release(stream_id) };
+                    start = unsafe { virtio_core::snd_dev::virtio_snd_pcm_start_inst(0, stream_id, 1) };
+                    play = unsafe { virtio_core::snd_dev::virtio_snd_play_silence_inst(0, stream_id, 256) };
+                    stop = unsafe { virtio_core::snd_dev::virtio_snd_pcm_start_inst(0, stream_id, 0) };
+                    release = unsafe { virtio_core::snd_dev::virtio_snd_pcm_release_inst(0, stream_id) };
                 }
             }
-            unsafe { virtio_core::snd_dev::virtio_snd_shutdown() };
+            unsafe { virtio_core::snd_dev::virtio_snd_shutdown_inst(0) };
             eprintln!("evcore-redox: snd feats=0x{:x} streams={} setup={} start={} play={} stop={} release={}", feats, streams, setup, start, play, stop, release);
             let pass = found && setup == 0 && start == 0 && play == 0;
             out.push(SelftestResult { name: "SND", pass });
@@ -1759,7 +1759,7 @@ fn register_native_rng(devs: &[PciDev]) -> Option<String> {
     let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
     unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
     let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
-        virtio_core::rng_dev::virtio_rng_init_pci(&hal, &bars)
+        virtio_core::rng_dev::virtio_rng_init_pci_inst(0, &hal, &bars)
     });
     if rc != 0 {
         eprintln!("evcore-redox: virtio-rng init failed rc={}", rc);
@@ -1768,10 +1768,10 @@ fn register_native_rng(devs: &[PciDev]) -> Option<String> {
     }
     let mut buf = [0u8; 64];
     let n = with_core(dev.bus, dev.dev, dev.func, || unsafe {
-        virtio_core::rng_dev::virtio_rng_read(buf.as_mut_ptr(), buf.len())
+        virtio_core::rng_dev::virtio_rng_read_inst(0, buf.as_mut_ptr(), buf.len())
     });
     with_core(dev.bus, dev.dev, dev.func, || unsafe {
-        virtio_core::rng_dev::virtio_rng_shutdown()
+        virtio_core::rng_dev::virtio_rng_shutdown_inst(0)
     });
     unsafe { drop(Box::from_raw(ctx_ptr)); }
     if n <= 0 {
@@ -2250,7 +2250,7 @@ fn register_native_snd(devs: &[PciDev]) -> Option<SndDev> {
     let cmd = unsafe { cfg_read32(dev.bus, dev.dev, dev.func, 0x04) } & 0xffff;
     unsafe { cfg_write32(dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x6) & !(0x400 | 0x700)) };
     let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
-        virtio_core::snd_dev::virtio_snd_init_pci(hal as *const HalTable, &bars)
+        virtio_core::snd_dev::virtio_snd_init_pci_inst(0, hal as *const HalTable, &bars)
     });
     if rc != 0 {
         eprintln!("evcore-redox: virtio-snd init failed rc={}", rc);
@@ -2259,7 +2259,7 @@ fn register_native_snd(devs: &[PciDev]) -> Option<SndDev> {
     }
     let (mut jacks, mut streams, mut chmaps, mut controls) = (0u32, 0u32, 0u32, 0u32);
     with_core(dev.bus, dev.dev, dev.func, || unsafe {
-        virtio_core::snd_dev::virtio_snd_counts(&mut jacks, &mut streams, &mut chmaps, &mut controls)
+        virtio_core::snd_dev::virtio_snd_counts_inst(0, &mut jacks, &mut streams, &mut chmaps, &mut controls)
     });
     let mut stream_id = 0u32;
     let mut found = false;
@@ -2271,7 +2271,7 @@ fn register_native_snd(devs: &[PciDev]) -> Option<SndDev> {
         let mut cmin = 0u8;
         let mut cmax = 0u8;
         let got = with_core(dev.bus, dev.dev, dev.func, || unsafe {
-            virtio_core::snd_dev::virtio_snd_pcm_info(i, &mut d, &mut pf, &mut fm, &mut rt, &mut cmin, &mut cmax)
+            virtio_core::snd_dev::virtio_snd_pcm_info_inst(0, i, &mut d, &mut pf, &mut fm, &mut rt, &mut cmin, &mut cmax)
         });
         if got == 0 && d == 0 {
             stream_id = i;
@@ -2280,24 +2280,24 @@ fn register_native_snd(devs: &[PciDev]) -> Option<SndDev> {
         }
     }
     if !found {
-        with_core(dev.bus, dev.dev, dev.func, || unsafe { virtio_core::snd_dev::virtio_snd_shutdown() });
+        with_core(dev.bus, dev.dev, dev.func, || unsafe { virtio_core::snd_dev::virtio_snd_shutdown_inst(0) });
         eprintln!("evcore-redox: virtio-snd has no playback stream");
         return None;
     }
     let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
-        virtio_core::snd_dev::virtio_snd_pcm_setup(stream_id, 32768, 1920, 2, 5 /* S16LE */, 7 /* 48000 */)
+        virtio_core::snd_dev::virtio_snd_pcm_setup_inst(0, stream_id, 32768, 1920, 2, 5 /* S16LE */, 7 /* 48000 */)
     });
     if rc != 0 {
         eprintln!("evcore-redox: virtio-snd pcm_setup failed rc={}", rc);
-        with_core(dev.bus, dev.dev, dev.func, || unsafe { virtio_core::snd_dev::virtio_snd_shutdown() });
+        with_core(dev.bus, dev.dev, dev.func, || unsafe { virtio_core::snd_dev::virtio_snd_shutdown_inst(0) });
         return None;
     }
     let rc = with_core(dev.bus, dev.dev, dev.func, || unsafe {
-        virtio_core::snd_dev::virtio_snd_pcm_start(stream_id, 1)
+        virtio_core::snd_dev::virtio_snd_pcm_start_inst(0, stream_id, 1)
     });
     if rc != 0 {
         eprintln!("evcore-redox: virtio-snd pcm_start failed rc={}", rc);
-        with_core(dev.bus, dev.dev, dev.func, || unsafe { virtio_core::snd_dev::virtio_snd_shutdown() });
+        with_core(dev.bus, dev.dev, dev.func, || unsafe { virtio_core::snd_dev::virtio_snd_shutdown_inst(0) });
         return None;
     }
     eprintln!("evcore-redox: virtio-snd registered as native Redox /scheme/audio (stream={} 48kHz stereo S16LE)", stream_id);
@@ -2377,7 +2377,7 @@ fn serve_audio(fd: i32, d: SndDev) {
                         while done < a2 {
                             let chunk = (a2 - done).min(8184);
                             let rc = with_core(d.bus, d.dev, d.func, || unsafe {
-                                virtio_core::snd_dev::virtio_snd_pcm_write(d.stream_id, src.as_ptr().add(done), chunk)
+                                virtio_core::snd_dev::virtio_snd_pcm_write_inst(0, d.stream_id, src.as_ptr().add(done), chunk)
                             });
                             if rc <= 0 {
                                 err = true;
@@ -2450,10 +2450,10 @@ fn serve_audio(fd: i32, d: SndDev) {
             OP_FEVENT => reply(fd, &req, Ok(0), 0),
             OP_FSYNC => {
                 let r = with_core(d.bus, d.dev, d.func, || unsafe {
-                    virtio_core::snd_dev::virtio_snd_pcm_start(d.stream_id, 0)
+                    virtio_core::snd_dev::virtio_snd_pcm_start_inst(0, d.stream_id, 0)
                 });
                 let r2 = with_core(d.bus, d.dev, d.func, || unsafe {
-                    virtio_core::snd_dev::virtio_snd_pcm_start(d.stream_id, 1)
+                    virtio_core::snd_dev::virtio_snd_pcm_start_inst(0, d.stream_id, 1)
                 });
                 reply(fd, &req, if r == 0 && r2 == 0 { Ok(0) } else { Err(ERR_EIO) }, 0);
             }

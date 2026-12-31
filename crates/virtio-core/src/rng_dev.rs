@@ -1,9 +1,10 @@
 //! virtio-rng device driver with a C ABI for shims.
 //!
 //! Brings up a virtio-rng device (PCI modern or MMIO), negotiates features, and provides a
-//! synchronous (polled) `virtio_rng_read()` over queue 0 using a single device-writable
-//! descriptor. All state lives in a static, so shims can call from a kernel thread with a small
-//! stack.
+//! synchronous (polled) `virtio_rng_read()` over queue 0 as well as a parallel async API:
+//! `RNG_POOL` device-writable buffers can be posted to the queue at once, so a caller can
+//! issue several requests before reaping any completion (no single-in-flight serialisation).
+//! Multiple instances (`*_inst`) let one shim server drive several rng functions.
 
 use crate::features::*;
 use crate::hal::{DmaBuf, Hal};
@@ -12,7 +13,12 @@ use crate::queue::{SplitQueue, DESC_F_WRITE};
 use crate::rng::MAX_REQUEST;
 use crate::serial_dev::HalPtr;
 use crate::transport::DevTransport;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Number of concurrently posted random-request buffers per instance.
+pub const RNG_POOL: usize = 16;
+/// Maximum number of rng device instances.
+pub const MAX_RNG_INSTANCES: usize = 4;
 
 /// Where the virtio-rng device lives.
 #[derive(Clone, Copy)]
@@ -27,12 +33,18 @@ struct RngState {
     queue: Option<SplitQueue>,
     event_idx: bool,
     negotiated: u64,
-    buf: Option<DmaBuf>,
-    in_use: bool,
+    /// Pool of device-writable request buffers.
+    bufs: [Option<DmaBuf>; RNG_POOL],
+    /// Descriptor head currently posted for slot i, or u16::MAX when the slot is free.
+    descs: [u16; RNG_POOL],
+    /// Last completion length for slot i (valid after poll/reap).
+    lens: [u32; RNG_POOL],
+    /// Number of live completions not yet consumed by `poll`.
+    ready: u32,
 }
 
-static mut RNG: Option<RngState> = None;
-static IN_USE: AtomicBool = AtomicBool::new(false);
+static mut RNGS: [Option<RngState>; MAX_RNG_INSTANCES] = [None, None, None, None];
+static RNG_USED: AtomicU32 = AtomicU32::new(0);
 
 fn transport<'a>(hal: &'a HalPtr, cfg: &RngTransportCfg) -> Option<DevTransport<'a>> {
     match *cfg {
@@ -75,22 +87,116 @@ impl RngState {
             }
         };
         self.queue = Some(q);
-        let Some(buf) = (unsafe { self.hal.dma_alloc(MAX_REQUEST, 16) }) else {
-            return false;
-        };
-        self.buf = Some(buf);
-        self.in_use = false;
+        for i in 0..RNG_POOL {
+            self.descs[i] = u16::MAX;
+            self.lens[i] = 0;
+            let Some(buf) = (unsafe { self.hal.dma_alloc(MAX_REQUEST, 16) }) else {
+                return false;
+            };
+            self.bufs[i] = Some(buf);
+        }
+        self.ready = 0;
         if let Some(t) = transport(&self.hal, &self.cfg) {
             t.driver_ok();
         }
         true
     }
 
-    fn read(&mut self, out: &mut [u8]) -> i32 {
-        if self.in_use {
-            return -16; // EBUSY
+    /// Non-blocking submit: post one request on a free pool slot. Returns the slot id
+    /// (0..RNG_POOL-1) or negative errno (-16 when the pool is full). Completion is reaped by
+    /// `poll()` (or a later `read()`).
+    fn submit(&mut self) -> i32 {
+        let Some(q) = self.queue.as_mut() else { return -19 };
+        let mut slot = None;
+        for i in 0..RNG_POOL {
+            if self.descs[i] == u16::MAX {
+                slot = Some(i);
+                break;
+            }
         }
-        let Some(b) = self.buf else { return -19 };
+        let Some(i) = slot else { return -16; };
+        let Some(b) = self.bufs[i] else { return -19 };
+        let Some(head) = q.alloc_desc() else { return -16; };
+        q.set_desc(head, b.dma, MAX_REQUEST as u32, DESC_F_WRITE, u16::MAX);
+        unsafe { q.publish(&self.hal, head) };
+        self.descs[i] = head;
+        if let Some(t) = transport(&self.hal, &self.cfg) {
+            t.notify(0);
+        }
+        i as i32
+    }
+
+    /// Reap all completed descriptors into `ready` (non-blocking). Returns completions reaped.
+    fn reap(&mut self) -> i32 {
+        let mut n = 0;
+        loop {
+            let got = self.queue.as_mut().and_then(|q| q.pop_used(&self.hal));
+            let Some((id, len)) = got else { break };
+            let head = id as u16;
+            if let Some(q) = self.queue.as_mut() {
+                q.free_chain(head);
+            }
+            for i in 0..RNG_POOL {
+                if self.descs[i] == head {
+                    if let Some(b) = self.bufs[i] {
+                        unsafe { self.hal.dma_sync_for_cpu(&b) };
+                    }
+                    self.descs[i] = u16::MAX;
+                    self.lens[i] = len;
+                    self.ready = self.ready.saturating_add(1);
+                    n += 1;
+                    break;
+                }
+            }
+        }
+        n
+    }
+
+    /// Copy up to `out.len()` random bytes from a completed slot into `out`. Reaps first.
+    /// Returns bytes copied, 0 when none ready, or negative errno.
+    fn poll(&mut self, out: &mut [u8]) -> i32 {
+        self.reap();
+        for i in 0..RNG_POOL {
+            if self.descs[i] == u16::MAX && self.lens[i] != 0 {
+                let len = self.lens[i] as usize;
+                self.lens[i] = 0;
+                if self.ready > 0 {
+                    self.ready -= 1;
+                }
+                let Some(b) = self.bufs[i] else { return -19 };
+                let n = len.min(MAX_REQUEST).min(out.len());
+                if n > 0 {
+                    unsafe { core::ptr::copy_nonoverlapping(b.virt, out.as_mut_ptr(), n) };
+                }
+                return n as i32;
+            }
+        }
+        0
+    }
+
+    /// Number of in-flight (submitted, not yet reaped) requests.
+    fn inflight(&self) -> i32 {
+        self.descs.iter().filter(|d| **d != u16::MAX).count() as i32
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> i32 {
+        // Use any outstanding completion first, otherwise post a fresh request.
+        if self.ready > 0 {
+            let n = self.poll(out);
+            if n > 0 {
+                return n;
+            }
+        }
+        // Find a free slot (parallel requests may be in flight from `submit`).
+        let mut slot = None;
+        for i in 0..RNG_POOL {
+            if self.descs[i] == u16::MAX && self.lens[i] == 0 {
+                slot = Some(i);
+                break;
+            }
+        }
+        let Some(i) = slot else { return -16; };
+        let Some(b) = self.bufs[i] else { return -19 };
         let Some(q) = self.queue.as_mut() else { return -19 };
         let Some(head) = q.alloc_desc() else { return -16 };
         q.set_desc(head, b.dma, MAX_REQUEST as u32, DESC_F_WRITE, u16::MAX);
@@ -98,25 +204,32 @@ impl RngState {
         if let Some(t) = transport(&self.hal, &self.cfg) {
             t.notify(0);
         }
-        self.in_use = true;
+        self.descs[i] = head;
 
         let mut spins = 0u32;
         loop {
-            if let Some((id, len)) = self.queue.as_mut().and_then(|q| q.pop_used(&self.hal)) {
-                if let Some(q) = self.queue.as_mut() {
-                    q.free_chain(id as u16);
+            if self.descs[i] == u16::MAX && self.lens[i] != 0 {
+                // This slot completed (reap may have filled its lens).
+                let len = self.lens[i] as usize;
+                self.lens[i] = 0;
+                if let Some(bb) = self.bufs[i] {
+                    let n = len.min(MAX_REQUEST).min(out.len());
+                    if n > 0 {
+                        unsafe { core::ptr::copy_nonoverlapping(bb.virt, out.as_mut_ptr(), n) };
+                    }
+                    return n as i32;
                 }
-                unsafe { self.hal.dma_sync_for_cpu(&b) };
-                self.in_use = false;
-                let n = (len as usize).min(MAX_REQUEST).min(out.len());
-                if n > 0 {
-                    unsafe { core::ptr::copy_nonoverlapping(b.virt, out.as_mut_ptr(), n) };
+                return -19;
+            }
+            // Also reap any other slots that completed meanwhile.
+            if self.descs[i] != u16::MAX {
+                let _ = self.reap();
+                if self.descs[i] == u16::MAX {
+                    continue;
                 }
-                return n as i32;
             }
             spins += 1;
             if spins > 5_000_000 {
-                self.in_use = false;
                 return -5; // EIO timeout
             }
             self.hal.delay_us(50);
@@ -124,62 +237,101 @@ impl RngState {
     }
 }
 
-fn with_dev<R>(f: impl FnOnce(&mut RngState) -> R) -> Option<R> {
+fn with_dev<R>(inst: i32, f: impl FnOnce(&mut RngState) -> R) -> Option<R> {
     unsafe {
-        let ptr = core::ptr::addr_of_mut!(RNG);
-        (*ptr).as_mut().map(f)
+        if inst < 0 || (inst as usize) >= MAX_RNG_INSTANCES {
+            return None;
+        }
+        let ptr = core::ptr::addr_of_mut!(RNGS);
+        (*ptr)[inst as usize].as_mut().map(f)
     }
 }
 
-/// C ABI: initialise a virtio-rng PCI modern device. Returns 0 on success, negative on error.
+/// Allocate an instance slot (0..MAX_RNG_INSTANCES-1) or negative when full.
+fn alloc_inst() -> i32 {
+    for i in 0..MAX_RNG_INSTANCES {
+        let bit = 1u32 << i;
+        if RNG_USED.fetch_or(bit, Ordering::SeqCst) & bit == 0 {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+fn free_inst(inst: i32) {
+    if inst >= 0 && (inst as usize) < MAX_RNG_INSTANCES {
+        RNG_USED.fetch_and(!(1u32 << inst), Ordering::SeqCst);
+    }
+}
+
+/// C ABI: allocate an instance handle (0..MAX_RNG_INSTANCES-1) or negative when full.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_rng_init_pci(hal: *const crate::hal::HalTable, bars: *const BarMap) -> i32 {
-    if hal.is_null() || bars.is_null() || IN_USE.swap(true, Ordering::SeqCst) {
+pub unsafe extern "C" fn virtio_rng_alloc_inst() -> i32 {
+    alloc_inst()
+}
+
+/// C ABI: release an instance handle without touching the device.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_rng_free_inst(inst: i32) {
+    if inst >= 0 && (inst as usize) < MAX_RNG_INSTANCES {
+        let arr = &mut *core::ptr::addr_of_mut!(RNGS);
+        arr[inst as usize] = None;
+    }
+    free_inst(inst);
+}
+
+unsafe fn init_inst_with(inst: i32, hal: *const crate::hal::HalTable, cfg: RngTransportCfg) -> i32 {
+    if hal.is_null() || inst < 0 || (inst as usize) >= MAX_RNG_INSTANCES {
         return -1;
     }
     let mut st = RngState {
         hal: HalPtr(hal),
-        cfg: RngTransportCfg::Pci { bars: *bars },
+        cfg,
         queue: None,
         event_idx: false,
         negotiated: 0,
-        buf: None,
-        in_use: false,
+        bufs: [None; RNG_POOL],
+        descs: [u16::MAX; RNG_POOL],
+        lens: [0; RNG_POOL],
+        ready: 0,
     };
     if !st.init() {
-        IN_USE.store(false, Ordering::SeqCst);
         return -2;
     }
-    RNG = Some(st);
+    let arr = &mut *core::ptr::addr_of_mut!(RNGS);
+    arr[inst as usize] = Some(st);
     0
 }
 
-/// C ABI: initialise a virtio-rng MMIO device at `base`. Returns 0 on success, negative on error.
+/// C ABI: initialise a virtio-rng PCI modern device on instance `inst`. Returns 0 or negative.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_rng_init(hal: *const crate::hal::HalTable, base: usize) -> i32 {
-    if hal.is_null() || IN_USE.swap(true, Ordering::SeqCst) {
+pub unsafe extern "C" fn virtio_rng_init_pci_inst(
+    inst: i32,
+    hal: *const crate::hal::HalTable,
+    bars: *const BarMap,
+) -> i32 {
+    if bars.is_null() {
         return -1;
     }
-    let mut st = RngState {
-        hal: HalPtr(hal),
-        cfg: RngTransportCfg::Mmio { base },
-        queue: None,
-        event_idx: false,
-        negotiated: 0,
-        buf: None,
-        in_use: false,
-    };
-    if !st.init() {
-        IN_USE.store(false, Ordering::SeqCst);
-        return -2;
-    }
-    RNG = Some(st);
-    0
+    init_inst_with(inst, hal, RngTransportCfg::Pci { bars: *bars })
 }
 
-/// C ABI: fill `buf[..len]` with random bytes. Returns bytes filled or negative.
+/// C ABI: initialise a virtio-rng MMIO device at `base` on instance `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_rng_read(buf: *mut u8, len: usize) -> i32 {
+pub unsafe extern "C" fn virtio_rng_init_mmio_inst(
+    inst: i32,
+    hal: *const crate::hal::HalTable,
+    base: usize,
+) -> i32 {
+    init_inst_with(inst, hal, RngTransportCfg::Mmio { base })
+}
+
+/// C ABI: initialise a virtio-rng PCI modern device on the default instance 0.
+/// Returns 0 on success, negative on error (legacy single-instance contract).
+/// C ABI: initialise a virtio-rng MMIO device at `base` on the default instance 0.
+/// C ABI: block-fill `buf[..len]` with random bytes on `inst`. Returns bytes filled or negative.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_rng_read_inst(inst: i32, buf: *mut u8, len: usize) -> i32 {
     if buf.is_null() || len == 0 {
         return -1;
     }
@@ -187,7 +339,7 @@ pub unsafe extern "C" fn virtio_rng_read(buf: *mut u8, len: usize) -> i32 {
     let mut done = 0usize;
     while done < len {
         let n = (len - done).min(MAX_REQUEST);
-        let rc = with_dev(|d| d.read(&mut out[done..done + n])).unwrap_or(-1);
+        let rc = with_dev(inst, |d| d.read(&mut out[done..done + n])).unwrap_or(-1);
         if rc < 0 {
             return if done > 0 { done as i32 } else { rc };
         }
@@ -199,34 +351,66 @@ pub unsafe extern "C" fn virtio_rng_read(buf: *mut u8, len: usize) -> i32 {
     done as i32
 }
 
-/// C ABI: negotiated feature bits (low 64).
+/// C ABI: block-fill `buf[..len]` on instance 0 (legacy single-instance callers).
+/// C ABI: non-blocking submit on `inst`; returns the slot id (0..RNG_POOL-1) or negative (-16
+/// full). Post up to RNG_POOL requests before calling `virtio_rng_poll_inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_rng_features() -> u64 {
-    with_dev(|d| d.negotiated).unwrap_or(0)
+pub unsafe extern "C" fn virtio_rng_submit_inst(inst: i32) -> i32 {
+    with_dev(inst, |d| d.submit()).unwrap_or(-1)
 }
 
-/// C ABI: tear down the device.
+/// C ABI: non-blocking: copy one completed random block into `buf` on `inst`; returns bytes
+/// copied, 0 when none ready.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_rng_shutdown() {
-    if let Some(d) = RNG.take() {
+pub unsafe extern "C" fn virtio_rng_poll_inst(inst: i32, buf: *mut u8, len: usize) -> i32 {
+    if buf.is_null() || len == 0 {
+        return -1;
+    }
+    let out = core::slice::from_raw_parts_mut(buf, len);
+    with_dev(inst, |d| d.poll(out)).unwrap_or(-1)
+}
+
+/// C ABI: number of in-flight requests on `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_rng_inflight_inst(inst: i32) -> i32 {
+    with_dev(inst, |d| d.inflight()).unwrap_or(-1)
+}
+
+/// C ABI: submit/poll/inflight on instance 0.
+/// C ABI: negotiated feature bits (low 64) on `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_rng_features_inst(inst: i32) -> u64 {
+    with_dev(inst, |d| d.negotiated).unwrap_or(0)
+}
+
+/// C ABI: tear down instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_rng_shutdown_inst(inst: i32) {
+    if inst < 0 || (inst as usize) >= MAX_RNG_INSTANCES {
+        return;
+    }
+    let arr = &mut *core::ptr::addr_of_mut!(RNGS);
+    if let Some(d) = arr[inst as usize].take() {
         if let Some(t) = transport(&d.hal, &d.cfg) {
             t.reset();
         }
         if let Some(q) = d.queue {
             d.hal.dma_free(*q.buffer());
         }
-        if let Some(b) = d.buf {
+        for b in d.bufs.into_iter().flatten() {
             d.hal.dma_free(b);
         }
     }
-    IN_USE.store(false, Ordering::SeqCst);
+    free_inst(inst);
 }
 
+/// C ABI: tear down instance 0 (legacy).
 #[cfg(test)]
 mod tests {
     #[test]
     fn rng_abi_links() {
         // Host unit tests only check the protocol helpers; the device needs QEMU.
         assert_eq!(super::MAX_REQUEST, 64);
+        assert!(super::RNG_POOL >= 8);
     }
 }

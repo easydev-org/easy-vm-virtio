@@ -1186,14 +1186,14 @@ static void ev_run_device(EvHalCtx *c, struct HalTable *hal, uint16_t did)
 			r.data[2], r.data[3], r.pass ? "PASS" : "FAIL");
 		/* Re-init after the selftest shut the device down and feed the XNU
 		 * CSPRNG entropy pool through the native write_random() hook. */
-		if (virtio_rng_init_pci(hal, &bars) == 0) {
+		if (virtio_rng_init_pci_inst(0, hal, &bars) == 0) {
 			uint8_t rnd[64];
-			int n = virtio_rng_read(rnd, sizeof(rnd));
+			int n = virtio_rng_read_inst(0, rnd, sizeof(rnd));
 			if (n > 0) {
 				int wr = write_random(rnd, (unsigned int)n);
 				ev_report("virtio-rng wrote %d bytes to XNU random (ret=%d)\n", n, wr);
 			} else {
-				virtio_rng_shutdown();
+				virtio_rng_shutdown_inst(0);
 			}
 		}
 	} else if (type == 5) {
@@ -2791,7 +2791,7 @@ static void evaudio_poll_thread(void *arg, wait_result_t)
 				memcpy(period + first, e->fSampleBuf, bytes - first);
 			}
 			IORecursiveLockLock(sCoreLock);
-			int rc = virtio_snd_pcm_write(e->fStreamId, period, bytes);
+			int rc = virtio_snd_pcm_write_inst(0, e->fStreamId, period, bytes);
 			IORecursiveLockUnlock(sCoreLock);
 			if (rc >= 0) {
 				UInt32 nf = e->fCurrentFrame + frames;
@@ -2881,8 +2881,8 @@ void EvAudioEngine::free()
 IOReturn EvAudioEngine::performAudioEngineStart()
 {
 	IORecursiveLockLock(sCoreLock);
-	(void)virtio_snd_pcm_setup(fStreamId, fSampleFrames * 4, fPeriodFrames * 4, 2, 5, 7);
-	(void)virtio_snd_pcm_start(fStreamId, 1);
+	(void)virtio_snd_pcm_setup_inst(0, fStreamId, fSampleFrames * 4, fPeriodFrames * 4, 2, 5, 7);
+	(void)virtio_snd_pcm_start_inst(0, fStreamId, 1);
 	IORecursiveLockUnlock(sCoreLock);
 	fCurrentFrame = 0;
 	fRunning = true;
@@ -2895,7 +2895,7 @@ IOReturn EvAudioEngine::performAudioEngineStop()
 	fRunning = false;
 	if (fStarted) {
 		IORecursiveLockLock(sCoreLock);
-		(void)virtio_snd_pcm_start(fStreamId, 0);
+		(void)virtio_snd_pcm_start_inst(0, fStreamId, 0);
 		IORecursiveLockUnlock(sCoreLock);
 		fStarted = false;
 	}
@@ -2988,16 +2988,16 @@ bool EvAudioDevice::start(IOService *provider)
 	}
 	IORecursiveLockLock(sCoreLock);
 	IOPCIDevice *saved = ev_pci_push(pci);
-	int32_t rc = virtio_snd_init_pci(&fCtx->hal, &bars);
+	int32_t rc = virtio_snd_init_pci_inst(0, &fCtx->hal, &bars);
 	if (rc == 0) {
 		uint32_t streams = 0;
 		uint8_t dir = 0;
 		uint32_t feats = 0, chmin = 0, chmax = 0;
 		uint64_t formats = 0, rates = 0;
-		virtio_snd_counts(NULL, &streams, NULL, NULL);
+		virtio_snd_counts_inst(0, NULL, &streams, NULL, NULL);
 		for (uint32_t i = 0; i < streams && i < 8; i++) {
 			dir = 0;
-			if (virtio_snd_pcm_info(i, &dir, &feats, &formats, &rates,
+			if (virtio_snd_pcm_info_inst(0, i, &dir, &feats, &formats, &rates,
 			    (uint8_t *)&chmin, (uint8_t *)&chmax) == 0 && dir == 0) {
 				fStreamId = i;
 				break;

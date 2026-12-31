@@ -442,7 +442,7 @@ ev_rng_thread(PVOID ctx)
 		int n;
 		LARGE_INTEGER due;
 
-		n = virtio_rng_read(buf, sizeof(buf));
+		n = virtio_rng_read_inst(0, buf, sizeof(buf));
 		if (n > 0 && sRngProvide != NULL && sRngCngHandle != NULL) {
 			/* 8 bits of entropy per byte (max accepted is 8000 per byte). */
 			NTSTATUS st = sRngProvide(sRngCngHandle, buf, (ULONG)n, (ULONG)n * 8);
@@ -1978,7 +1978,7 @@ static void run_device(struct HalCtx *c, u16 did)
 		sRngCtx = *c;
 		sRngBars = bars;
 		sRngHal.ctx = &sRngCtx;
-		if (virtio_rng_init_pci(&sRngHal, &sRngBars) == 0) {
+		if (virtio_rng_init_pci_inst(0, &sRngHal, &sRngBars) == 0) {
 			PVOID cng = ev_loaded_module("cng.sys");
 			EvEntropyRegisterSourceFn reg = cng ?
 				(EvEntropyRegisterSourceFn)ev_pe_export(cng, "EntropyRegisterSource") : NULL;
@@ -1994,7 +1994,7 @@ static void run_device(struct HalCtx *c, u16 did)
 					u8 seed[64];
 					int n = -1;
 					for (int k = 0; k < 100 && n <= 0; k++) {
-						n = virtio_rng_read(seed, sizeof(seed));
+						n = virtio_rng_read_inst(0, seed, sizeof(seed));
 						if (n <= 0)
 							h_delay_us(c, 1000);
 					}
@@ -2018,10 +2018,10 @@ static void run_device(struct HalCtx *c, u16 did)
 					sEvKeepBars = 1;
 					ev_report("virtio-rng registered as native CNG entropy source\n");
 				} else {
-					virtio_rng_shutdown();
+					virtio_rng_shutdown_inst(0);
 				}
 			} else {
-				virtio_rng_shutdown();
+				virtio_rng_shutdown_inst(0);
 			}
 		}
 	} else if (type == 5) {

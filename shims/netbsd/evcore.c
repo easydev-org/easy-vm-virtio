@@ -2197,7 +2197,7 @@ evsnd_halt_output(void *opaque)
 	cv_broadcast(&ss->cv);
 	mutex_exit(&ss->st_lock);
 	mutex_enter(&ss->vio_lock);
-	(void)virtio_snd_pcm_start(ss->stream_id, 0);
+	(void)virtio_snd_pcm_start_inst(0, ss->stream_id, 0);
 	mutex_exit(&ss->vio_lock);
 	return (0);
 }
@@ -2344,7 +2344,7 @@ evsnd_thread(void *arg)
 		mutex_exit(&ss->st_lock);
 
 		mutex_enter(&ss->vio_lock);
-		(void)virtio_snd_pcm_write(ss->stream_id, ss->tmp,
+		(void)virtio_snd_pcm_write_inst(0, ss->stream_id, ss->tmp,
 		    (size_t)blksize);
 		mutex_exit(&ss->vio_lock);
 
@@ -2398,11 +2398,11 @@ evsnd_trigger_output(void *opaque, void *start, void *end, int blksize,
 		}
 	}
 	mutex_enter(&ss->vio_lock);
-	rc = virtio_snd_pcm_setup(ss->stream_id, buffer_bytes,
+	rc = virtio_snd_pcm_setup_inst(0, ss->stream_id, buffer_bytes,
 	    (u_int)blksize, (u_char)ss->channels, (u_char)ss->fmt_code,
 	    (u_char)ss->rate_code);
 	if (rc == 0)
-		rc = virtio_snd_pcm_start(ss->stream_id, 1);
+		rc = virtio_snd_pcm_start_inst(0, ss->stream_id, 1);
 	mutex_exit(&ss->vio_lock);
 	if (rc != 0)
 		return (EIO);
@@ -2478,19 +2478,19 @@ evcore_snd_attach(struct evcore_softc *sc, struct BarMap *bars)
 	u_int i;
 	int found = 0;
 
-	if (virtio_snd_init_pci(&sc->hal, bars) != 0)
+	if (virtio_snd_init_pci_inst(0, &sc->hal, bars) != 0)
 		return (-1);
-	virtio_snd_counts(NULL, &streams, NULL, NULL);
+	virtio_snd_counts_inst(0, NULL, &streams, NULL, NULL);
 	for (i = 0; i < streams && i < 8; i++) {
 		dir = 0;
-		if (virtio_snd_pcm_info(i, &dir, &feats, &formats, &rates,
+		if (virtio_snd_pcm_info_inst(0, i, &dir, &feats, &formats, &rates,
 		    (uint8_t *)&chmin, (uint8_t *)&chmax) == 0 && dir == 0) {
 			found = 1;
 			break;
 		}
 	}
 	if (!found) {
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 		return (-1);
 	}
 	ss = kmem_zalloc(sizeof(*ss), KM_SLEEP);
@@ -2541,7 +2541,7 @@ bad:
 	mutex_destroy(&ss->st_lock);
 	mutex_destroy(&ss->lock);
 	kmem_free(ss, sizeof(*ss));
-	virtio_snd_shutdown();
+	virtio_snd_shutdown_inst(0);
 	return (-1);
 }
 
@@ -2559,9 +2559,9 @@ evcore_snd_detach(struct evcore_softc *sc)
 	mutex_exit(&ss->st_lock);
 	while (!ss->done && ss->lwp != NULL)
 		kpause("evsndw", false, mstohz(1), NULL);
-	(void)virtio_snd_pcm_start(ss->stream_id, 0);
-	(void)virtio_snd_pcm_release(ss->stream_id);
-	virtio_snd_shutdown();
+	(void)virtio_snd_pcm_start_inst(0, ss->stream_id, 0);
+	(void)virtio_snd_pcm_release_inst(0, ss->stream_id);
+	virtio_snd_shutdown_inst(0);
 	if (ss->tmp != NULL)
 		kmem_free(ss->tmp, 32768);
 	cv_destroy(&ss->cv);
@@ -2661,8 +2661,8 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 		printf(t.pass ? "evcore: RNG_TEST PASS\n" : "evcore: RNG_TEST FAIL\n");
 		/* Re-init after the selftest shut the device down and feed the kernel
 		 * entropy pool with a native rnd(4) source. */
-		if (virtio_rng_init_pci(&sc->hal, &bars) == 0) {
-			int n = virtio_rng_read(rnd, sizeof(rnd));
+		if (virtio_rng_init_pci_inst(0, &sc->hal, &bars) == 0) {
+			int n = virtio_rng_read_inst(0, rnd, sizeof(rnd));
 			if (n > 0) {
 				rnd_attach_source(&sc->rnd_source, "virtio-rng",
 				    RND_TYPE_RNG, RND_FLAG_DEFAULT);
@@ -2671,7 +2671,7 @@ evcore_attach(struct evcore_softc *sc, struct pci_attach_args *pa)
 				sc->rng_mode = 1;
 				printf("evcore: virtio-rng registered as rnd(4) source (%d bytes)\n", n);
 			} else {
-				virtio_rng_shutdown();
+				virtio_rng_shutdown_inst(0);
 			}
 		}
 		ev_unmap_bars(sc);
@@ -3206,11 +3206,11 @@ evcore_modcmd(modcmd_t cmd, void *opaque)
 			}
 			if (evcore_sc.rng_mode) {
 				rnd_detach_source(&evcore_sc.rnd_source);
-				virtio_rng_shutdown();
+				virtio_rng_shutdown_inst(0);
 			}
 			if (evrng_sc.rng_mode) {
 				rnd_detach_source(&evrng_sc.rnd_source);
-				virtio_rng_shutdown();
+				virtio_rng_shutdown_inst(0);
 				evrng_sc.rng_mode = 0;
 			}
 			if (evgpu_sc.gpu_mode) {

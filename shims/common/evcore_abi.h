@@ -79,11 +79,16 @@ extern int32_t virtio_rpc_init(const struct FileOpsTable *ops, const uint8_t *os
 extern int32_t virtio_rpc_poll(void);
 extern void virtio_rpc_set_token(const uint8_t *token);
 
-extern int32_t virtio_rng_init_pci(const struct HalTable *hal, const struct BarMap *bars);
-extern int32_t virtio_rng_init(const struct HalTable *hal, size_t base);
-extern int32_t virtio_rng_read(uint8_t *buf, size_t len);
-extern uint64_t virtio_rng_features(void);
-extern void virtio_rng_shutdown(void);
+extern int32_t virtio_rng_alloc_inst(void);
+extern void virtio_rng_free_inst(int32_t inst);
+extern int32_t virtio_rng_init_pci_inst(int32_t inst, const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_rng_init_mmio_inst(int32_t inst, const struct HalTable *hal, size_t base);
+extern int32_t virtio_rng_read_inst(int32_t inst, uint8_t *buf, size_t len);
+extern int32_t virtio_rng_submit_inst(int32_t inst);
+extern int32_t virtio_rng_poll_inst(int32_t inst, uint8_t *buf, size_t len);
+extern int32_t virtio_rng_inflight_inst(int32_t inst);
+extern uint64_t virtio_rng_features_inst(int32_t inst);
+extern void virtio_rng_shutdown_inst(int32_t inst);
 
 extern int32_t virtio_balloon_init_pci(const struct HalTable *hal, const struct BarMap *bars);
 extern int32_t virtio_balloon_init(const struct HalTable *hal, size_t base);
@@ -95,19 +100,6 @@ extern int32_t virtio_balloon_inflate(const uint32_t *pfns, size_t count);
 extern int32_t virtio_balloon_deflate(const uint32_t *pfns, size_t count);
 extern void virtio_balloon_shutdown(void);
 
-extern int32_t virtio_net_init_pci(const struct HalTable *hal, const struct BarMap *bars);
-extern int32_t virtio_net_init(const struct HalTable *hal, size_t base);
-extern uint64_t virtio_net_features(void);
-extern int32_t virtio_net_mac(uint8_t *out);
-extern int32_t virtio_net_link_up(void);
-extern int32_t virtio_net_tx(const uint8_t *frame, size_t len);
-extern int32_t virtio_net_rx(uint8_t *buf, size_t len);
-/* Non-blocking TX (deep 64-slot TX ring). */
-extern int32_t virtio_net_tx_post(const uint8_t *frame, size_t len);
-extern int32_t virtio_net_tx_post_inst(int32_t inst, const uint8_t *frame, size_t len);
-extern int32_t virtio_net_tx_poll(void);
-extern int32_t virtio_net_tx_poll_inst(int32_t inst);
-extern void virtio_net_shutdown(void);
 extern int32_t virtio_net_alloc_inst(void);
 extern void virtio_net_free_inst(int32_t inst);
 extern int32_t virtio_net_init_pci_inst(int32_t inst, const struct HalTable *hal, const struct BarMap *bars);
@@ -117,6 +109,8 @@ extern int32_t virtio_net_mac_inst(int32_t inst, uint8_t *out);
 extern int32_t virtio_net_link_up_inst(int32_t inst);
 extern int32_t virtio_net_tx_inst(int32_t inst, const uint8_t *frame, size_t len);
 extern int32_t virtio_net_rx_inst(int32_t inst, uint8_t *buf, size_t len);
+extern int32_t virtio_net_tx_post_batch_inst(int32_t inst, const uint8_t *frame, size_t len);
+extern int32_t virtio_net_tx_kick_inst(int32_t inst);
 extern void virtio_net_shutdown_inst(int32_t inst);
 
 extern int32_t virtio_blk_init_pci(const struct HalTable *hal, const struct BarMap *bars);
@@ -258,19 +252,31 @@ extern void virtio_gpu_fill_rect(int32_t x, int32_t y, int32_t w, int32_t h, uin
 extern int32_t virtio_gpu_flush(void);
 extern int32_t virtio_gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 extern int32_t virtio_gpu_resize(uint32_t width, uint32_t height);
+extern int32_t virtio_gpu_submit_raw(const uint8_t *cmd, size_t len, uint8_t notify);
+extern int32_t virtio_gpu_flush_rect_async(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+extern int32_t virtio_gpu_cmd_kick(void);
+extern int32_t virtio_gpu_cmd_poll(uint8_t *out, size_t cap);
+extern int32_t virtio_gpu_inflight(void);
 extern void virtio_gpu_shutdown(void);
 
-extern int32_t virtio_snd_init_pci(const struct HalTable *hal, const struct BarMap *bars);
-extern int32_t virtio_snd_init(const struct HalTable *hal, size_t base);
-extern uint64_t virtio_snd_features(void);
-extern int32_t virtio_snd_counts(uint32_t *jacks, uint32_t *streams, uint32_t *chmaps, uint32_t *controls);
-extern int32_t virtio_snd_pcm_info(uint32_t stream_id, uint8_t *direction, uint32_t *features, uint64_t *formats, uint64_t *rates, uint8_t *chmin, uint8_t *chmax);
-extern int32_t virtio_snd_pcm_setup(uint32_t stream_id, uint32_t buffer_bytes, uint32_t period_bytes, uint8_t channels, uint8_t format, uint8_t rate);
-extern int32_t virtio_snd_pcm_start(uint32_t stream_id, uint8_t start);
-extern int32_t virtio_snd_pcm_release(uint32_t stream_id);
-extern int32_t virtio_snd_pcm_write(uint32_t stream_id, const uint8_t *data, size_t len);
-extern int32_t virtio_snd_play_silence(uint32_t stream_id, uint32_t frames);
-extern void virtio_snd_shutdown(void);
+extern int32_t virtio_snd_alloc_inst(void);
+extern void virtio_snd_free_inst(int32_t inst);
+extern int32_t virtio_snd_init_pci_inst(int32_t inst, const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_snd_init_mmio_inst(int32_t inst, const struct HalTable *hal, size_t base);
+extern uint64_t virtio_snd_features_inst(int32_t inst);
+extern int32_t virtio_snd_counts_inst(int32_t inst, uint32_t *jacks, uint32_t *streams, uint32_t *chmaps, uint32_t *controls);
+extern int32_t virtio_snd_pcm_info_inst(int32_t inst, uint32_t stream_id, uint8_t *direction, uint32_t *features, uint64_t *formats, uint64_t *rates, uint8_t *chmin, uint8_t *chmax);
+extern int32_t virtio_snd_pcm_setup_inst(int32_t inst, uint32_t stream_id, uint32_t buffer_bytes, uint32_t period_bytes, uint8_t channels, uint8_t format, uint8_t rate);
+extern int32_t virtio_snd_pcm_start_inst(int32_t inst, uint32_t stream_id, uint8_t start);
+extern int32_t virtio_snd_pcm_release_inst(int32_t inst, uint32_t stream_id);
+extern int32_t virtio_snd_pcm_write_inst(int32_t inst, uint32_t stream_id, const uint8_t *data, size_t len);
+extern int32_t virtio_snd_play_silence_inst(int32_t inst, uint32_t stream_id, uint32_t frames);
+extern int32_t virtio_snd_pcm_submit_inst(int32_t inst, uint32_t stream_id, const uint8_t *data, size_t len);
+extern int32_t virtio_snd_pcm_enqueue_inst(int32_t inst, uint32_t stream_id, const uint8_t *data, size_t len);
+extern int32_t virtio_snd_pcm_kick_inst(int32_t inst);
+extern int32_t virtio_snd_poll_inst(int32_t inst);
+extern int32_t virtio_snd_inflight_inst(int32_t inst);
+extern void virtio_snd_shutdown_inst(int32_t inst);
 
 /* ---- default MMIO accessors (x86 direct map) ---- */
 
@@ -426,14 +432,14 @@ static inline void ev_net_selftest(const struct HalTable *hal, const struct BarM
 
 	for (size_t i = 0; i < sizeof (*r); i++)
 		((uint8_t *)r)[i] = 0;
-	r->init_rc = virtio_net_init_pci(hal, bars);
+	r->init_rc = virtio_net_init_pci_inst(0, hal, bars);
 	if (r->init_rc != 0) {
 		r->pass = 0;
 		return;
 	}
-	r->feats = virtio_net_features();
-	virtio_net_mac(r->mac);
-	r->link_up = virtio_net_link_up();
+	r->feats = virtio_net_features_inst(0);
+	virtio_net_mac_inst(0, r->mac);
+	r->link_up = virtio_net_link_up_inst(0);
 	r->mac_valid = 0;
 	for (int i = 0; i < 6; i++)
 		if (r->mac[i] != 0)
@@ -460,10 +466,10 @@ static inline void ev_net_selftest(const struct HalTable *hal, const struct BarM
 	/* Sender IP 10.0.2.15, target 10.0.2.2 */
 	frame[28] = 10; frame[29] = 0; frame[30] = 2; frame[31] = 15;
 	frame[38] = 10; frame[39] = 0; frame[40] = 2; frame[41] = 2;
-	r->tx_rc = virtio_net_tx(frame, sizeof (frame));
-	r->rx_rc = virtio_net_rx(rxbuf, sizeof (rxbuf));
+	r->tx_rc = virtio_net_tx_inst(0, frame, sizeof (frame));
+	r->rx_rc = virtio_net_rx_inst(0, rxbuf, sizeof (rxbuf));
 	r->pass = (r->tx_rc == (int32_t)sizeof (frame) && r->rx_rc >= 0 && r->mac_valid);
-	virtio_net_shutdown();
+	virtio_net_shutdown_inst(0);
 }
 
 /* ---- shared virtio-blk self-test ---- */
@@ -541,18 +547,18 @@ static inline void ev_rng_selftest(const struct HalTable *hal, const struct BarM
 
 	for (size_t i = 0; i < sizeof (*r); i++)
 		((uint8_t *)r)[i] = 0;
-	r->init_rc = virtio_rng_init_pci(hal, bars);
+	r->init_rc = virtio_rng_init_pci_inst(0, hal, bars);
 	if (r->init_rc != 0) {
 		r->pass = 0;
 		return;
 	}
-	r->feats = virtio_rng_features();
+	r->feats = virtio_rng_features_inst(0);
 	for (int i = 0; i < 32; i++) {
 		a[i] = 0;
 		b[i] = 0;
 	}
-	r->n1 = virtio_rng_read(a, sizeof (a));
-	r->n2 = virtio_rng_read(b, sizeof (b));
+	r->n1 = virtio_rng_read_inst(0, a, sizeof (a));
+	r->n2 = virtio_rng_read_inst(0, b, sizeof (b));
 	r->nonzero = 0;
 	for (int i = 0; i < 32; i++)
 		if (a[i] != 0 || b[i] != 0)
@@ -564,7 +570,7 @@ static inline void ev_rng_selftest(const struct HalTable *hal, const struct BarM
 	for (int i = 0; i < 8; i++)
 		r->data[i] = a[i];
 	r->pass = (r->n1 == 32 && r->n2 == 32 && r->nonzero && r->differ);
-	virtio_rng_shutdown();
+	virtio_rng_shutdown_inst(0);
 }
 
 /* ---- shared virtio-input self-test ---- */
@@ -672,16 +678,16 @@ static inline void ev_snd_selftest(const struct HalTable *hal, const struct BarM
 
 	for (size_t i = 0; i < sizeof (*r); i++)
 		((uint8_t *)r)[i] = 0;
-	r->init_rc = virtio_snd_init_pci(hal, bars);
+	r->init_rc = virtio_snd_init_pci_inst(0, hal, bars);
 	if (r->init_rc != 0) {
 		r->pass = 0;
 		return;
 	}
-	r->feats = virtio_snd_features();
-	virtio_snd_counts(&r->jacks, &r->streams, &r->chmaps, &r->controls);
+	r->feats = virtio_snd_features_inst(0);
+	virtio_snd_counts_inst(0, &r->jacks, &r->streams, &r->chmaps, &r->controls);
 	for (uint32_t i = 0; i < r->streams && i < 8; i++) {
 		uint8_t dir = 0;
-		if (virtio_snd_pcm_info(i, &dir, &r->pcm_features, &r->formats, &r->rates,
+		if (virtio_snd_pcm_info_inst(0, i, &dir, &r->pcm_features, &r->formats, &r->rates,
 		    &r->chmin, &r->chmax) == 0 && dir == 0 /* OUTPUT */) {
 			stream_id = i;
 			r->info_rc = 0;
@@ -691,16 +697,16 @@ static inline void ev_snd_selftest(const struct HalTable *hal, const struct BarM
 		}
 	}
 	if (found) {
-		r->setup_rc = virtio_snd_pcm_setup(stream_id, 4096, 1024, 2, 5 /* S16 */, 7 /* 48000 */);
+		r->setup_rc = virtio_snd_pcm_setup_inst(0, stream_id, 4096, 1024, 2, 5 /* S16 */, 7 /* 48000 */);
 		if (r->setup_rc == 0) {
-			r->start_rc = virtio_snd_pcm_start(stream_id, 1);
-			r->play_rc = virtio_snd_play_silence(stream_id, 256);
-			r->stop_rc = virtio_snd_pcm_start(stream_id, 0);
-			r->release_rc = virtio_snd_pcm_release(stream_id);
+			r->start_rc = virtio_snd_pcm_start_inst(0, stream_id, 1);
+			r->play_rc = virtio_snd_play_silence_inst(0, stream_id, 256);
+			r->stop_rc = virtio_snd_pcm_start_inst(0, stream_id, 0);
+			r->release_rc = virtio_snd_pcm_release_inst(0, stream_id);
 		}
 	}
 	r->pass = (found && r->setup_rc == 0 && r->start_rc == 0 && r->play_rc == 0);
-	virtio_snd_shutdown();
+	virtio_snd_shutdown_inst(0);
 }
 
 /* ---- shared evio-channel / evio-shmem self-test ---- */

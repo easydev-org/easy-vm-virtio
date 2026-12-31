@@ -1916,7 +1916,7 @@ evsnd_engine_open(void *arg, int flag, uint_t *nframes, caddr_t *bufp)
 	bzero(evsnd.buf, evsnd.nframes * 4);
 	evsnd.count = 0;
 	evsnd.running = 0;
-	(void) virtio_snd_pcm_setup(evsnd.stream_id, evsnd.nframes * 4,
+	(void) virtio_snd_pcm_setup_inst(0, evsnd.stream_id, evsnd.nframes * 4,
 	    1920, 2, 5 /* S16 */, 7 /* 48000 */);
 	*nframes = evsnd.nframes;
 	*bufp = evsnd.buf;
@@ -1931,15 +1931,15 @@ evsnd_engine_close(void *arg)
 	evsnd.running = 0;
 	cv_broadcast(&evsnd.cv);
 	mutex_exit(&evsnd.lock);
-	(void) virtio_snd_pcm_start(evsnd.stream_id, 0);
-	(void) virtio_snd_pcm_release(evsnd.stream_id);
+	(void) virtio_snd_pcm_start_inst(0, evsnd.stream_id, 0);
+	(void) virtio_snd_pcm_release_inst(0, evsnd.stream_id);
 }
 
 static int
 evsnd_engine_start(void *arg)
 {
 	(void)arg;
-	(void) virtio_snd_pcm_start(evsnd.stream_id, 1);
+	(void) virtio_snd_pcm_start_inst(0, evsnd.stream_id, 1);
 	mutex_enter(&evsnd.lock);
 	evsnd.count = 0;
 	evsnd.running = 1;
@@ -1956,7 +1956,7 @@ evsnd_engine_stop(void *arg)
 	evsnd.running = 0;
 	cv_broadcast(&evsnd.cv);
 	mutex_exit(&evsnd.lock);
-	(void) virtio_snd_pcm_start(evsnd.stream_id, 0);
+	(void) virtio_snd_pcm_start_inst(0, evsnd.stream_id, 0);
 }
 
 static uint64_t
@@ -2037,7 +2037,7 @@ evsnd_loop(void *arg)
 		tmp = kmem_alloc(n * 4, KM_SLEEP);
 		bcopy(evsnd.buf + off * 4, tmp, n * 4);
 		mutex_exit(&evsnd.lock);
-		(void) virtio_snd_pcm_write(evsnd.stream_id, tmp, n * 4);
+		(void) virtio_snd_pcm_write_inst(0, evsnd.stream_id, tmp, n * 4);
 		kmem_free(tmp, n * 4);
 		mutex_enter(&evsnd.lock);
 		evsnd.count += n;
@@ -2073,7 +2073,7 @@ evsnd_attach(struct evcore_state *st, struct BarMap *bars)
 {
 	int perr;
 
-	if (virtio_snd_init_pci(&st->hal, bars) != 0) {
+	if (virtio_snd_init_pci_inst(0, &st->hal, bars) != 0) {
 		dev_err(st->dip, CE_WARN, "virtio_snd_init_pci (native) failed");
 		return (-1);
 	}
@@ -2137,7 +2137,7 @@ evsnd_attach(struct evcore_state *st, struct BarMap *bars)
 bad:
 	mutex_destroy(&evsnd.lock);
 	cv_destroy(&evsnd.cv);
-	virtio_snd_shutdown();
+	virtio_snd_shutdown_inst(0);
 	return (-1);
 }
 
@@ -2159,7 +2159,7 @@ evsnd_detach(struct evcore_state *st)
 	evsnd.stop = 1;
 	cv_broadcast(&evsnd.cv);
 	mutex_exit(&evsnd.lock);
-	virtio_snd_shutdown();
+	virtio_snd_shutdown_inst(0);
 }
 
 /* ---- dev_ops ---- */
@@ -2259,16 +2259,16 @@ evcore_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		dev_err(dip, CE_NOTE, t.pass ? "RNG_TEST PASS" : "RNG_TEST FAIL");
 		/* Re-init after the selftest shut the device down and feed the kernel
 		 * entropy pool (random_add_entropy, illumos crypto framework). */
-		if (virtio_rng_init_pci(&st->hal, &bars) == 0) {
+		if (virtio_rng_init_pci_inst(0, &st->hal, &bars) == 0) {
 			uint8_t rnd[64];
-			int n = virtio_rng_read(rnd, sizeof(rnd));
+			int n = virtio_rng_read_inst(0, rnd, sizeof(rnd));
 			if (n > 0) {
 				extern void random_add_entropy(void *, uint32_t);
 				random_add_entropy(rnd, (uint32_t)n);
 				st->rng_mode = 1;
 				dev_err(dip, CE_NOTE, "virtio-rng added %d bytes to random(4)", n);
 			} else {
-				virtio_rng_shutdown();
+				virtio_rng_shutdown_inst(0);
 			}
 		}
 		/*

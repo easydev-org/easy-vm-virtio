@@ -442,17 +442,17 @@ fn run_one(dev: &PciDev, hal: &HalTable, bars: &BarMap, name: &str, report: &mut
             )
         }
         "rng" => {
-            let rc = unsafe { virtio_core::rng_dev::virtio_rng_init_pci(hal, bars) };
+            let rc = unsafe { virtio_core::rng_dev::virtio_rng_init_pci_inst(0, hal, bars) };
             if rc != 0 {
                 return format!("rng id={:04x} init={} -> RNG_TEST FAIL\n", dev.device_id, rc);
             }
-            let feats = unsafe { virtio_core::rng_dev::virtio_rng_features() };
+            let feats = unsafe { virtio_core::rng_dev::virtio_rng_features_inst(0) };
             let mut a = [0u8; 32];
             let mut b = [0u8; 32];
-            let n1 = unsafe { virtio_core::rng_dev::virtio_rng_read(a.as_mut_ptr(), 32) };
-            let n2 = unsafe { virtio_core::rng_dev::virtio_rng_read(b.as_mut_ptr(), 32) };
+            let n1 = unsafe { virtio_core::rng_dev::virtio_rng_read_inst(0, a.as_mut_ptr(), 32) };
+            let n2 = unsafe { virtio_core::rng_dev::virtio_rng_read_inst(0, b.as_mut_ptr(), 32) };
             let pass = n1 == 32 && n2 == 32 && a != [0u8; 32] && a != b;
-            unsafe { virtio_core::rng_dev::virtio_rng_shutdown() };
+            unsafe { virtio_core::rng_dev::virtio_rng_shutdown_inst(0) };
             format!(
                 "rng id={:04x} feats=0x{:x} n1={} n2={} data={:02x}{:02x}{:02x}{:02x} -> RNG_TEST {}\n",
                 dev.device_id, feats, n1, n2, a[0], a[1], a[2], a[3],
@@ -487,14 +487,14 @@ fn run_one(dev: &PciDev, hal: &HalTable, bars: &BarMap, name: &str, report: &mut
             )
         }
         "net" => {
-            let rc = unsafe { virtio_core::net_dev::virtio_net_init_pci(hal, bars) };
+            let rc = unsafe { virtio_core::net_dev::virtio_net_init_pci_inst(0, hal, bars) };
             if rc != 0 {
                 return format!("net id={:04x} init={} -> NET_TEST FAIL\n", dev.device_id, rc);
             }
-            let feats = unsafe { virtio_core::net_dev::virtio_net_features() };
+            let feats = unsafe { virtio_core::net_dev::virtio_net_features_inst(0) };
             let mut mac = [0u8; 6];
-            unsafe { virtio_core::net_dev::virtio_net_mac(mac.as_mut_ptr()) };
-            let link = unsafe { virtio_core::net_dev::virtio_net_link_up() };
+            unsafe { virtio_core::net_dev::virtio_net_mac_inst(0, mac.as_mut_ptr()) };
+            let link = unsafe { virtio_core::net_dev::virtio_net_link_up_inst(0) };
             let mut frame = [0u8; 60];
             frame[..6].copy_from_slice(&[0xff; 6]);
             frame[6..12].copy_from_slice(&mac);
@@ -511,10 +511,10 @@ fn run_one(dev: &PciDev, hal: &HalTable, bars: &BarMap, name: &str, report: &mut
             frame[22..28].copy_from_slice(&mac);
             frame[28..32].copy_from_slice(&[10, 0, 2, 15]);
             frame[38..42].copy_from_slice(&[10, 0, 2, 2]);
-            let tx = unsafe { virtio_core::net_dev::virtio_net_tx(frame.as_ptr(), 60) };
+            let tx = unsafe { virtio_core::net_dev::virtio_net_tx_inst(0, frame.as_ptr(), 60) };
             let mut rxbuf = [0u8; 64];
-            let rx = unsafe { virtio_core::net_dev::virtio_net_rx(rxbuf.as_mut_ptr(), rxbuf.len()) };
-            unsafe { virtio_core::net_dev::virtio_net_shutdown() };
+            let rx = unsafe { virtio_core::net_dev::virtio_net_rx_inst(0, rxbuf.as_mut_ptr(), rxbuf.len()) };
+            unsafe { virtio_core::net_dev::virtio_net_shutdown_inst(0) };
             let pass = tx == 60 && rx >= 0 && mac.iter().any(|&b| b != 0);
             format!(
                 "net id={:04x} feats=0x{:x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} tx={} rx={} -> NET_TEST {}\n",
@@ -593,13 +593,13 @@ fn run_one(dev: &PciDev, hal: &HalTable, bars: &BarMap, name: &str, report: &mut
                 dev.device_id, feats, w, h, fw, fh, flush, if pass { "PASS" } else { "FAIL" })
         }
         "snd" => {
-            let rc = unsafe { virtio_core::snd_dev::virtio_snd_init_pci(hal, bars) };
+            let rc = unsafe { virtio_core::snd_dev::virtio_snd_init_pci_inst(0, hal, bars) };
             if rc != 0 {
                 return format!("snd id={:04x} init={} -> SND_TEST FAIL\n", dev.device_id, rc);
             }
-            let feats = unsafe { virtio_core::snd_dev::virtio_snd_features() };
+            let feats = unsafe { virtio_core::snd_dev::virtio_snd_features_inst(0) };
             let (mut jacks, mut streams, mut chmaps, mut controls) = (0u32, 0u32, 0u32, 0u32);
-            unsafe { virtio_core::snd_dev::virtio_snd_counts(&mut jacks, &mut streams, &mut chmaps, &mut controls) };
+            unsafe { virtio_core::snd_dev::virtio_snd_counts_inst(0, &mut jacks, &mut streams, &mut chmaps, &mut controls) };
             let mut stream_id = 0u32;
             let mut found = false;
             let mut dir = 0u8;
@@ -610,7 +610,7 @@ fn run_one(dev: &PciDev, hal: &HalTable, bars: &BarMap, name: &str, report: &mut
                 let mut rt = 0u64;
                 let mut cmin = 0u8;
                 let mut cmax = 0u8;
-                if unsafe { virtio_core::snd_dev::virtio_snd_pcm_info(i, &mut d, &mut pf, &mut fm, &mut rt, &mut cmin, &mut cmax) } == 0 && d == 0 {
+                if unsafe { virtio_core::snd_dev::virtio_snd_pcm_info_inst(0, i, &mut d, &mut pf, &mut fm, &mut rt, &mut cmin, &mut cmax) } == 0 && d == 0 {
                     stream_id = i;
                     dir = d;
                     found = true;
@@ -623,15 +623,15 @@ fn run_one(dev: &PciDev, hal: &HalTable, bars: &BarMap, name: &str, report: &mut
             let mut stop = -1;
             let mut release = -1;
             if found {
-                setup = unsafe { virtio_core::snd_dev::virtio_snd_pcm_setup(stream_id, 4096, 1024, 2, 5, 7) };
+                setup = unsafe { virtio_core::snd_dev::virtio_snd_pcm_setup_inst(0, stream_id, 4096, 1024, 2, 5, 7) };
                 if setup == 0 {
-                    start = unsafe { virtio_core::snd_dev::virtio_snd_pcm_start(stream_id, 1) };
-                    play = unsafe { virtio_core::snd_dev::virtio_snd_play_silence(stream_id, 256) };
-                    stop = unsafe { virtio_core::snd_dev::virtio_snd_pcm_start(stream_id, 0) };
-                    release = unsafe { virtio_core::snd_dev::virtio_snd_pcm_release(stream_id) };
+                    start = unsafe { virtio_core::snd_dev::virtio_snd_pcm_start_inst(0, stream_id, 1) };
+                    play = unsafe { virtio_core::snd_dev::virtio_snd_play_silence_inst(0, stream_id, 256) };
+                    stop = unsafe { virtio_core::snd_dev::virtio_snd_pcm_start_inst(0, stream_id, 0) };
+                    release = unsafe { virtio_core::snd_dev::virtio_snd_pcm_release_inst(0, stream_id) };
                 }
             }
-            unsafe { virtio_core::snd_dev::virtio_snd_shutdown() };
+            unsafe { virtio_core::snd_dev::virtio_snd_shutdown_inst(0) };
             let pass = found && setup == 0 && start == 0 && play == 0;
             format!("snd id={:04x} feats=0x{:x} streams={} dir={} setup={} start={} play={} stop={} release={} -> SND_TEST {}\n",
                 dev.device_id, feats, streams, dir, setup, start, play, stop, release, if pass { "PASS" } else { "FAIL" })

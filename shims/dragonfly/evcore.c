@@ -1821,7 +1821,7 @@ evsnd_thread(void *arg)
 			CHN_UNLOCK(ch->chan);
 			if (n > 0 && n <= 32768) {
 				lockmgr(&ssc->vio_lk, LK_EXCLUSIVE);
-				(void)virtio_snd_pcm_write(ssc->stream_id,
+				(void)virtio_snd_pcm_write_inst(0, ssc->stream_id,
 				    ssc->tmp, n);
 				lockmgr(&ssc->vio_lk, LK_RELEASE);
 				ch->ptr = (ch->ptr + n) % ch->buf->bufsize;
@@ -1923,11 +1923,11 @@ evsnd_chan_trigger(kobj_t obj, void *data, int go)
 				return (ENOMEM);
 		}
 		lockmgr(&ssc->vio_lk, LK_EXCLUSIVE);
-		rc = virtio_snd_pcm_setup(ssc->stream_id,
+		rc = virtio_snd_pcm_setup_inst(0, ssc->stream_id,
 		    sndbuf_getsize(ch->buf), sndbuf_getblksz(ch->buf),
 		    2, 5 /* S16 */, evsnd_rate_code(rate));
 		if (rc == 0)
-			rc = virtio_snd_pcm_start(ssc->stream_id, 1);
+			rc = virtio_snd_pcm_start_inst(0, ssc->stream_id, 1);
 		lockmgr(&ssc->vio_lk, LK_RELEASE);
 		break;
 	}
@@ -1935,7 +1935,7 @@ evsnd_chan_trigger(kobj_t obj, void *data, int go)
 	case PCMTRIG_ABORT:
 		ch->run = 0;
 		lockmgr(&ssc->vio_lk, LK_EXCLUSIVE);
-		(void)virtio_snd_pcm_start(ssc->stream_id, 0);
+		(void)virtio_snd_pcm_start_inst(0, ssc->stream_id, 0);
 		lockmgr(&ssc->vio_lk, LK_RELEASE);
 		break;
 	default:
@@ -2068,7 +2068,7 @@ evsnd_detach(device_t dev)
 			tsleep(ssc, 0, "evsndw", 1);
 	}
 	lockmgr(&ssc->vio_lk, LK_EXCLUSIVE);
-	(void)virtio_snd_pcm_start(ssc->stream_id, 0);
+	(void)virtio_snd_pcm_start_inst(0, ssc->stream_id, 0);
 	lockmgr(&ssc->vio_lk, LK_RELEASE);
 	(void)pcm_unregister(dev);
 	if (ssc->tmp != NULL) {
@@ -2163,15 +2163,15 @@ evcore_attach(device_t dev)
 		    (unsigned long long)t.feats, t.n1, t.n2,
 		    t.data[0], t.data[1], t.data[2], t.data[3]);
 		device_printf(dev, t.pass ? "RNG_TEST PASS\n" : "RNG_TEST FAIL\n");
-		if (virtio_rng_init_pci(&sc->hal, &bars) == 0) {
+		if (virtio_rng_init_pci_inst(0, &sc->hal, &bars) == 0) {
 			uint8_t rnd[64];
-			int n = virtio_rng_read(rnd, sizeof(rnd));
+			int n = virtio_rng_read_inst(0, rnd, sizeof(rnd));
 			if (n > 0) {
 				add_buffer_randomness_src((const char *)rnd, n, 0);
 				sc->rng_mode = 1;
 				device_printf(dev, "virtio-rng added %d bytes to random(4)\n", n);
 			} else {
-				virtio_rng_shutdown();
+				virtio_rng_shutdown_inst(0);
 			}
 		}
 		sc->attached = 1;
@@ -2358,7 +2358,7 @@ evcore_attach(device_t dev)
 		device_printf(dev, "snd streams=%u dir=%u setup=%d play=%d\n",
 		    t.streams, t.direction, t.setup_rc, t.play_rc);
 		device_printf(dev, t.pass ? "SND_TEST PASS\n" : "SND_TEST FAIL\n");
-		if (virtio_snd_init_pci(&sc->hal, &bars) != 0) {
+		if (virtio_snd_init_pci_inst(0, &sc->hal, &bars) != 0) {
 			device_printf(dev, "virtio_snd_init_pci (native) failed\n");
 			goto fail;
 		}
@@ -2467,7 +2467,7 @@ evcore_detach(device_t dev)
 		(void)device_detach(sc->snd_child);
 		device_delete_child(dev, sc->snd_child);
 		sc->snd_child = NULL;
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 	}
 	if (sc->input_mode) {
 		int i;
@@ -2503,7 +2503,7 @@ evcore_detach(device_t dev)
 		sc->balloon_mode = 0;
 	}
 	if (sc->rng_mode)
-		virtio_rng_shutdown();
+		virtio_rng_shutdown_inst(0);
 	if (!sc->blk_mode && !sc->rng_mode && !sc->balloon_mode && !sc->net_mode &&
 	    !sc->input_mode && !sc->gpu_mode &&
 	    !sc->snd_mode && !sc->evio_mode)

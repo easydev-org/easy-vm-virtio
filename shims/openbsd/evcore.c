@@ -2001,7 +2001,7 @@ evsnd_halt_output(void *v)
 
 	sc->snd_running = 0;
 	wakeup(&sc->snd_running);
-	(void)virtio_snd_pcm_start(sc->snd_stream_id, 0);
+	(void)virtio_snd_pcm_start_inst(0, sc->snd_stream_id, 0);
 	return (0);
 }
 
@@ -2138,7 +2138,7 @@ evsnd_thread(void *arg)
 				u_int chunk = (u_int)sc->snd_blksize - off;
 				if (chunk > 8180)
 					chunk = 8180;
-				if (virtio_snd_pcm_write(sc->snd_stream_id,
+				if (virtio_snd_pcm_write_inst(0, sc->snd_stream_id,
 				    tmp + off, chunk) <= 0)
 					break;
 				off += chunk;
@@ -2184,10 +2184,10 @@ evsnd_trigger_output(void *v, void *start, void *end, int blksize,
 			return (ENOMEM);
 		printf("evcore: virtio-snd registered as audio(4) device\n");
 	}
-	(void)virtio_snd_pcm_setup(sc->snd_stream_id, buffer_bytes,
+	(void)virtio_snd_pcm_setup_inst(0, sc->snd_stream_id, buffer_bytes,
 	    (u_int)blksize, (u_int)sc->snd_channels, (u_int)sc->snd_fmt_code,
 	    (u_int)sc->snd_rate_code);
-	(void)virtio_snd_pcm_start(sc->snd_stream_id, 1);
+	(void)virtio_snd_pcm_start_inst(0, sc->snd_stream_id, 1);
 	sc->snd_running = 1;
 	wakeup(&sc->snd_running);
 	return (0);
@@ -2233,14 +2233,14 @@ evsnd_attach(struct evcore_softc *sc, struct BarMap *bars)
 	uint64_t formats = 0, rates = 0;
 	u_int i;
 
-	if (virtio_snd_init_pci(&sc->hal, bars) != 0)
+	if (virtio_snd_init_pci_inst(0, &sc->hal, bars) != 0)
 		return (-1);
-	virtio_snd_counts(NULL, &streams, NULL, NULL);
+	virtio_snd_counts_inst(0, NULL, &streams, NULL, NULL);
 	sc->snd_stream_id = 0;
 	sc->snd_have_stream = 0;
 	for (i = 0; i < streams && i < 8; i++) {
 		dir = 0;
-		if (virtio_snd_pcm_info(i, &dir, &feats, &formats, &rates,
+		if (virtio_snd_pcm_info_inst(0, i, &dir, &feats, &formats, &rates,
 		    (uint8_t *)&chmin, (uint8_t *)&chmax) == 0 && dir == 0) {
 			sc->snd_stream_id = i;
 			sc->snd_have_stream = 1;
@@ -2248,7 +2248,7 @@ evsnd_attach(struct evcore_softc *sc, struct BarMap *bars)
 		}
 	}
 	if (!sc->snd_have_stream) {
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 		return (-1);
 	}
 	sc->snd_format = 5;
@@ -2552,9 +2552,9 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 		printf(t.pass ? "evcore: RNG_TEST PASS\n" : "evcore: RNG_TEST FAIL\n");
 		/* Re-init after the selftest shut the device down and feed the kernel
 		 * entropy pool via enqueue_randomness(). */
-		if (virtio_rng_init_pci(&sc->hal, &bars) == 0) {
+		if (virtio_rng_init_pci_inst(0, &sc->hal, &bars) == 0) {
 			uint8_t rnd[64];
-			int n = virtio_rng_read(rnd, sizeof(rnd));
+			int n = virtio_rng_read_inst(0, rnd, sizeof(rnd));
 			if (n > 0) {
 				for (int i = 0; (i + 1) * (int)sizeof(u_int) <= n; i++) {
 					u_int v;
@@ -2565,7 +2565,7 @@ evcore_attach(struct device *parent, struct device *self, void *aux)
 				printf("evcore: virtio-rng enqueued %d bytes into rnd(4)\n", n);
 				return;
 			}
-			virtio_rng_shutdown();
+			virtio_rng_shutdown_inst(0);
 		}
 		return;
 	}

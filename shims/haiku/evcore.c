@@ -864,9 +864,9 @@ run_device(struct HalCtx *c, const pci_info *info)
 		 * the kernel Yarrow RNG.  The random bus manager finishes initialising
 		 * (yarrow_init) after legacy add-on init_driver runs, so enqueue from a
 		 * short-lived kernel thread that waits for it. */
-		if (virtio_rng_init_pci(&sHal, &bars) == 0) {
+		if (virtio_rng_init_pci_inst(0, &sHal, &bars) == 0) {
 			uint8_t rnd[64];
-			int n = virtio_rng_read(rnd, sizeof(rnd));
+			int n = virtio_rng_read_inst(0, rnd, sizeof(rnd));
 			if (n > 0) {
 				sRngSeedLen = n > (int)sizeof(sRngSeed) ? (int)sizeof(sRngSeed) : n;
 				memcpy(sRngSeed, rnd, (size_t)sRngSeedLen);
@@ -877,7 +877,7 @@ run_device(struct HalCtx *c, const pci_info *info)
 				else
 					report("virtio-rng: couldn't spawn seed thread\n");
 			} else {
-				virtio_rng_shutdown();
+				virtio_rng_shutdown_inst(0);
 			}
 		}
 	} else if (type == 5) {
@@ -1689,7 +1689,7 @@ evsnd_buffer_exchange(struct evsnd_device *dev, multi_buffer_info *data)
 static status_t
 evsnd_buffer_force_stop(struct evsnd_device *dev)
 {
-	(void)virtio_snd_pcm_start(dev->stream_id, 0);
+	(void)virtio_snd_pcm_start_inst(0, dev->stream_id, 0);
 	return B_OK;
 }
 
@@ -1792,17 +1792,17 @@ evsnd_attach(struct BarMap *bars)
 {
 	struct EvSndTest r;
 	memset(&r, 0, sizeof(r));
-	r.init_rc = virtio_snd_init_pci(&sHal, bars);
+	r.init_rc = virtio_snd_init_pci_inst(0, &sHal, bars);
 	if (r.init_rc != 0) {
 		report("snd init=%d -> SND_TEST FAIL\n", r.init_rc);
 		return -1;
 	}
-	r.feats = virtio_snd_features();
-	virtio_snd_counts(&r.jacks, &r.streams, &r.chmaps, &r.controls);
+	r.feats = virtio_snd_features_inst(0);
+	virtio_snd_counts_inst(0, &r.jacks, &r.streams, &r.chmaps, &r.controls);
 	uint32_t found_stream = 0xffffffffu;
 	for (uint32_t i = 0; i < r.streams && i < 8; i++) {
 		uint8_t dir = 0;
-		if (virtio_snd_pcm_info(i, &dir, &r.pcm_features, &r.formats,
+		if (virtio_snd_pcm_info_inst(0, i, &dir, &r.pcm_features, &r.formats,
 		    &r.rates, &r.chmin, &r.chmax) == 0 && dir == 0) {
 			found_stream = i;
 			r.direction = dir;
@@ -1812,10 +1812,10 @@ evsnd_attach(struct BarMap *bars)
 	}
 	int ssetup = -1, sstart = -1, splay = -1;
 	if (found_stream != 0xffffffffu) {
-		ssetup = virtio_snd_pcm_setup(found_stream, 32768, 1920, 2, 5, 7);
+		ssetup = virtio_snd_pcm_setup_inst(0, found_stream, 32768, 1920, 2, 5, 7);
 		if (ssetup == 0) {
-			sstart = virtio_snd_pcm_start(found_stream, 1);
-			splay = virtio_snd_play_silence(found_stream, 256);
+			sstart = virtio_snd_pcm_start_inst(0, found_stream, 1);
+			splay = virtio_snd_play_silence_inst(0, found_stream, 256);
 		}
 	}
 	r.setup_rc = ssetup; r.start_rc = sstart; r.play_rc = splay;
@@ -1824,20 +1824,20 @@ evsnd_attach(struct BarMap *bars)
 		r.streams, r.direction, r.setup_rc, r.play_rc,
 		r.pass ? "PASS" : "FAIL");
 	if (!r.pass) {
-		virtio_snd_shutdown();
+		virtio_snd_shutdown_inst(0);
 		return -1;
 	}
 	/* Reset and re-arm the stream for the multi_audio device: the selftest
 	 * uses a 1920-byte period and leaves the stream started; QEMU needs a
 	 * stop/release + fresh device instance before a playback session. */
-	(void)virtio_snd_pcm_start(found_stream, 0);
-	(void)virtio_snd_pcm_release(found_stream);
-	virtio_snd_shutdown();
-	if (virtio_snd_init_pci(&sHal, bars) != 0)
+	(void)virtio_snd_pcm_start_inst(0, found_stream, 0);
+	(void)virtio_snd_pcm_release_inst(0, found_stream);
+	virtio_snd_shutdown_inst(0);
+	if (virtio_snd_init_pci_inst(0, &sHal, bars) != 0)
 		return -1;
-	if (virtio_snd_pcm_setup(found_stream, 32768, 1024, 2, 5, 7) != 0)
+	if (virtio_snd_pcm_setup_inst(0, found_stream, 32768, 1024, 2, 5, 7) != 0)
 		return -1;
-	if (virtio_snd_pcm_start(found_stream, 1) != 0)
+	if (virtio_snd_pcm_start_inst(0, found_stream, 1) != 0)
 		return -1;
 	/* Prime the virtio-snd tx queue with a few non-silent periods so the QEMU
 	 * audiostream has real PCM to drain (the kernel add-on has no IRQ path
@@ -1859,7 +1859,7 @@ evsnd_attach(struct BarMap *bars)
 					tb[f * 2 + 1] = v;
 					phase++;
 				}
-				(void)virtio_snd_pcm_write(found_stream, (const uint8 *)tb, 1024);
+				(void)virtio_snd_pcm_write_inst(0, found_stream, (const uint8 *)tb, 1024);
 			}
 			free(tb);
 		}

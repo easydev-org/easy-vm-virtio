@@ -11,7 +11,7 @@ use crate::queue::{SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 use crate::serial_dev::HalPtr;
 use crate::snd::{cfg, code, pcm_fmt, pcm_rate, CmdBuf, PcmInfo, PCM_INFO_SIZE, VQ_CONTROL, VQ_TX};
 use crate::transport::DevTransport;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Where the virtio-snd device lives.
 #[derive(Clone, Copy)]
@@ -23,6 +23,10 @@ pub enum SndTransportCfg {
 const Q_SIZE: u16 = 64;
 const RESP_BUF_LEN: usize = 512;
 const TX_BUF_LEN: usize = 8192;
+/// Number of concurrent PCM TX period slots (periods may be queued in parallel).
+pub const TX_POOL: usize = 16;
+/// Maximum number of virtio-snd device instances.
+pub const MAX_SND_INSTANCES: usize = 2;
 
 struct SndState {
     hal: HalPtr,
@@ -32,16 +36,20 @@ struct SndState {
     negotiated: u64,
     cmd_buf: Option<DmaBuf>,
     resp_buf: Option<DmaBuf>,
-    tx_buf: Option<DmaBuf>,
-    tx_status: Option<DmaBuf>,
+    tx_bufs: [Option<DmaBuf>; TX_POOL],
+    tx_stats: [Option<DmaBuf>; TX_POOL],
+    tx_desc: [u16; TX_POOL],
+    tx_len: [usize; TX_POOL],
+    tx_done: [u32; TX_POOL],
+    tx_next: usize,
     jacks: u32,
     streams: u32,
     chmaps: u32,
     controls: u32,
 }
 
-static mut SND: Option<SndState> = None;
-static IN_USE: AtomicBool = AtomicBool::new(false);
+static mut SNDS: [Option<SndState>; MAX_SND_INSTANCES] = [None, None];
+static SND_USED: AtomicU32 = AtomicU32::new(0);
 
 fn transport<'a>(hal: &'a HalPtr, cfg: &SndTransportCfg) -> Option<DevTransport<'a>> {
     match *cfg {
@@ -103,18 +111,28 @@ impl SndState {
         };
         self.ctrlq = Some(ctrlq);
         self.txq = Some(txq);
-        let (Some(cb), Some(rb), Some(tb), Some(ts)) = (
+        let (Some(cb), Some(rb)) = (
             unsafe { self.hal.dma_alloc(64, 64) },
             unsafe { self.hal.dma_alloc(RESP_BUF_LEN, 64) },
-            unsafe { self.hal.dma_alloc(TX_BUF_LEN, 4096) },
-            unsafe { self.hal.dma_alloc(16, 64) },
         ) else {
             return false;
         };
         self.cmd_buf = Some(cb);
         self.resp_buf = Some(rb);
-        self.tx_buf = Some(tb);
-        self.tx_status = Some(ts);
+        for i in 0..TX_POOL {
+            self.tx_desc[i] = u16::MAX;
+            self.tx_len[i] = 0;
+            self.tx_done[i] = 0;
+            let (Some(tb), Some(ts)) = (
+                unsafe { self.hal.dma_alloc(TX_BUF_LEN, 4096) },
+                unsafe { self.hal.dma_alloc(16, 64) },
+            ) else {
+                return false;
+            };
+            self.tx_bufs[i] = Some(tb);
+            self.tx_stats[i] = Some(ts);
+        }
+        self.tx_next = 0;
         if let Some(t) = transport(&self.hal, &self.cfg) {
             t.driver_ok();
         }
@@ -196,12 +214,23 @@ impl SndState {
         self.send(&c)
     }
 
-    /// Play `bytes` of PCM data (already in guest memory) on `stream_id`.
-    fn play(&mut self, stream_id: u32, data: *const u8, len: usize) -> i32 {
+    /// Non-blocking submit of one PCM period: copy `len` bytes (with stream id header) into a
+    /// free TX slot, publish it on txq and notify. Returns the slot id (0..TX_POOL-1), or
+    /// negative errno (-16 when all slots are in flight). Completions are reaped by `poll_tx`.
+    fn submit_play(&mut self, stream_id: u32, data: *const u8, len: usize, notify: bool) -> i32 {
         if data.is_null() || len == 0 || len > TX_BUF_LEN - 4 {
             return -22;
         }
-        let (Some(tb), Some(ts)) = (self.tx_buf, self.tx_status) else { return -19 };
+        let mut slot = None;
+        for k in 0..TX_POOL {
+            let i = (self.tx_next + k) % TX_POOL;
+            if self.tx_desc[i] == u16::MAX {
+                slot = Some(i);
+                break;
+            }
+        }
+        let Some(i) = slot else { return -16; };
+        let (Some(tb), Some(ts)) = (self.tx_bufs[i], self.tx_stats[i]) else { return -19 };
         let Some(q) = self.txq.as_mut() else { return -19 };
         let Some(h_data) = q.alloc_desc() else { return -16 };
         let Some(h_stat) = q.alloc_desc() else { q.free_chain(h_data); return -16 };
@@ -216,21 +245,74 @@ impl SndState {
         q.set_desc(h_data, tb.dma, (len + 4) as u32, DESC_F_NEXT, h_stat);
         q.set_desc(h_stat, ts.dma, 8, DESC_F_WRITE, u16::MAX);
         unsafe { q.publish(&self.hal, h_data) };
+        if notify {
+            if let Some(t) = transport(&self.hal, &self.cfg) {
+                t.notify(VQ_TX);
+            }
+        }
+        self.tx_desc[i] = h_data;
+        self.tx_len[i] = len;
+        self.tx_done[i] = 0;
+        self.tx_next = (i + 1) % TX_POOL;
+        i as i32
+    }
+
+    /// Ring the TX doorbell once for a batch of slots published with `notify=false`.
+    fn tx_kick(&mut self) {
         if let Some(t) = transport(&self.hal, &self.cfg) {
             t.notify(VQ_TX);
         }
+    }
+
+    /// Reap completed TX periods. Returns the number completed (0 if none), and records each
+    /// slot's completion status in `tx_done` (0 ok, -5 io error). Frees the slot descriptor.
+    fn poll_tx(&mut self) -> i32 {
+        let mut done = 0;
+        loop {
+            let got = self.txq.as_mut().and_then(|q| q.pop_used(&self.hal));
+            let Some((id, _)) = got else { break };
+            let head = id as u16;
+            if let Some(q) = self.txq.as_mut() {
+                q.free_chain(head);
+            }
+            for i in 0..TX_POOL {
+                if self.tx_desc[i] == head {
+                    let ok = if let Some(ts) = self.tx_stats[i] {
+                        unsafe {
+                            self.hal.dma_sync_for_cpu(&ts);
+                            let st = core::ptr::read_volatile(ts.virt as *const u32);
+                            st == code::S_OK
+                        }
+                    } else {
+                        false
+                    };
+                    self.tx_done[i] = if ok { 0 } else { (-5i32) as u32 };
+                    self.tx_desc[i] = u16::MAX;
+                    done += 1;
+                    break;
+                }
+            }
+        }
+        done
+    }
+
+    /// Number of TX slots currently in flight.
+    fn tx_inflight(&self) -> i32 {
+        self.tx_desc.iter().filter(|d| **d != u16::MAX).count() as i32
+    }
+
+    /// Play `bytes` of PCM data synchronously on `stream_id` (waits for completion).
+    fn play(&mut self, stream_id: u32, data: *const u8, len: usize) -> i32 {
+        let slot = self.submit_play(stream_id, data, len, true);
+        if slot < 0 {
+            return slot;
+        }
+        let i = slot as usize;
         let mut spins = 0u32;
         loop {
-            if let Some((id, _)) = self.txq.as_mut().and_then(|q| q.pop_used(&self.hal)) {
-                if let Some(q) = self.txq.as_mut() {
-                    q.free_chain(id as u16);
-                }
-                unsafe { self.hal.dma_sync_for_cpu(&ts) };
-                let status = unsafe { core::ptr::read_volatile(ts.virt as *const u32) };
-                if status != code::S_OK {
-                    return -5;
-                }
-                return len as i32;
+            let _ = self.poll_tx();
+            if self.tx_desc[i] == u16::MAX {
+                return if self.tx_done[i] == 0 { len as i32 } else { -5 };
             }
             spins += 1;
             if spins > 5_000_000 {
@@ -241,15 +323,34 @@ impl SndState {
     }
 }
 
-fn with_dev<R>(f: impl FnOnce(&mut SndState) -> R) -> Option<R> {
+fn with_dev<R>(inst: i32, f: impl FnOnce(&mut SndState) -> R) -> Option<R> {
     unsafe {
-        let ptr = core::ptr::addr_of_mut!(SND);
-        (*ptr).as_mut().map(f)
+        if inst < 0 || (inst as usize) >= MAX_SND_INSTANCES {
+            return None;
+        }
+        let ptr = core::ptr::addr_of_mut!(SNDS);
+        (*ptr)[inst as usize].as_mut().map(f)
     }
 }
 
-unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: SndTransportCfg) -> i32 {
-    if hal.is_null() || IN_USE.swap(true, Ordering::SeqCst) {
+fn alloc_inst() -> i32 {
+    for i in 0..MAX_SND_INSTANCES {
+        let bit = 1u32 << i;
+        if SND_USED.fetch_or(bit, Ordering::SeqCst) & bit == 0 {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+fn free_inst(inst: i32) {
+    if inst >= 0 && (inst as usize) < MAX_SND_INSTANCES {
+        SND_USED.fetch_and(!(1u32 << inst), Ordering::SeqCst);
+    }
+}
+
+unsafe fn init_inst_with(inst: i32, hal: *const crate::hal::HalTable, cfg: SndTransportCfg) -> i32 {
+    if hal.is_null() || inst < 0 || (inst as usize) >= MAX_SND_INSTANCES {
         return -1;
     }
     let mut st = SndState {
@@ -260,48 +361,69 @@ unsafe fn init_with(hal: *const crate::hal::HalTable, cfg: SndTransportCfg) -> i
         negotiated: 0,
         cmd_buf: None,
         resp_buf: None,
-        tx_buf: None,
-        tx_status: None,
+        tx_bufs: [None; TX_POOL],
+        tx_stats: [None; TX_POOL],
+        tx_desc: [u16::MAX; TX_POOL],
+        tx_len: [0; TX_POOL],
+        tx_done: [0; TX_POOL],
+        tx_next: 0,
         jacks: 0,
         streams: 0,
         chmaps: 0,
         controls: 0,
     };
     if !st.init() {
-        IN_USE.store(false, Ordering::SeqCst);
         return -2;
     }
-    SND = Some(st);
+    let arr = &mut *core::ptr::addr_of_mut!(SNDS);
+    arr[inst as usize] = Some(st);
     0
 }
 
-/// C ABI: initialise a virtio-snd PCI modern device. Returns 0 on success.
+/// C ABI: allocate a snd instance (0..MAX_SND_INSTANCES-1) or negative.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_snd_init_pci(
+pub unsafe extern "C" fn virtio_snd_alloc_inst() -> i32 {
+    alloc_inst()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn virtio_snd_free_inst(inst: i32) {
+    if inst >= 0 && (inst as usize) < MAX_SND_INSTANCES {
+        let arr = &mut *core::ptr::addr_of_mut!(SNDS);
+        arr[inst as usize] = None;
+    }
+    free_inst(inst);
+}
+
+/// C ABI: initialise a virtio-snd PCI modern device on instance `inst`. Returns 0 or negative.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_snd_init_pci_inst(
+    inst: i32,
     hal: *const crate::hal::HalTable,
     bars: *const BarMap,
 ) -> i32 {
     if bars.is_null() {
         return -1;
     }
-    init_with(hal, SndTransportCfg::Pci { bars: *bars })
+    init_inst_with(inst, hal, SndTransportCfg::Pci { bars: *bars })
 }
 
-/// C ABI: initialise a virtio-snd MMIO device at `base`.
+/// C ABI: initialise a virtio-snd MMIO device at `base` on instance `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_snd_init(hal: *const crate::hal::HalTable, base: usize) -> i32 {
-    init_with(hal, SndTransportCfg::Mmio { base })
+pub unsafe extern "C" fn virtio_snd_init_mmio_inst(inst: i32, hal: *const crate::hal::HalTable, base: usize) -> i32 {
+    init_inst_with(inst, hal, SndTransportCfg::Mmio { base })
 }
 
+/// C ABI: query negotiated features on `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_snd_features() -> u64 {
-    with_dev(|d| d.negotiated).unwrap_or(0)
+pub unsafe extern "C" fn virtio_snd_features_inst(inst: i32) -> u64 {
+    with_dev(inst, |d| d.negotiated).unwrap_or(0)
 }
 
-/// C ABI: config-space counts (jacks/streams/chmaps/controls).
+/// C ABI: config-space counts (jacks/streams/chmaps/controls) on `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_snd_counts(jacks: *mut u32, streams: *mut u32, chmaps: *mut u32, controls: *mut u32) -> i32 {
-    with_dev(|d| {
+pub unsafe extern "C" fn virtio_snd_counts_inst(inst: i32, jacks: *mut u32, streams: *mut u32, chmaps: *mut u32, controls: *mut u32) -> i32 {
+    with_dev(inst, |d| {
         if !jacks.is_null() {
             *jacks = d.jacks;
         }
@@ -319,10 +441,10 @@ pub unsafe extern "C" fn virtio_snd_counts(jacks: *mut u32, streams: *mut u32, c
     .unwrap_or(-1)
 }
 
-/// C ABI: query PCM stream `stream_id` info. Writes direction/features/formats/rates/channels.
-/// Returns 0 on success.
+/// C ABI: query PCM stream `stream_id` info on `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_snd_pcm_info(
+pub unsafe extern "C" fn virtio_snd_pcm_info_inst(
+    inst: i32,
     stream_id: u32,
     direction: *mut u8,
     features: *mut u32,
@@ -331,7 +453,7 @@ pub unsafe extern "C" fn virtio_snd_pcm_info(
     chmin: *mut u8,
     chmax: *mut u8,
 ) -> i32 {
-    with_dev(|d| {
+    with_dev(inst, |d| {
         let mut info = PcmInfo::default();
         let rc = d.query_pcm_info(stream_id, &mut info);
         if rc != 0 {
@@ -360,9 +482,10 @@ pub unsafe extern "C" fn virtio_snd_pcm_info(
     .unwrap_or(-1)
 }
 
-/// C ABI: configure PCM stream `stream_id` (SET_PARAMS + PREPARE). Returns 0 on success.
+/// C ABI: configure PCM stream `stream_id` on `inst` (SET_PARAMS + PREPARE).
 #[no_mangle]
-pub unsafe extern "C" fn virtio_snd_pcm_setup(
+pub unsafe extern "C" fn virtio_snd_pcm_setup_inst(
+    inst: i32,
     stream_id: u32,
     buffer_bytes: u32,
     period_bytes: u32,
@@ -370,7 +493,7 @@ pub unsafe extern "C" fn virtio_snd_pcm_setup(
     format: u8,
     rate: u8,
 ) -> i32 {
-    with_dev(|d| {
+    with_dev(inst, |d| {
         let mut c = CmdBuf::new(code::R_PCM_SET_PARAMS);
         c.u32(stream_id);
         c.u32(buffer_bytes);
@@ -389,36 +512,30 @@ pub unsafe extern "C" fn virtio_snd_pcm_setup(
     .unwrap_or(-1)
 }
 
-/// C ABI: start or stop a prepared PCM stream. Returns 0 on success.
+/// C ABI: start or stop a prepared PCM stream on `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_snd_pcm_start(stream_id: u32, start: u8) -> i32 {
+pub unsafe extern "C" fn virtio_snd_pcm_start_inst(inst: i32, stream_id: u32, start: u8) -> i32 {
     let code = if start != 0 { code::R_PCM_START } else { code::R_PCM_STOP };
-    with_dev(|d| d.pcm_simple(stream_id, code)).unwrap_or(-1)
+    with_dev(inst, |d| d.pcm_simple(stream_id, code)).unwrap_or(-1)
 }
 
-/// C ABI: release a PCM stream. Returns 0 on success.
+/// C ABI: release a PCM stream on `inst`.
 #[no_mangle]
-pub unsafe extern "C" fn virtio_snd_pcm_release(stream_id: u32) -> i32 {
-    with_dev(|d| d.pcm_simple(stream_id, code::R_PCM_RELEASE)).unwrap_or(-1)
+pub unsafe extern "C" fn virtio_snd_pcm_release_inst(inst: i32, stream_id: u32) -> i32 {
+    with_dev(inst, |d| d.pcm_simple(stream_id, code::R_PCM_RELEASE)).unwrap_or(-1)
 }
 
-/// C ABI: write PCM data (one txq message) on `stream_id`; returns bytes accepted or <0.
+/// C ABI: play `frames` frames of 48 kHz stereo S16LE silence on `inst` (queues periods in
+/// parallel where possible, then waits for all of them to complete).
 #[no_mangle]
-pub unsafe extern "C" fn virtio_snd_pcm_write(stream_id: u32, data: *const u8, len: usize) -> i32 {
-    with_dev(|d| d.play(stream_id, data, len)).unwrap_or(-1)
-}
-
-/// C ABI: convenient 48 kHz stereo S16LE silence playback of `frames` frames. Returns 0 on success.
-#[no_mangle]
-pub unsafe extern "C" fn virtio_snd_play_silence(stream_id: u32, frames: u32) -> i32 {
-    let bytes = (frames as usize) * 4; // 2 channels * 2 bytes
-    let chunk = bytes.min(TX_BUF_LEN - 4);
+pub unsafe extern "C" fn virtio_snd_play_silence_inst(inst: i32, stream_id: u32, frames: u32) -> i32 {
+    let bytes = (frames as usize) * 4;
+    let chunk = (bytes.min(TX_BUF_LEN - 4)).min(1024);
     let mut buf = [0u8; 1024];
-    let chunk = chunk.min(buf.len());
     let mut done = 0usize;
     while done < bytes {
         let n = (bytes - done).min(chunk);
-        let rc = virtio_snd_pcm_write(stream_id, buf.as_ptr(), n);
+        let rc = with_dev(inst, |d| d.play(stream_id, buf.as_ptr(), n)).unwrap_or(-1);
         if rc < 0 {
             return rc;
         }
@@ -427,19 +544,90 @@ pub unsafe extern "C" fn virtio_snd_play_silence(stream_id: u32, frames: u32) ->
     0
 }
 
-/// C ABI: tear down the device.
+/// C ABI: synchronous PCM write of one period on `inst` (kept as the blocking helper; most
+/// callers use `virtio_snd_pcm_submit_inst`/`enqueue_inst` for parallel playback).
 #[no_mangle]
-pub unsafe extern "C" fn virtio_snd_shutdown() {
-    if let Some(d) = SND.take() {
+pub unsafe extern "C" fn virtio_snd_pcm_write_inst(inst: i32, stream_id: u32, data: *const u8, len: usize) -> i32 {
+    with_dev(inst, |d| d.play(stream_id, data, len)).unwrap_or(-1)
+}
+
+/// C ABI: non-blocking submit of one PCM period on instance `inst` (does not wait). Returns the
+/// slot id (0..TX_POOL-1) or negative errno. Call `virtio_snd_poll_inst` to reap completions;
+/// multiple periods may be in flight at once.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_snd_pcm_submit_inst(
+    inst: i32,
+    stream_id: u32,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    with_dev(inst, |d| d.submit_play(stream_id, data, len, true)).unwrap_or(-1)
+}
+
+/// C ABI: batch variant: submit several PCM periods without ringing the doorbell per period,
+/// then one `virtio_snd_pcm_kick_inst` rings txq once. Returns slot id or negative.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_snd_pcm_enqueue_inst(
+    inst: i32,
+    stream_id: u32,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    with_dev(inst, |d| d.submit_play(stream_id, data, len, false)).unwrap_or(-1)
+}
+
+/// C ABI: ring the TX doorbell once after a batch of `virtio_snd_pcm_enqueue_inst` calls.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_snd_pcm_kick_inst(inst: i32) -> i32 {
+    with_dev(inst, |d| { d.tx_kick(); 0 }).unwrap_or(-1)
+}
+
+/// C ABI: non-blocking completion reap on `inst`; returns number of periods completed.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_snd_poll_inst(inst: i32) -> i32 {
+    with_dev(inst, |d| d.poll_tx()).unwrap_or(-1)
+}
+
+/// C ABI: number of PCM TX periods currently in flight on `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_snd_inflight_inst(inst: i32) -> i32 {
+    with_dev(inst, |d| d.tx_inflight()).unwrap_or(-1)
+}
+
+/// C ABI: tear down instance `inst`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_snd_shutdown_inst(inst: i32) {
+    if inst < 0 || (inst as usize) >= MAX_SND_INSTANCES {
+        return;
+    }
+    let arr = &mut *core::ptr::addr_of_mut!(SNDS);
+    if let Some(d) = arr[inst as usize].take() {
         if let Some(t) = transport(&d.hal, &d.cfg) {
             t.reset();
         }
         for q in [d.ctrlq, d.txq].into_iter().flatten() {
             d.hal.dma_free(*q.buffer());
         }
-        for b in [d.cmd_buf, d.resp_buf, d.tx_buf, d.tx_status].into_iter().flatten() {
+        for b in [d.cmd_buf, d.resp_buf].into_iter().flatten() {
+            d.hal.dma_free(b);
+        }
+        for b in d.tx_bufs.into_iter().flatten() {
+            d.hal.dma_free(b);
+        }
+        for b in d.tx_stats.into_iter().flatten() {
             d.hal.dma_free(b);
         }
     }
-    IN_USE.store(false, Ordering::SeqCst);
+    free_inst(inst);
+}
+
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn snd_parallel_pool_sizes() {
+        assert!(super::TX_POOL >= 8);
+        assert!(super::TX_POOL <= super::Q_SIZE as usize);
+        assert!(super::MAX_SND_INSTANCES >= 2);
+    }
 }
