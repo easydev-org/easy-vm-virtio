@@ -398,7 +398,10 @@ unsafe fn init_with(cfg: NetTransportCfg, hal: *const crate::hal::HalTable, inst
     if hal.is_null() || inst < 0 || (inst as usize) >= MAX_NET_INSTANCES {
         return -1;
     }
-    let mut st = NetState {
+    // Construct NetState in place in the static slot: it is ~7 KiB (64 RX + 64 TX slots) and
+    // would overflow a small kernel thread stack if built as a local first.
+    let arr = &mut *core::ptr::addr_of_mut!(NETS);
+    arr[inst as usize] = Some(NetState {
         hal: HalPtr(hal),
         cfg,
         rxq: None,
@@ -414,13 +417,30 @@ unsafe fn init_with(cfg: NetTransportCfg, hal: *const crate::hal::HalTable, inst
         tx_flen: [0; TX_POOL],
         tx_next: 0,
         in_use: false,
-    };
-    if !st.init() {
-        st.shutdown();
-        return -2;
+    });
+    {
+        let st = arr[inst as usize].as_mut().unwrap();
+        if !st.init() {
+            if let Some(t) = transport(&st.hal, &st.cfg) {
+                t.reset();
+            }
+            for q in [st.rxq.take(), st.txq.take()].into_iter().flatten() {
+                st.hal.dma_free(*q.buffer());
+            }
+            for b in st.rx_bufs.iter_mut() {
+                if let Some(b) = b.take() {
+                    st.hal.dma_free(b);
+                }
+            }
+            for b in st.tx_bufs.iter_mut() {
+                if let Some(b) = b.take() {
+                    st.hal.dma_free(b);
+                }
+            }
+            arr[inst as usize] = None;
+            return -2;
+        }
     }
-    let arr = &mut *core::ptr::addr_of_mut!(NETS);
-    arr[inst as usize] = Some(st);
     0
 }
 
@@ -556,6 +576,98 @@ pub unsafe extern "C" fn virtio_net_shutdown_inst(inst: i32) {
 /// C ABI: transmit one Ethernet frame (default instance 0).
 /// C ABI: receive one Ethernet frame (default instance 0).
 /// C ABI: tear down the default instance 0.
+/// C ABI: benchmark virtio-net TX: (a) per-frame `tx_post` (notify each frame), (b) batch TX
+/// (`tx_post_batch` + one `tx_kick` per batch). Prints `EVBENCH net ...`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_net_bench(hal: *const crate::hal::HalTable, bars: *const crate::pci::BarMap) -> i32 {
+    if hal.is_null() || bars.is_null() {
+        return -1;
+    }
+    let h = &*hal;
+    let inst = virtio_net_alloc_inst();
+    if inst < 0 {
+        return -1;
+    }
+    let rc = virtio_net_init_pci_inst(inst, hal, bars);
+    if rc != 0 {
+        let mut lb = crate::bench::LineBuf::new("net");
+        lb.kv_i64("init", rc as i64);
+        lb.kv_i64("pass", 0);
+        lb.flush(h);
+        virtio_net_free_inst(inst);
+        return 0;
+    }
+    let mut frame = [0u8; 64];
+    for (i, b) in frame.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    frame[0] = 0xff; frame[1] = 0xff; frame[2] = 0xff; frame[3] = 0xff; frame[4] = 0xff; frame[5] = 0xff;
+
+    // (a) per-frame post (notify per frame), bounded wait until drained
+    let n1 = 16usize;
+    let t0 = crate::bench::now_us(h);
+    let mut sent1 = 0u64;
+    let mut total_spins = 0u32;
+    for _ in 0..n1 {
+        if virtio_net_tx_post_inst(inst, frame.as_ptr(), 60) == 0 {
+            sent1 += 1;
+        }
+        let mut spins = 0u32;
+        while virtio_net_tx_poll_inst(inst) > 0 {
+            spins += 1;
+            if spins > 500 || total_spins > 2_000 {
+                break;
+            }
+            (h.delay_us)(h.ctx, 50);
+        }
+        total_spins += spins;
+    }
+    let dt1 = crate::bench::now_us(h).saturating_sub(t0);
+
+    // (b) batch TX: enqueue without notify, then one kick per batch of 8
+    let n2 = 16usize;
+    let batch = 8usize;
+    let t1 = crate::bench::now_us(h);
+    let mut sent2 = 0u64;
+    let mut left = n2;
+    while left > 0 {
+        let b = batch.min(left);
+        let mut queued = 0;
+        for _ in 0..b {
+            if virtio_net_tx_post_batch_inst(inst, frame.as_ptr(), 60) == 0 {
+                queued += 1;
+            }
+        }
+        if queued > 0 {
+            virtio_net_tx_kick_inst(inst);
+            sent2 += queued as u64;
+        }
+        left -= b;
+        let mut spins = 0u32;
+        while virtio_net_tx_poll_inst(inst) > 0 {
+            spins += 1;
+            if spins > 500 {
+                break;
+            }
+            (h.delay_us)(h.ctx, 50);
+        }
+    }
+    let dt2 = crate::bench::now_us(h).saturating_sub(t1);
+
+    let mut lb = crate::bench::LineBuf::new("net");
+    lb.kv_u64("tx_frames", sent1);
+    lb.kv_u64("tx_us", dt1);
+    lb.kv_u64("tx_pps", crate::bench::ops_per_s(sent1, dt1));
+    lb.kv_u64("batch_frames", sent2);
+    lb.kv_u64("batch_us", dt2);
+    lb.kv_u64("batch_pps", crate::bench::ops_per_s(sent2, dt2));
+    lb.kv_u64("batch_size", batch as u64);
+    lb.kv_i64("pass", (sent1 == n1 as u64 && sent2 == n2 as u64) as i64);
+    lb.flush(h);
+    virtio_net_shutdown_inst(inst);
+    0
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

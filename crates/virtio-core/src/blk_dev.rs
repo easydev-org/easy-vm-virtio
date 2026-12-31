@@ -1239,6 +1239,128 @@ pub unsafe extern "C" fn virtio_blk_shutdown() {
     virtio_blk_shutdown_inst(0);
 }
 
+/// C ABI: benchmark virtio-blk: (a) synchronous 4 KiB reads, (b) batched 8x4 KiB reads through
+/// `read_batch_inst` (one queue notify per batch), (c) deep async queue (`submit_async_inst`).
+/// Data buffers come from the device DMA allocator (no big kernel-stack arrays).
+/// Prints `EVBENCH blk ...`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_blk_bench(
+    hal: *const crate::hal::HalTable,
+    bars: *const crate::pci::BarMap,
+) -> i32 {
+    if hal.is_null() || bars.is_null() {
+        return -1;
+    }
+    let h = &*hal;
+    let mut dma = [core::ptr::null_mut::<u8>(); 9];
+    for d in dma.iter_mut() {
+        let mut b = crate::hal::DmaBuf { virt: core::ptr::null_mut(), dma: 0, len: 0 };
+        let ok = (h.dma_alloc)(h.ctx, 4096, 4096, &mut b);
+        if !ok || b.virt.is_null() {
+            for x in dma.iter().take_while(|x| !x.is_null()) {
+                (h.dma_free)(h.ctx, &crate::hal::DmaBuf { virt: *x, dma: 0, len: 4096 });
+            }
+            return -12;
+        }
+        *d = b.virt;
+    }
+    let buf = dma[0];
+    let inst = virtio_blk_alloc_inst();
+    if inst < 0 {
+        return -1;
+    }
+    let rc = virtio_blk_init_pci_inst(inst, hal, bars);
+    if rc != 0 {
+        let mut lb = crate::bench::LineBuf::new("blk");
+        lb.kv_i64("init", rc as i64);
+        lb.kv_i64("pass", 0);
+        lb.flush(h);
+        virtio_blk_free_inst(inst);
+        return 0;
+    }
+    let n_ops: usize = 32;
+    let t0 = crate::bench::now_us(h);
+    let mut rd_ok = 0u64;
+    for i in 0..n_ops {
+        let rc = virtio_blk_read_inst(inst, (i as u64) * 8, buf, 4096);
+        if rc == 4096 {
+            rd_ok += 1;
+        }
+    }
+    let dt_rd = crate::bench::now_us(h).saturating_sub(t0);
+
+    // Batched read: 8 requests per batch, one notify per batch.
+    let mut ptrs = [core::ptr::null_mut::<u8>(); 8];
+    let mut lens = [4096u32; 8];
+    let mut secs = [0u64; 8];
+    for k in 0..8 {
+        ptrs[k] = dma[k + 1];
+    }
+    let t1 = crate::bench::now_us(h);
+    let mut batch_ok = 0u64;
+    let batches = 8usize;
+    for b in 0..batches {
+        for k in 0..8 {
+            secs[k] = ((b * 8 + k) * 8) as u64;
+        }
+        let rc = virtio_blk_read_batch_inst(inst, secs.as_ptr(), ptrs.as_ptr(), lens.as_ptr(), 8);
+        if rc >= 0 {
+            batch_ok += 8;
+        }
+    }
+    let dt_batch = crate::bench::now_us(h).saturating_sub(t1);
+
+    // Async deep queue: submit 8 requests without waiting, then poll all.
+    let t2 = crate::bench::now_us(h);
+    let mut async_ok = 0u64;
+    let mut spins = 0u32;
+    let mut submitted = 0usize;
+    let mut completed = 0usize;
+    while completed < 8 {
+        while submitted < 8 {
+            let r = virtio_blk_submit_async_inst(
+                inst, 0, ((submitted) * 8) as u64, dma[submitted + 1], 4096,
+            );
+            if r < 0 {
+                break;
+            }
+            submitted += 1;
+        }
+        let mut st = 0u8;
+        let tok = virtio_blk_poll_async_inst(inst, &mut st);
+        if tok != 0 {
+            if st == 0 {
+                async_ok += 1;
+            }
+            completed += 1;
+            spins = 0;
+            continue;
+        }
+        spins += 1;
+        if spins > 500_000 || crate::bench::now_us(h).saturating_sub(t2) > 1_000_000 {
+            break;
+        }
+        (h.delay_us)(h.ctx, 100);
+    }
+    let dt_async = crate::bench::now_us(h).saturating_sub(t2);
+
+    let mut lb = crate::bench::LineBuf::new("blk");
+    lb.kv_u64("sync_ops", rd_ok);
+    lb.kv_u64("sync_us", dt_rd);
+    lb.kv_u64("sync_mib_s", crate::bench::mib_per_s(rd_ok * 4096, dt_rd));
+    lb.kv_u64("sync_iops", crate::bench::ops_per_s(rd_ok, dt_rd));
+    lb.kv_u64("batch_ops", batch_ok);
+    lb.kv_u64("batch_us", dt_batch);
+    lb.kv_u64("batch_iops", crate::bench::ops_per_s(batch_ok, dt_batch));
+    lb.kv_u64("async_ops", async_ok);
+    lb.kv_u64("async_us", dt_async);
+    lb.kv_u64("async_iops", crate::bench::ops_per_s(async_ok, dt_async));
+    lb.kv_i64("pass", (rd_ok == n_ops as u64 && batch_ok > 0 && async_ok > 0) as i64);
+    lb.flush(h);
+    virtio_blk_shutdown_inst(inst);
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -622,6 +622,91 @@ pub unsafe extern "C" fn virtio_snd_shutdown_inst(inst: i32) {
 }
 
 
+/// C ABI: benchmark virtio-snd PCM playback: submit TX_POOL periods (each notify) and measure
+/// the completed period rate. Prints `EVBENCH snd ...`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_snd_bench(
+    hal: *const crate::hal::HalTable,
+    bars: *const crate::pci::BarMap,
+) -> i32 {
+    if hal.is_null() || bars.is_null() {
+        return -1;
+    }
+    let h = &*hal;
+    let rc = virtio_snd_init_pci_inst(0, hal, bars);
+    if rc != 0 {
+        let mut lb = crate::bench::LineBuf::new("snd");
+        lb.kv_i64("init", rc as i64);
+        lb.kv_i64("pass", 0);
+        lb.flush(h);
+        return 0;
+    }
+    let mut stream_id = 0u32;
+    let mut dir = 0u8;
+    let mut feats = 0u32;
+    let mut fmts = 0u64;
+    let mut rates = 0u64;
+    let mut chmin = 0u8;
+    let mut chmax = 0u8;
+    let mut found = false;
+    for i in 0..8u32 {
+        if virtio_snd_pcm_info_inst(0, i, &mut dir, &mut feats, &mut fmts, &mut rates, &mut chmin, &mut chmax) == 0
+            && dir == 0
+        {
+            stream_id = i;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        let mut lb = crate::bench::LineBuf::new("snd");
+        lb.kv_i64("stream", -1);
+        lb.kv_i64("pass", 0);
+        lb.flush(h);
+        virtio_snd_shutdown_inst(0);
+        return 0;
+    }
+    let period = 1024usize;
+    let setup = virtio_snd_pcm_setup_inst(0, stream_id, 4096, period as u32, 2, 5, 7);
+    let start = virtio_snd_pcm_start_inst(0, stream_id, 1);
+    let periods = TX_POOL * 2;
+    let mut buf = [0u8; 1024];
+    let t0 = crate::bench::now_us(h);
+    let mut done = 0u64;
+    let mut spins = 0u32;
+    while done < periods as u64 {
+        let slot = virtio_snd_pcm_submit_inst(0, stream_id, buf.as_ptr(), period);
+        if slot < 0 {
+            break;
+        }
+        let mut wait = 0u32;
+        while virtio_snd_poll_inst(0) == 0 {
+            wait += 1;
+            if wait > 20_000 {
+                break;
+            }
+            (h.delay_us)(h.ctx, 50);
+        }
+        done += 1;
+        spins = 0;
+    }
+    let dt = crate::bench::now_us(h).saturating_sub(t0);
+    let _ = virtio_snd_pcm_start_inst(0, stream_id, 0);
+    let _ = virtio_snd_pcm_release_inst(0, stream_id);
+    let mut lb = crate::bench::LineBuf::new("snd");
+    lb.kv_i64("stream", stream_id as i64);
+    lb.kv_i64("setup", setup as i64);
+    lb.kv_i64("start", start as i64);
+    lb.kv_u64("periods", done);
+    lb.kv_u64("period_us", dt);
+    lb.kv_u64("periods_s", crate::bench::ops_per_s(done, dt));
+    lb.kv_u64("bytes_s", done.saturating_mul(period as u64) * 1_000_000 / dt.max(1));
+    lb.kv_i64("pass", (setup == 0 && start == 0 && done > 0) as i64);
+    lb.flush(h);
+    virtio_snd_shutdown_inst(0);
+    0
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

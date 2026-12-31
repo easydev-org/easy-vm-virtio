@@ -218,6 +218,13 @@ extern int32_t evio_shmem_notify_batch(const uint32_t *ops, const uint64_t *offs
     const uint64_t *lens, size_t count);
 extern int32_t evio_shmem_sync(void);
 extern void evio_shmem_shutdown(void);
+
+/* ---- unified benchmark entry points (print `EVBENCH <dev> ...` via the HAL log) ---- */
+extern int32_t virtio_blk_bench(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_rng_bench(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_net_bench(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_gpu_bench(const struct HalTable *hal, const struct BarMap *bars);
+extern int32_t virtio_snd_bench(const struct HalTable *hal, const struct BarMap *bars);
 extern int32_t evio_shmem_win_init(uint8_t *buf, size_t len, uint32_t ring_entries,
     uint32_t max_chunk, int file_backed);
 extern int32_t evio_shmem_win_produce_g2h(uint8_t *buf, size_t len, uint64_t off,
@@ -470,6 +477,7 @@ static inline void ev_net_selftest(const struct HalTable *hal, const struct BarM
 	r->rx_rc = virtio_net_rx_inst(0, rxbuf, sizeof (rxbuf));
 	r->pass = (r->tx_rc == (int32_t)sizeof (frame) && r->rx_rc >= 0 && r->mac_valid);
 	virtio_net_shutdown_inst(0);
+	(void)virtio_net_bench(hal, bars);
 }
 
 /* ---- shared virtio-blk self-test ---- */
@@ -526,6 +534,7 @@ static inline void ev_blk_selftest(const struct HalTable *hal, const struct BarM
 		r->data[i] = (char)cmp[i];
 	r->pass = (r->rn == 512 && r->wn == 512 && r->fl == 0 && r->rn2 == 512 && r->match);
 	virtio_blk_shutdown();
+	(void)virtio_blk_bench(hal, bars);
 }
 
 /* ---- shared virtio-rng self-test ---- */
@@ -571,6 +580,7 @@ static inline void ev_rng_selftest(const struct HalTable *hal, const struct BarM
 		r->data[i] = a[i];
 	r->pass = (r->n1 == 32 && r->n2 == 32 && r->nonzero && r->differ);
 	virtio_rng_shutdown_inst(0);
+	(void)virtio_rng_bench(hal, bars);
 }
 
 /* ---- shared virtio-input self-test ---- */
@@ -649,6 +659,7 @@ static inline void ev_gpu_selftest(const struct HalTable *hal, const struct BarM
 	r->pass = (r->disp_rc == 0 && r->disp_w > 0 && r->disp_h > 0 &&
 	    r->fb_rc == 0 && r->flush_rc == 0);
 	virtio_gpu_shutdown();
+	(void)virtio_gpu_bench(hal, bars);
 }
 
 /* ---- shared virtio-snd self-test ---- */
@@ -707,6 +718,7 @@ static inline void ev_snd_selftest(const struct HalTable *hal, const struct BarM
 	}
 	r->pass = (found && r->setup_rc == 0 && r->start_rc == 0 && r->play_rc == 0);
 	virtio_snd_shutdown_inst(0);
+	(void)virtio_snd_bench(hal, bars);
 }
 
 /* ---- shared evio-channel / evio-shmem self-test ---- */

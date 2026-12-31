@@ -1213,6 +1213,7 @@ static int evio_blk_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	d->hal.page_size = h_page_size;
 	d->hal.log = h_log;
 
+	(void)virtio_blk_bench(&d->hal, &bars);
 	inst = virtio_blk_alloc_inst();
 	if (inst < 0) {
 		rc = -ENODEV;
@@ -1571,6 +1572,7 @@ static int evio_net_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	d->hal.page_size = h_page_size;
 	d->hal.log = h_log;
 
+	(void)virtio_net_bench(&d->hal, &bars);
 	inst = virtio_net_alloc_inst();
 	if (inst < 0) {
 		rc = -ENODEV;
@@ -2076,6 +2078,7 @@ static int evio_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	g->base.bars_requested = bars_requested;
 	evcore_fill_hal(&g->base);
 	g->hal = g->base.hal;
+	(void)virtio_gpu_bench(&g->hal, &bars);
 	rc = virtio_gpu_init_pci(&g->hal, &bars);
 	if (rc != 0) {
 		dev_err(&pdev->dev, "virtio_gpu_init_pci failed rc=%d\n", rc);
@@ -2123,6 +2126,8 @@ static int evio_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dev_info(&pdev->dev,
 		 "evio-gpu: framebuffer %ux%u stride=%u bands=%u\n",
 		 g->width, g->height, g->stride, g->band_count);
+	/* bench: temporarily take over the GPU? bench init/shutdown resets the device; skip after
+	 * probe keep-alive, run before starting the flush thread instead. */
 	return 0;
 
 err_fb:

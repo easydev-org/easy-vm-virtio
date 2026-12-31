@@ -206,6 +206,7 @@ impl RngState {
         }
         self.descs[i] = head;
 
+        let t_start = self.hal.now_us();
         let mut spins = 0u32;
         loop {
             if self.descs[i] == u16::MAX && self.lens[i] != 0 {
@@ -229,7 +230,7 @@ impl RngState {
                 }
             }
             spins += 1;
-            if spins > 5_000_000 {
+            if spins > 5_000_000 || self.hal.now_us().saturating_sub(t_start) > 3_000_000 {
                 return -5; // EIO timeout
             }
             self.hal.delay_us(50);
@@ -405,6 +406,86 @@ pub unsafe extern "C" fn virtio_rng_shutdown_inst(inst: i32) {
 }
 
 /// C ABI: tear down instance 0 (legacy).
+/// C ABI: benchmark the virtio-rng device. Measures (a) synchronous byte stream, and
+/// (b) parallel submit/poll using the RNG_POOL (up to 16 requests in flight). Prints one
+/// `EVBENCH rng ...` line via the HAL log and returns 0.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_rng_bench(
+    hal: *const crate::hal::HalTable,
+    bars: *const crate::pci::BarMap,
+) -> i32 {
+    if hal.is_null() || bars.is_null() {
+        return -1;
+    }
+    let h = &*hal;
+    let rc = virtio_rng_init_pci_inst(0, hal, bars);
+    if rc != 0 {
+        let mut lb = crate::bench::LineBuf::new("rng");
+        lb.kv_i64("init", rc as i64);
+        lb.kv_i64("pass", 0);
+        lb.flush(h);
+        return 0;
+    }
+    let n_sync: usize = 32;
+    let mut buf = [0u8; MAX_REQUEST];
+    let t0 = crate::bench::now_us(h);
+    let mut got_sync = 0u64;
+    for _ in 0..n_sync {
+        let n = virtio_rng_read_inst(0, buf.as_mut_ptr(), MAX_REQUEST);
+        if n > 0 {
+            got_sync += n as u64;
+        } else if n < 0 {
+            break;
+        }
+        if crate::bench::now_us(h).saturating_sub(t0) > 1_000_000 {
+            break;
+        }
+    }
+    let dt_sync = crate::bench::now_us(h).saturating_sub(t0);
+
+    // Parallel: keep RNG_POOL requests in flight and reap as they complete.
+    let rounds: usize = 4;
+    let t1 = crate::bench::now_us(h);
+    let mut got_par = 0u64;
+    let mut submitted = 0usize;
+    let mut polled = 0usize;
+    let mut spins = 0u32;
+    while polled < rounds * RNG_POOL {
+        while submitted < rounds * RNG_POOL && virtio_rng_submit_inst(0) >= 0 {
+            submitted += 1;
+        }
+        let n = virtio_rng_poll_inst(0, buf.as_mut_ptr(), MAX_REQUEST);
+        if n > 0 {
+            got_par += n as u64;
+            polled += 1;
+            spins = 0;
+            continue;
+        }
+        spins += 1;
+        if spins > 20_000_000 || crate::bench::now_us(h).saturating_sub(t1) > 300_000 {
+            break;
+        }
+    }
+    let dt_par = crate::bench::now_us(h).saturating_sub(t1);
+
+    let mut lb = crate::bench::LineBuf::new("rng");
+    lb.kv_u64("sync_bytes", got_sync);
+    lb.kv_u64("sync_us", dt_sync);
+    lb.kv_u64("sync_bps", if dt_sync > 0 { got_sync.saturating_mul(1_000_000) / dt_sync } else { 0 });
+    lb.kv_u64("sync_kib_s", if dt_sync > 0 { got_sync.saturating_mul(1_000_000) / dt_sync / 1024 } else { 0 });
+    lb.kv_u64("par_bytes", got_par);
+    lb.kv_u64("par_us", dt_par);
+    lb.kv_u64("par_bps", if dt_par > 0 { got_par.saturating_mul(1_000_000) / dt_par } else { 0 });
+    lb.kv_u64("par_kib_s", if dt_par > 0 { got_par.saturating_mul(1_000_000) / dt_par / 1024 } else { 0 });
+    lb.kv_u64("par_ops", polled as u64);
+    lb.kv_u64("par_ops_s", crate::bench::ops_per_s(polled as u64, dt_par));
+    lb.kv_u64("inflight_max", RNG_POOL as u64);
+    lb.kv_i64("pass", (got_sync == (n_sync * MAX_REQUEST) as u64 && polled > 0) as i64);
+    lb.flush(h);
+    virtio_rng_shutdown_inst(0);
+    0
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

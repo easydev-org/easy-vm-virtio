@@ -25,6 +25,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
+pub mod bench;
 pub mod device;
 pub mod dma_pool;
 pub mod hal;

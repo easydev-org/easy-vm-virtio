@@ -306,6 +306,7 @@ h_log(void *ctx, uint8_t level, const uint8_t *msg, size_t len)
 	(void)level;
 	memcpy(buf, msg, n);
 	buf[n] = 0;
+	printf("evcore: %s\n", buf);
 }
 
 /* ---- FileOpsTable over NetBSD VFS ---- */

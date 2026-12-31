@@ -780,6 +780,77 @@ pub unsafe extern "C" fn virtio_gpu_shutdown() {
     IN_USE.store(false, Ordering::SeqCst);
 }
 
+/// C ABI: benchmark virtio-gpu: 2D fill + flush throughput, and the parallel command queue
+/// (CMD_POOL commands in flight with one doorbell per batch). Prints `EVBENCH gpu ...`.
+#[no_mangle]
+pub unsafe extern "C" fn virtio_gpu_bench(hal: *const crate::hal::HalTable, bars: *const crate::pci::BarMap) -> i32 {
+    if hal.is_null() || bars.is_null() {
+        return -1;
+    }
+    let h = &*hal;
+    let rc = virtio_gpu_init_pci(hal, bars);
+    if rc != 0 {
+        let mut lb = crate::bench::LineBuf::new("gpu");
+        lb.kv_i64("init", rc as i64);
+        lb.kv_i64("pass", 0);
+        lb.flush(h);
+        return 0;
+    }
+    let fb = virtio_gpu_framebuffer_init(1280, 800);
+    let flush_n = 16usize;
+    virtio_gpu_clear(0x10, 0x20, 0x30, 0xff);
+    let t0 = crate::bench::now_us(h);
+    let mut ok = 0u64;
+    for i in 0..flush_n {
+        virtio_gpu_fill_rect(8, (i * 8) as i32, 64, 16, 0xff, 0x00, 0x00, 0xff);
+        if virtio_gpu_flush() == 0 {
+            ok += 1;
+        }
+    }
+    let dt_sync = crate::bench::now_us(h).saturating_sub(t0);
+
+    // Parallel flush: queue several rect flushes with notify deferred, then one kick and poll.
+    let par_rects = 4usize;
+    let par_rounds = 4usize;
+    let t1 = crate::bench::now_us(h);
+    let mut par_done = 0u64;
+    for _ in 0..par_rounds {
+        for j in 0..par_rects {
+            let _ = virtio_gpu_flush_rect_async(0, (j * 16) as u32, 64, 16);
+        }
+        virtio_gpu_cmd_kick();
+        let mut spins = 0u32;
+        while virtio_gpu_inflight() > 0 {
+            let _ = virtio_gpu_cmd_poll(core::ptr::null_mut(), 0);
+            if virtio_gpu_inflight() == 0 {
+                break;
+            }
+            spins += 1;
+            if spins > 200_000 {
+                break;
+            }
+            (h.delay_us)(h.ctx, 50);
+        }
+        let _ = virtio_gpu_cmd_poll(core::ptr::null_mut(), 0);
+        par_done += (par_rects * 2) as u64; // transfer+flush pairs queued
+    }
+    let dt_par = crate::bench::now_us(h).saturating_sub(t1);
+
+    let mut lb = crate::bench::LineBuf::new("gpu");
+    lb.kv_i64("fb", fb as i64);
+    lb.kv_u64("flush_n", flush_n as u64);
+    lb.kv_u64("flush_us", dt_sync);
+    lb.kv_u64("flush_s", crate::bench::ops_per_s(ok, dt_sync));
+    lb.kv_u64("par_cmds", par_done);
+    lb.kv_u64("par_us", dt_par);
+    lb.kv_u64("par_cmds_s", crate::bench::ops_per_s(par_done, dt_par));
+    lb.kv_u64("pool", CMD_POOL as u64);
+    lb.kv_i64("pass", (fb == 0 && ok > 0 && par_done > 0) as i64);
+    lb.flush(h);
+    virtio_gpu_shutdown();
+    0
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
