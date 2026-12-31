@@ -1710,12 +1710,20 @@ static netdev_tx_t evio_net_start_xmit(struct sk_buff *skb, struct net_device *n
 		}
 		len = ETH_ZLEN;
 	}
-	rc = virtio_net_tx_inst(d->inst, skb->data, len);
+	/* Async TX: post the frame without waiting for its completion. The guest's TX queue then
+	 * holds up to TX_POOL frames in flight (like qemu's virtio-net tx queue); completions are
+	 * reaped later from the NAPI-like tx_poll path. Previously evio_net_start_xmit called the
+	 * synchronous tx_inst (notify + spin until reaped), so every packet paid a full round trip
+	 * and throughput collapsed to ~10k pps vs 90k+ for the native driver. */
+	rc = virtio_net_tx_post_inst(d->inst, skb->data, len);
 	if (rc < 0) {
 		ndev->stats.tx_dropped++;
 		dev_kfree_skb(skb);
 		return NETDEV_TX_OK;
 	}
+	/* If the TX pool is full, stop the queue and let the completion poll restart it. */
+	if (rc == -16)
+		netif_stop_queue(ndev);
 	ndev->stats.tx_packets++;
 	ndev->stats.tx_bytes += skb->len;
 	dev_kfree_skb(skb);
@@ -1756,6 +1764,22 @@ static int evio_net_thread(void *arg)
 	if (!buf)
 		return 0;
 	while (!kthread_should_stop() && !d->stop) {
+		/* Reap completed TX descriptors (the xmit path is async) and restart the queue if
+		 * it was stopped because the TX pool was full. */
+		{
+			int inflight = virtio_net_tx_poll_inst(d->inst);
+
+			if (inflight >= 0) {
+				struct evio_net_port *tp;
+
+				for (int pi = 0; pi < EVIO_NET_MAX_PORTS; pi++) {
+					tp = d->ports[pi];
+					if (tp && tp->ndev && tp->opened &&
+					    netif_queue_stopped(tp->ndev) && inflight < 8)
+						netif_wake_queue(tp->ndev);
+				}
+			}
+		}
 		for (;;) {
 			struct evio_net_port *p;
 			struct net_device *ndev;

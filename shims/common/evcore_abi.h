@@ -118,6 +118,8 @@ extern uint64_t virtio_net_features_inst(int32_t inst);
 extern int32_t virtio_net_mac_inst(int32_t inst, uint8_t *out);
 extern int32_t virtio_net_link_up_inst(int32_t inst);
 extern int32_t virtio_net_tx_inst(int32_t inst, const uint8_t *frame, size_t len);
+extern int32_t virtio_net_tx_post_inst(int32_t inst, const uint8_t *frame, size_t len);
+extern int32_t virtio_net_tx_poll_inst(int32_t inst);
 extern int32_t virtio_net_rx_inst(int32_t inst, uint8_t *buf, size_t len);
 extern int32_t virtio_net_tx_post_batch_inst(int32_t inst, const uint8_t *frame, size_t len);
 extern int32_t virtio_net_tx_kick_inst(int32_t inst);
